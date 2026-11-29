@@ -68,7 +68,7 @@ ci_runner_core/                  # 提交器设备
 └── result/<workflow_id>/<设备名>/
 ```
 
-`workflow_id` 格式为 `YYYYMMDD-HHMMSS-库名-workflow名`。提交器的报告保留 10 天，workflow 结束后清理相应的待分发源码。`persistent/test_maps/` 独立于单次报告，不参与自动清理。每台设备的同一仓库在本轮任务期间只维护一份共享虚拟环境，不因 Job、workflow 或 CPU/GPU 不同而分开。执行器在全部已登记的 workflow 结束且报告回传成功后清空 `ci_task/`（包括各仓库 venv 和安装锁），不清理部署代码及根目录的控制端 `pip.lock`。下一轮任务重新按需创建环境。
+`workflow_id` 格式为 `YYYYMMDD-HHMMSS-库名-workflow名-UUID`，随机 UUID 由提交器生成并通过独占创建结果目录保留 ID；客户端协议不变。提交器的报告保留 10 天，workflow 结束后清理相应的待分发源码。`persistent/test_maps/` 独立于单次报告，不参与自动清理。每台设备的同一仓库在本轮任务期间只维护一份共享虚拟环境，不因 Job、workflow 或 CPU/GPU 不同而分开。执行器在全部已登记的 workflow 结束且报告回传成功后清空 `ci_task/`（包括各仓库 venv 和安装锁），不清理部署代码及根目录的控制端 `pip.lock`。下一轮任务重新按需创建环境。
 
 CPU/GPU 真实编号及 NUMA、NVLink 绑定关系以每台设备的本地配置表为准。
 

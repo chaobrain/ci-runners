@@ -69,3 +69,9 @@ bash run-instance.sh controller-slurm-01
 `CI_RUNNER_CORE_ROOT/persistent/test_maps/`。GitHub Runner 无需为这个接口增加新环境变量或重启。
 
 仓库 CI 使用 `CI_BACKEND=slurm`，匹配 `[self-hosted, linux, x64, slurm]`。如需显式设置 GitHub 仓库的 `CI_SUBMITTER_PATH` 和 `CI_SUBMITTER_CONFIG` 变量，使用 `ROOT/runner/submitter/submitter.py` 和 `ROOT/runner/submitter/submitter.toml` 的实际绝对路径。旧的计划/执行 hook 不再使用。
+
+## 公开日志路径隐私
+
+启动脚本为每个 Job 配置仅注册路径掩码的 `mask-job-paths.sh` job-start hook。掩码覆盖 checkout/workspace、Runner 实例和临时目录、控制器及提交器配置、安装锁、用户目录和控制 Python 的已知内部绝对路径，作用于随后产生的 Actions 日志（包括 `actions/checkout` 及 Python traceback）。它不修改实际路径、任务输出文件、提交器协议或测试结果。
+
+官方 Runner 会先显示 hook 的调用路径，因此启动脚本将 hook 原子安装到当前用户的独占中性运行时目录（`/run/user/<uid>/ci-v3-privacy/`，不可用时使用 `/tmp/ci-v3-privacy-<uid>/`）再启用它。可通过 `RUNNER_PRIVACY_DIR` 选择其他已有父目录下的中性绝对路径；不要使用含内部安装位置或机器名称的目录。现有实例无需重新注册或迁移 workspace；更新管理脚本后，在实例无任务时重启即可。掩码仅覆盖所注册的路径和 hook 之后的日志，不替代业务仓库对 executor 输出的脱敏，也不会隐藏 Actions 自己在 setup 阶段显示的 Runner 元数据。

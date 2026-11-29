@@ -19,5 +19,9 @@ export CI_SUBMITTER_CONFIG="${CI_SUBMITTER_CONFIG:-$core_root/runner/submitter/s
 # Controller report dependency installs use the root lock, independently of
 # repository test locks. Merely export the path; the executor owns that directory.
 export CI_PIP_LOCK="${CI_PIP_LOCK:-$(dirname -- "$core_root")/ci_runner/pip.lock}"
+# This hook only registers log masks. The legacy planning/execution hooks stay off.
+export CI_RUNNER_INSTANCE_DIR="$instance"
+privacy_hook="$(install_privacy_hook)"
+export ACTIONS_RUNNER_HOOK_JOB_STARTED="$privacy_hook"
 cd -- "$instance"
 exec ./run.sh

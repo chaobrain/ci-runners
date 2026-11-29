@@ -41,3 +41,33 @@ control_path() {
     done
     printf '%s\n' "$result"
 }
+
+# GitHub Runner prints the hook path before executing it. Install a copy at
+# a neutral location rather than exposing the controller's deployment path.
+install_privacy_hook() (
+    set -euo pipefail
+    local directory="${RUNNER_PRIVACY_DIR:-}" runtime="/run/user/$UID" temporary
+    if [[ -z "$directory" ]]; then
+        if [[ -d "$runtime" && ! -L "$runtime" && -O "$runtime" && -w "$runtime" ]]; then
+            directory="$runtime/ci-v3-privacy"
+        else
+            directory="/tmp/ci-v3-privacy-$UID"
+        fi
+    fi
+    directory="${directory%/}"
+    if [[ "$directory" != /* ]]; then
+        echo 'RUNNER_PRIVACY_DIR must be an absolute neutral path.' >&2
+        return 1
+    fi
+    mkdir -m 700 -- "$directory" 2>/dev/null || true
+    if [[ ! -d "$directory" || -L "$directory" || ! -O "$directory" ]] ||
+       [[ "$(stat -c '%a' -- "$directory")" != 700 ]]; then
+        echo 'The CI privacy hook directory must be private and owned by the Runner user.' >&2
+        return 1
+    fi
+    temporary="$(mktemp -- "$directory/.mask-job-paths.XXXXXX")"
+    trap 'rm -f -- "$temporary"' EXIT
+    install -m 700 -- "$helper_dir/mask-job-paths.sh" "$temporary"
+    mv -fT -- "$temporary" "$directory/mask-job-paths.sh"
+    printf '%s\n' "$directory/mask-job-paths.sh"
+)

@@ -10,6 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from uuid import UUID
 
 from submitter import (
     Slurm,
@@ -103,6 +104,62 @@ class SubmitterClientTest(unittest.TestCase):
                 self.assertEqual(submit_ci_task_list(settings, [], {"selection": selection}), 1)
             self.assertEqual(json.loads((report / "selection.json").read_text()), selection)
             self.assertEqual(output.getvalue(), response)
+
+
+class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        checkout = root / "checkout"
+        checkout.mkdir()
+        self.submitter = Submitter(config(root))
+        self.tasks = [{"task_id": "test", "command": ["python3", "-m", "pytest"],
+                       "resources": {"cpus": 1, "gpus": 0, "memory": "1G", "minutes": 5}}]
+        self.context = {"repository_name": "repo", "workflow_name": "Main CI",
+                        "workflow_started_at": "20261127-120000", "ci_checkout_dir": str(checkout)}
+        self.prefix = "20261127-120000-repo-Main-CI-"
+
+    async def enqueue(self, writer=None):
+        return await self.submitter.enqueue_ci_task_list(self.tasks, self.context, writer or MemoryWriter())
+
+    async def test_same_second_submissions_reserve_different_results(self):
+        writers = [MemoryWriter(), MemoryWriter()]
+        first, second = await asyncio.gather(*(self.enqueue(writer) for writer in writers))
+        self.assertNotEqual(first.workflow_id, second.workflow_id)
+        for workflow, writer in zip((first, second), writers):
+            self.assertRegex(workflow.workflow_id, rf"^{self.prefix}[0-9a-f]{{32}}$")
+            self.assertTrue(workflow.workflow_result_dir.is_dir())
+            self.assertIs(self.submitter.workflows_by_id[workflow.workflow_id], workflow)
+            self.assertEqual(writer.messages[0]["workflow_id"], workflow.workflow_id)
+            self.assertEqual(writer.messages[0]["report_dir"], str(workflow.workflow_result_dir))
+        self.assertNotEqual(first.workflow_result_dir, second.workflow_result_dir)
+        self.assertEqual(list(self.submitter.pending_workflow_queue), [first.workflow_id, second.workflow_id])
+        # The unique ID fix does not change the source/environment serialization rule.
+        first.workflow_phase = "EXECUTING"
+        await self.submitter.submit_queued_ci_workflows()
+        self.assertEqual(second.workflow_phase, "QUEUED")
+        self.assertEqual(list(self.submitter.pending_workflow_queue), [second.workflow_id])
+
+    async def test_existing_result_directory_is_never_reused(self):
+        previous, fresh = UUID(int=1), UUID(int=2)
+        old_result = self.submitter.config.workflow_result_root / (self.prefix + previous.hex)
+        old_result.mkdir(parents=True)
+        (old_result / "summary.json").write_text("previous report")
+        with patch("submitter.uuid4", side_effect=[previous, fresh]):
+            workflow = await self.enqueue()
+        self.assertEqual(workflow.workflow_id, self.prefix + fresh.hex)
+        self.assertTrue(workflow.workflow_result_dir.is_dir())
+        self.assertEqual((old_result / "summary.json").read_text(), "previous report")
+
+    async def test_id_remains_reserved_in_memory(self):
+        previous, fresh = UUID(int=3), UUID(int=4)
+        with patch("submitter.uuid4", side_effect=[previous, previous, fresh]):
+            first = await self.enqueue()
+            first.workflow_result_dir.rmdir()
+            second = await self.enqueue()
+        self.assertIs(self.submitter.workflows_by_id[first.workflow_id], first)
+        self.assertEqual(second.workflow_id, self.prefix + fresh.hex)
 
 
 class SubmitterLifecycleTest(unittest.IsolatedAsyncioTestCase):

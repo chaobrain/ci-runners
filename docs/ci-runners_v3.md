@@ -87,7 +87,7 @@ ssh -T -i ci_runner_core/ssh/node-a/id_ed25519 user@node-a.example.invalid \
 ```json
 {
   "type": "task",
-  "workflow_id": "20261127-164000-braincell-Main-CI",
+  "workflow_id": "20261127-164000-braincell-Main-CI-0123456789abcdef0123456789abcdef",
   "repository": "braincell",
   "task_id": "coverage-gpu",
   "job_id": 123,
@@ -150,7 +150,7 @@ ci_runner/
     ├── 123/                     # Slurm Job ID 123 的独立结果
     ├── 124/                     # Slurm Job ID 124 的独立结果
     └── result/
-        └── 20261127-164000-braincell-Main-CI/
+        └── 20261127-164000-braincell-Main-CI-0123456789abcdef0123456789abcdef/
                                  # 本设备归属于该 workflow 的完整整理结果
 ```
 
@@ -180,7 +180,7 @@ ci_runner_core/
 │       └── brainspike/
 ├── gitrunner/                   # GitHub Actions Runner 实例
 └── result/
-    └── 20261127-164000-braincell-Main-CI/
+    └── 20261127-164000-braincell-Main-CI-0123456789abcdef0123456789abcdef/
         ├── node-a/              # 该设备回传的完整报告
         ├── node-b/
         ├── node-c/
@@ -191,7 +191,9 @@ ci_runner_core/
 
 `ssh/` 与任务和部署源码分离，目录权限为 0700。部署时为每台设备准备独立密钥对，私钥仅保存在提交器 `ci_runner_core/ssh/<设备名>/id_ed25519`（0600），将对应公钥加入该远端执行用户的 `~/.ssh/authorized_keys`。控制、源码和报告 SSH 操作共用该设备身份。执行器不持有私钥，源代码目录不保存实际密钥；部署不自动生成、授权或分发密钥。
 
-统一的 `workflow_id` 采用 `YYYYMMDD-HHMMSS-库名-workflow名`，时间取 workflow 开始提交的时间。执行器整理结果和提交器保存结果均使用该标识。
+统一的 `workflow_id` 采用 `YYYYMMDD-HHMMSS-库名-workflow名-UUID`，时间取 workflow 开始提交的时间，最后一段为提交器生成的随机 UUID（32 位十六进制）。提交器以独占创建结果目录的方式保留该 ID，已有 ID 或结果目录不复用；同一秒提交的两个 workflow 也获得不同的 ID。执行器整理结果和提交器保存结果均使用该标识，不要求客户端提供新字段。旧格式结果目录仍按原有时间前缀清理。
+
+GitHub Actions 公开日志不得直接暴露控制 Runner 的安装路径、实际 workspace、作业临时目录、控制 Python 安装位置等内部绝对路径。控制 Runner 在每个 Job 的普通步骤之前运行一个仅用于日志路径掩码的 job-start hook；它通过 GitHub Actions 的 `add-mask` 注册本次 Job 和本机部署的已知路径（包括解析后的路径），不改变工作目录、命令、JSON 协议、报告文件或退出码。Hook 自身也从不含部署根/机器名称的中性运行时路径启动，避免官方 Runner 在执行 hook 前打印其真实安装路径。旧的计划/执行 hook 不复用、不恢复；本地私有诊断日志和 Job 原始报告仍保留原始数据。官方 Runner 在 hook 之前已输出的 setup 元数据、以及不属于已知路径的任意文本，不由该掩码保证脱敏。
 
 ### 目录清理
 

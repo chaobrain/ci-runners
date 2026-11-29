@@ -89,6 +89,8 @@ class DeploymentTest(unittest.TestCase):
         self.assertFalse((bundle / "token.txt").exists())
         self.assertTrue((bundle / runner.name / "link").is_symlink())
         self.assertTrue((bundle / "runner/proxy.toml.example").is_file())
+        self.assertEqual((bundle / "runner/mask-job-paths.sh").read_bytes(),
+                         (REPO / "runner/mask-job-paths.sh").read_bytes())
         (runner / ".credentials").touch()
         with self.assertRaisesRegex(ValueError, "not clean"):
             prepare_core(self.root / "dirty-bundle", self.config, vendor, False)

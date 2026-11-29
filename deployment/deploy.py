@@ -56,7 +56,10 @@ def prepare_core(bundle: Path, config: Path, vendor: Path, map_only: bool) -> No
         if (runner_template / name).exists() or (runner_template / name).is_symlink():
             raise ValueError(f"Runner template is not clean: {name}")
     shutil.copytree(runner_template, bundle / runner_template.name, symlinks=True)
-    copy_files(REPO / "runner", bundle / "runner", ("README.md", "common.sh", "configure-python.sh", "configure-proxy.py", "register.sh", "run-instance.sh", "services.sh"))
+    copy_files(REPO / "runner", bundle / "runner", (
+        "README.md", "common.sh", "configure-python.sh", "configure-proxy.py", "register.sh", "run-instance.sh",
+        "services.sh", "mask-job-paths.sh",
+    ))
     shutil.copy2(REPO / "templates/runner.conf.example", bundle / "runner/runner.conf.example")
     shutil.copy2(REPO / "templates/proxy.toml.example", bundle / "runner/proxy.toml.example")
     copy_files(REPO / "docs", bundle / "docs", ("ci-runners_v3.md",))

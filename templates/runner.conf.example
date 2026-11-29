@@ -11,5 +11,8 @@ RUNNER_COUNT=20
 # RUNNER_CONTROL_PYTHON=/path/to/python3.13
 # Optional if the controller executor has a non-default root:
 # CI_PIP_LOCK=/path/to/ci_runner/pip.lock
+# Optional neutral, private directory for the job-start log masking script.
+# Defaults to /run/user/<uid>/ci-v3-privacy or /tmp/ci-v3-privacy-<uid>.
+# RUNNER_PRIVACY_DIR=/path/to/neutral-private-directory
 # For organization-level registration only:
 # RUNNER_GROUP=Default

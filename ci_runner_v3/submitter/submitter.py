@@ -18,6 +18,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+from uuid import uuid4
 
 import tomllib
 
@@ -39,7 +40,7 @@ def workflow_identifier(context: dict) -> str:
         raise ValueError("workflow_started_at must use YYYYMMDD-HHMMSS")
     repository = path_component(context["repository_name"])
     name = re.sub(r"[^A-Za-z0-9_.-]+", "-", context["workflow_name"]).strip("-.")
-    return f"{started_at}-{repository}-{path_component(name)}"
+    return f"{started_at}-{repository}-{path_component(name)}-{uuid4().hex}"
 
 
 @dataclass(frozen=True)
@@ -429,7 +430,6 @@ class Submitter:
     async def enqueue_ci_task_list(
         self, ci_task_list: list[dict], ci_workflow_context: dict, ci_return_stream: asyncio.StreamWriter,
     ) -> Workflow:
-        workflow_id = workflow_identifier(ci_workflow_context)
         if not isinstance(ci_task_list, list) or not ci_task_list:
             raise ValueError("CI task list is empty")
         task_ids = []
@@ -443,9 +443,23 @@ class Submitter:
         checkout = Path(ci_workflow_context["ci_checkout_dir"]).resolve(strict=True)
         if not checkout.is_dir():
             raise ValueError("CI checkout is not a directory")
-        result_dir = self.config.workflow_result_root / workflow_id
-        result_dir.mkdir(parents=True)
         repository_name = path_component(ci_workflow_context["repository_name"])
+        result_root = self.config.workflow_result_root
+        result_root.mkdir(parents=True, exist_ok=True)
+        # Keep both completed reports and in-memory workflow IDs reserved.
+        # mkdir is exclusive, including when a report from an earlier daemon exists.
+        for _ in range(10):
+            workflow_id = workflow_identifier(ci_workflow_context)
+            if workflow_id in self.workflows_by_id:
+                continue
+            result_dir = result_root / workflow_id
+            try:
+                result_dir.mkdir()
+            except FileExistsError:
+                continue
+            break
+        else:
+            raise RuntimeError("could not reserve a unique workflow result directory")
         workflow = Workflow(
             workflow_id=workflow_id,
             repository_name=repository_name,

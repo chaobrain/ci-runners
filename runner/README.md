@@ -63,7 +63,7 @@ bash services.sh uninstall
 bash run-instance.sh controller-slurm-01
 ```
 
-启动方式会设置控制 Python 的 PATH，以及 `CI_RUNNER_CORE_ROOT`、`CI_SUBMITTER_PATH` 和 `CI_SUBMITTER_CONFIG`，默认指向当前核心部署。提交器自身负责私有 Slurm 配置和认证 socket，并主动 SSH 连接执行器；GitHub Runner 不需要连接计算节点。控制器报告依赖安装使用 `CI_PIP_LOCK`，默认指向核心部署相邻的 `ci_runner/pip.lock`；执行器使用其他本地目录时在 `runner.conf` 中覆盖此路径。
+启动方式会设置控制 Python 的 PATH，以及 `CI_RUNNER_CORE_ROOT`、`CI_SUBMITTER_PATH` 和 `CI_SUBMITTER_CONFIG`，默认指向当前核心部署。提交器自身负责私有 Slurm 配置和认证 socket，并主动 SSH 连接执行器；GitHub Runner 不需要连接计算节点。控制器报告依赖安装使用 `CI_PIP_LOCK`，默认指向核心部署相邻的 `ci_runner/pip.lock`；执行器使用其他本地目录时在 `runner.conf` 中覆盖此路径。此锁独立于计算任务使用的 `ci_task/envs/<库名>/pip.lock`，不随任务目录清理。
 
 依赖映射的存储 CLI 为 `CI_SUBMITTER_PATH` 同目录下的 `test_map_store.py`，使用
 `CI_RUNNER_CORE_ROOT/persistent/test_maps/`。GitHub Runner 无需为这个接口增加新环境变量或重启。

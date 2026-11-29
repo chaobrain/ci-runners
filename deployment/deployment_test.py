@@ -40,12 +40,25 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(config["slurm_cpu_to_os_cpu"], {"0": 0, "1": 1})
         for name in ("executor.py", "job_worker.py", "ci_pytest_progress.py"):
             self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/executor" / name).read_bytes())
+        controller_lock = root / "pip.lock"
+        controller_lock_inode = controller_lock.stat().st_ino
+        controller_lock.write_text("preserve control lock\n")
+        self.assertFalse((root / "ci_task/envs").exists())
         (target / "pip.env").write_text("# local settings\n")
         (root / "ci_task/state").touch()
+        repository_env = root / "ci_task/envs/braincell"
+        (repository_env / ".venv").mkdir(parents=True)
+        (repository_env / "pip.lock").touch()
+        (repository_env / ".venv-ready").touch()
         self.run_deploy("executor", "--node", node, "--root", root, "--python", sys.executable,
                         "--config-dir", self.config)
         self.assertEqual((target / "pip.env").read_text(), "# local settings\n")
         self.assertTrue((root / "ci_task/state").is_file())
+        self.assertEqual(controller_lock.stat().st_ino, controller_lock_inode)
+        self.assertEqual(controller_lock.read_text(), "preserve control lock\n")
+        self.assertTrue((repository_env / ".venv").is_dir())
+        self.assertTrue((repository_env / "pip.lock").is_file())
+        self.assertTrue((repository_env / ".venv-ready").is_file())
 
     def test_map_only_requires_no_vendor_and_preserves_existing_configuration(self):
         root = self.root / "core"

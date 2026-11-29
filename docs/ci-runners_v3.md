@@ -133,12 +133,20 @@ ssh -T -i ci_runner_core/ssh/node-a/id_ed25519 user@node-a.example.invalid \
 ci_runner/
 ├── source/                      # 部署源码，不是测试仓库
 ├── executor/                    # 部署后的执行器程序及本机设置表
-├── pip.lock                     # 整台设备共享的 pip 锁
+├── pip.lock                     # 控制端报告依赖安装锁
 └── ci_task/
     ├── source/                  # 提交器发送的测试仓库，一库一目录
     │   ├── braincell/
     │   └── brainspike/
-    ├── .venv/                   # 本设备唯一的共享测试虚拟环境
+    ├── envs/                    # 按仓库划分的共享测试环境，按需创建
+    │   ├── braincell/
+    │   │   ├── .venv/
+    │   │   ├── .venv-ready
+    │   │   └── pip.lock
+    │   └── brainspike/
+    │       ├── .venv/
+    │       ├── .venv-ready
+    │       └── pip.lock
     ├── 123/                     # Slurm Job ID 123 的独立结果
     ├── 124/                     # Slurm Job ID 124 的独立结果
     └── result/
@@ -146,11 +154,13 @@ ci_runner/
                                  # 本设备归属于该 workflow 的完整整理结果
 ```
 
-所有 Job 使用 `ci_task/source/` 中对应仓库的源码、同一份 `ci_task/.venv/`。各 Job 运行时及最终的独立结果写入 `ci_task/<job_id>/`；执行器父进程按 workflow 汇总写入 `ci_task/result/<workflow_id>/`。
+所有 Job 使用 `ci_task/source/<库名>/` 中对应仓库的源码及 `ci_task/envs/<库名>/.venv/`。各 Job 运行时及最终的独立结果写入 `ci_task/<job_id>/`；执行器父进程按 workflow 汇总写入 `ci_task/result/<workflow_id>/`。
 
 执行器收到任务后才建立所需本地目录。如果该 workflow 的仓库源码尚未收到，通过控制通道发送 `source_request`；提交器从固定源码位置打包完整仓库，并主动 SSH 到 `receive-source` 入口，放入 `ci_task/source/<库名>/`。收到 `source_ready` 后继续准备共享环境。
 
-首次需要测试环境时执行 `python -m venv ci_task/.venv`；后续任务和仓库共享这份虚拟环境，不再按 Job 或 workflow 单独创建 venv。
+执行器沿用任务消息 `repository` 解析得到的 `repository_name` 作为环境标识。首次收到该仓库的测试任务时，使用本机 `base_python_path` 执行 `python -m venv ci_task/envs/<库名>/.venv`，同时创建对应仓库的 `pip.lock`。venv 创建成功后在其同级记录 `.venv-ready`；初始化失败的未就绪环境不交给 worker，后续任务可重新创建。已就绪的环境若缺少可执行的解释器、`pyvenv.cfg` 或安装锁则报告基础设施错误，不在可能还有 Job 使用时重建。同一仓库在本轮 `ci_task/` 生命周期内的不同 Job、分片及 workflow 复用其环境，不同仓库使用不同环境和安装锁，不按 Job、workflow 或 CPU/GPU 分别创建普通测试 venv。
+
+仓库源码仍按原有规则随 workflow 更新，同一仓库的 workflow 仍由提交器串行执行。依赖准备及更新仍由仓库的测试入口负责，执行器只选择、创建和复用 venv。
 
 ### 提交器：ci_runner_core
 
@@ -185,7 +195,7 @@ ci_runner_core/
 
 ### 目录清理
 
-- 执行器：所有 workflow 结束、整理结果并回传后，清空整个 `ci_task/` 的内容；保留 `source/`（部署源码）、`executor/` 和 `pip.lock`。
+- 执行器：所有已登记的 workflow 结束、整理结果并确认回传成功后，清空整个 `ci_task/`，包括各仓库 venv 和安装锁；保留 `source/`（部署源码）、`executor/` 和根目录的控制端 `pip.lock`。部分 workflow 完成或报告回传失败时不提前清理任何仓库环境。清理后的新一轮任务按需重新创建环境，不跨空闲周期持久化。升级执行器时不迁移旧的 `ci_task/.venv/`；旧目录随原有任务清理流程删除。
 - 提交器：workflow 结束后清理其对应的待分发源码，全部 workflow 结束后清空 `runner/source/`。部署源码 `source/` 不清理。
 - 提交器的 `result/<workflow_id>/` 保留 10 天。
 - `persistent/test_maps/` 独立于单次运行结果，不参与上述自动清理。
@@ -193,9 +203,9 @@ ci_runner_core/
 
 ## 5. 子进程及 pip
 
-收到任务后，执行器父进程启动独立的 `job_worker.py` Python 子进程，每个 Slurm Job 对应一个子进程。子进程使用 `ci_task/.venv/` 和 `ci_task/source/<库名>/`，按照任务给定的测试列表和参数运行。每台设备可以同时运行多个由 Slurm 分配的任务。`job_worker.py` 将共享 venv 的 `bin/` 放到 PATH 前面，设置 `VIRTUAL_ENV`、`CI_PIP_LOCK`，以及每个 Job 独立的 `RUNNER_TEMP`、`CI_RESULTS_DIR`、`CI_TASK_TMP` 和 `COVERAGE_FILE`，再调用仓库统一入口 `.github/ci_linux.sh <stage>`。
+收到任务后，执行器父进程启动独立的 `job_worker.py` Python 子进程，每个 Slurm Job 对应一个子进程。子进程使用 `ci_task/envs/<库名>/.venv/` 和 `ci_task/source/<库名>/`，按照任务给定的测试列表和参数运行。每台设备可以同时运行多个由 Slurm 分配的任务。`job_worker.py` 将对应仓库共享 venv 的 `bin/` 放到 PATH 前面，设置 `VIRTUAL_ENV`、指向该仓库 `pip.lock` 的 `CI_PIP_LOCK`，以及每个 Job 独立的 `RUNNER_TEMP`、`CI_RESULTS_DIR`、`CI_TASK_TMP` 和 `COVERAGE_FILE`，再调用仓库统一入口 `.github/ci_linux.sh <stage>`。
 
-执行器不识别 BrainCell 的具体测试类型。各仓库的 `ci_linux.sh` 根据 `ci-runners.toml` 和 `requirements-dev.txt` 决定各阶段需要安装什么；普通安装统一使用共享环境的 Python，并通过执行器提供的设备锁运行 pip：
+执行器不识别 BrainCell 的具体测试类型。各仓库根据自己的 CI 配置和依赖声明决定各阶段需要安装什么；普通安装使用该仓库共享环境的 Python，并通过执行器提供的仓库级锁运行 pip：
 
 ```python
 with open(pip_lock, "a") as lock:
@@ -203,9 +213,9 @@ with open(pip_lock, "a") as lock:
     subprocess.run([venv_python, "-m", "pip", "install", *requirements], check=True)
 ```
 
-退出锁之后，子进程正常运行 pytest。锁只包围 pip 安装行为：同一设备的所有子进程共用根目录的 `pip.lock`，每个时刻只允许一个 pip 操作，需要 pip 的其他子进程等待锁；其他 pytest 子进程继续运行。
+退出锁之后，子进程正常运行 pytest。锁只包围 pip 安装行为：同一设备、同一仓库的子进程共用 `ci_task/envs/<库名>/pip.lock`，同一仓库的 pip 操作串行，不同仓库的安装和测试可以并行。其他 pytest 子进程继续运行；同仓库各阶段仍须使用彼此兼容的依赖。控制端报告流程使用根目录的 `pip.lock`，与计算任务的仓库级锁独立。
 
-每项任务将自己的 pytest 事件、JUnit、覆盖率、footprints 等结果写入 `ci_task/<job_id>/`，不为普通任务创建私有源码副本或虚拟环境。现有 checks 中的 wheel-only 纯净安装验证属于测试自身的临时隔离环境：仍只安装构建出的 wheel，验证 BrainPy 未安装、未导入；不能因为普通任务共用 venv 而取消该测试。其安装行为也使用设备的 pip 锁。
+每项任务将自己的 pytest 事件、JUnit、覆盖率、footprints 等结果写入 `ci_task/<job_id>/`，执行器不为普通任务创建私有源码副本或虚拟环境。现有 checks 中的 wheel-only 纯净安装验证属于测试自身的临时隔离环境：仍只安装构建出的 wheel，验证 BrainPy 未安装、未导入；不能因为普通任务共用 venv 而取消该测试。其安装行为也使用对应仓库的 pip 锁。
 
 ## 6. 节点本地资源设置
 
@@ -439,6 +449,7 @@ main()
     │   └── 登记 source_ready / report_received / finish
     ├── prepare_queued_jobs()
     │   ├── create_job_result_dir()
+    │   ├── repository_environment()         # 按 repository_name 取得环境及安装锁路径
     │   ├── ensure_local_repository_source() # 发送 source_request，等待 source_ready
     │   ├── ensure_shared_venv()
     │   ├── resolve_local_job_resources()
@@ -459,7 +470,7 @@ main()
             └── clear_ci_task_if_all_workflows_finished()
 ```
 
-共享源码和 venv 的准备由父进程串行执行，真实测试由 worker 并行运行。报告整理流程等待提交器确认，不阻塞其他 workflow 的进度接收；收到成功确认后才允许清理本机数据。控制通道 EOF 后停止父进程和其测试子进程，不另行发起连接。
+各仓库的共享源码和 venv 由父进程串行准备，真实测试由 worker 并行运行。报告整理流程等待提交器确认，不阻塞其他 workflow 的进度接收；全部报告收到成功确认后才清理本机任务数据及各仓库环境。控制通道 EOF 后停止父进程和其测试子进程，不另行发起连接。
 
 #### Job 子进程：job_worker.py
 
@@ -469,7 +480,7 @@ job_worker.py
     ├── read_job_spec_from_parent()               # stdin 读取该 Job 的完整 JSON
     └── run_job_worker()                          # 只执行这一个 Job
         ├── write_job_test_inputs()               # 选测输入写入独立 Job 目录
-        ├── build_job_environment()               # 共享 venv、pip.lock、结果路径、GPU
+        ├── build_job_environment()               # 仓库共享 venv、仓库 pip.lock、结果路径、GPU
         ├── build_resource_limited_command()      # CPU affinity、用户态内存限制
         ├── start_job_test_process()              # 执行仓库给定的 ci_linux.sh 命令
         ├── monitor_job_test_process()            # 测试执行期间持续监控
@@ -478,9 +489,9 @@ job_worker.py
         └── send_job_done_to_parent()            # stdout JSON done，包含实际退出码
 ```
 
-父进程独占执行器状态。`launch_job_worker()` 使用本机基础 Python 启动独立程序 `job_worker.py`（无需为 worker 创建额外 venv），通过 stdin 传入 `job_spec`，之后读取子进程 stdout 的逐行 JSON。Job 子进程只接收自己的命令、路径和本机实际资源，通过 stdout 返回 `progress` 和 `done`，不直接连接提交器。实际测试进程由 worker 启动，工作目录为对应共享仓库，stdout/stderr 写入独立 Job 日志；运行环境使用共享 venv，`ci_linux.sh` 使用 `CI_PIP_LOCK` 完成 pip 串行安装。worker 不参与源码拉取、虚拟环境创建或整个 workflow 的管理。
+父进程独占执行器状态。`launch_job_worker()` 使用本机基础 Python 启动独立程序 `job_worker.py`（无需为 worker 创建额外 venv），通过 stdin 传入 `job_spec`，之后读取子进程 stdout 的逐行 JSON。Job 子进程只接收自己的命令、路径和本机实际资源，通过 stdout 返回 `progress` 和 `done`，不直接连接提交器。实际测试进程由 worker 启动，工作目录为对应共享仓库，stdout/stderr 写入独立 Job 日志；运行环境使用对应仓库的共享 venv，`ci_linux.sh` 使用 `CI_PIP_LOCK` 完成该仓库内 pip 串行安装。worker 不参与源码拉取、虚拟环境选择或创建、整个 workflow 的管理。
 
-`job_spec` 包含 `slurm_job_id`、`workflow_id`、`repository_source_dir`、`job_result_dir`、`shared_venv_python`、`pip_lock_path`、`task_command`、`task_environment`、`task_inputs`、`local_job_resources`。父进程与子进程无需共享内存或 `multiprocessing.Queue`。
+`job_spec` 包含 `slurm_job_id`、`workflow_id`、`repository_source_dir`、`job_result_dir`、`shared_venv_python`、`pip_lock_path`、`task_command`、`task_environment`、`task_inputs`、`local_job_resources`。字段保持不变，`shared_venv_python` 和 `pip_lock_path` 由父进程按当前 Job 的仓库选择。父进程与子进程无需共享内存或 `multiprocessing.Queue`。
 
 关键业务函数接口（下表只列业务参数，公共配置及父进程状态在各自作用域传递）：
 
@@ -489,13 +500,14 @@ job_worker.py
 | `accept_assigned_job` | `assigned_job`（提交器的 task 消息） | 登记 `slurm_job_id` 与 workflow，任务入队 |
 | `create_job_result_dir` | `slurm_job_id` | `job_result_dir` |
 | `ensure_local_repository_source` | `repository_name` | 本机 `repository_source_dir` |
-| `ensure_shared_venv` | `base_python_path` | `shared_venv_python` |
+| `repository_environment` | `repository_name` | 对应仓库的 `RepositoryEnvironmentPaths` |
+| `ensure_shared_venv` | `base_python_path`, `RepositoryEnvironmentPaths` | 创建或复用仓库 venv 及安装锁，返回 `venv_python` |
 | `resolve_local_job_resources` | `slurm_allocation` | `local_job_resources`（OS CPU、CUDA 设备、内存限制） |
-| `build_job_spec` | `assigned_job`, `repository_source_dir`, `job_result_dir`, `local_job_resources` | 单个 worker 的完整 JSON 输入 `job_spec` |
+| `build_job_spec` | `assigned_job`, `repository_source_dir`, `job_result_dir`, `local_job_resources`, `RepositoryEnvironmentPaths` | 单个 worker 的完整 JSON 输入 `job_spec` |
 | `launch_job_worker` | `job_spec` | 启动 `job_worker.py`，得到 `job_worker_process` 及消息管道 |
 | `send_job_spec_to_worker` | `job_worker_process`, `job_spec` | 通过 stdin 将该 Job 的 JSON 发送给独立 worker |
 | `read_job_spec_from_parent`（worker） | stdin | `job_spec` |
-| `build_job_environment` | `task_environment`, `job_result_dir`, `local_job_resources` | `job_environment`（包含共享 venv、pip 锁及各结果路径） |
+| `build_job_environment` | `task_environment`, `job_result_dir`, `local_job_resources`, `shared_venv_python`, `pip_lock_path` | `job_environment`（包含仓库共享 venv、仓库 pip 锁及各结果路径） |
 | `read_job_pytest_events` | `pytest_event_file`, `pytest_event_read_offset` | 新增测试事件及读取位置 |
 | `record_job_completion` | `slurm_job_id`, `execution_exit_code` | 记录真实结果、通知提交器 |
 | `collect_device_workflow_report` | `workflow_id` | `device_workflow_result_dir` |
@@ -519,10 +531,15 @@ executor_paths                           # 从 executor_root_dir 推导，不重
 ├── job_worker_program_path              # ci_runner/executor/job_worker.py
 ├── ci_task_root                         # ci_runner/ci_task/
 ├── repository_source_root               # ci_task/source/
-├── shared_venv_dir                      # ci_task/.venv/
-├── shared_venv_python                   # ci_task/.venv/bin/python
-├── pip_lock_path                        # ci_runner/pip.lock
+├── repository_env_root                  # ci_task/envs/
+├── controller_pip_lock_path             # ci_runner/pip.lock
 └── device_workflow_result_root           # ci_task/result/
+
+repository_environment_paths             # 按 repository_name 推导，仅用于当前 Job
+├── venv_dir                             # ci_task/envs/<库名>/.venv/
+├── venv_python                          # ci_task/envs/<库名>/.venv/bin/python
+├── pip_lock_path                         # ci_task/envs/<库名>/pip.lock
+└── ready_marker                          # ci_task/envs/<库名>/.venv-ready
 
 executor_state
 ├── controller_input_transport          # 当前 SSH 会话的 stdin

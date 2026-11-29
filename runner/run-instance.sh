@@ -16,8 +16,8 @@ unset ACTIONS_RUNNER_HOOK_JOB_STARTED ACTIONS_RUNNER_HOOK_JOB_COMPLETED ACTIONS_
 export CI_RUNNER_CORE_ROOT="$core_root"
 export CI_SUBMITTER_PATH="${CI_SUBMITTER_PATH:-$core_root/runner/submitter/submitter.py}"
 export CI_SUBMITTER_CONFIG="${CI_SUBMITTER_CONFIG:-$core_root/runner/submitter/submitter.toml}"
-# Controller report dependency installs share the local executor's pip lock.
-# Merely export the path; the executor owns that directory.
+# Controller report dependency installs use the root lock, independently of
+# repository test locks. Merely export the path; the executor owns that directory.
 export CI_PIP_LOCK="${CI_PIP_LOCK:-$(dirname -- "$core_root")/ci_runner/pip.lock}"
 cd -- "$instance"
 exec ./run.sh

@@ -121,9 +121,11 @@ def deploy_executor(args):
     copy_deployment_source(bundle_path, source_path)
     executor_dir.mkdir(parents=True, exist_ok=True)
     (executor_root / "ci_task").mkdir(exist_ok=True)
-    pip_lock = executor_root / "pip.lock"
-    if not pip_lock.exists():
-        pip_lock.touch()
+    # Controller report installs retain their original lock. Each repository's
+    # test environment and lock are created on demand by executor.py.
+    controller_pip_lock = executor_root / "pip.lock"
+    if not controller_pip_lock.exists():
+        controller_pip_lock.touch()
 
     for name in ("executor.py", "job_worker.py", "ci_pytest_progress.py"):
         shutil.copy2(bundle_path / name, executor_dir / name)
@@ -138,7 +140,7 @@ def main():
     nodes = sorted(path.stem for path in (Path(__file__).resolve().parent / "nodes").glob("*.toml"))
     parser.add_argument("--node", required=True, choices=nodes)
     parser.add_argument("--root", help="Runtime ci_runner root (defaults to node configuration)")
-    parser.add_argument("--python", help="Local Python used for the executor, workers, and shared venv")
+    parser.add_argument("--python", help="Local Python used for the executor, workers, and repository venvs")
     args = parser.parse_args()
     try:
         deploy_executor(args)

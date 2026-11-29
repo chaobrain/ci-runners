@@ -4,6 +4,7 @@
 import argparse
 import asyncio
 import json
+import os
 import shutil
 import signal
 import subprocess
@@ -30,29 +31,46 @@ class ExecutorConfig:
 
 
 @dataclass(frozen=True)
+class RepositoryEnvironmentPaths:
+    venv_dir: Path
+    venv_python: Path
+    pip_lock_path: Path
+
+    @property
+    def ready_marker(self) -> Path:
+        return self.venv_dir.parent / ".venv-ready"
+
+
+@dataclass(frozen=True)
 class ExecutorPaths:
     job_worker_program_path: Path
     ci_task_root: Path
     repository_source_root: Path
-    shared_venv_dir: Path
-    shared_venv_python: Path
-    pip_lock_path: Path
+    repository_env_root: Path
+    controller_pip_lock_path: Path
     device_workflow_result_root: Path
 
     @classmethod
     def from_config(cls, config):
         ci_task_root = config.executor_root_dir / "ci_task"
-        shared_venv_dir = ci_task_root / ".venv"
         # The two programs are deployed together and can also be run from the
         # source directory while developing the executor.
         return cls(
             job_worker_program_path=Path(__file__).resolve().with_name("job_worker.py"),
             ci_task_root=ci_task_root,
             repository_source_root=ci_task_root / "source",
-            shared_venv_dir=shared_venv_dir,
-            shared_venv_python=shared_venv_dir / "bin" / "python",
-            pip_lock_path=config.executor_root_dir / "pip.lock",
+            repository_env_root=ci_task_root / "envs",
+            controller_pip_lock_path=config.executor_root_dir / "pip.lock",
             device_workflow_result_root=ci_task_root / "result",
+        )
+
+    def repository_environment(self, repository_name) -> RepositoryEnvironmentPaths:
+        directory = self.repository_env_root / checked_path_segment(repository_name)
+        venv_dir = directory / ".venv"
+        return RepositoryEnvironmentPaths(
+            venv_dir=venv_dir,
+            venv_python=venv_dir / "bin" / "python",
+            pip_lock_path=directory / "pip.lock",
         )
 
 
@@ -149,11 +167,30 @@ def receive_repository_source(config, repository_name, source_stream):
         Path(staging_dir).rename(repository_source_dir)
 
 
-def ensure_shared_venv(config, paths):
-    if not paths.shared_venv_python.is_file():
-        subprocess.run([str(config.base_python_path), "-m", "venv", str(paths.shared_venv_dir)],
-                       stdout=sys.stderr, check=True)
-    return paths.shared_venv_python
+def ensure_shared_venv(config: ExecutorConfig, paths: RepositoryEnvironmentPaths) -> Path:
+    # Only the parent's serial preparation queue creates environments. A venv
+    # that was already given to workers (or its lock) must not be replaced.
+    def venv_files_valid():
+        return (paths.venv_python.is_file() and os.access(paths.venv_python, os.X_OK)
+                and (paths.venv_dir / "pyvenv.cfg").is_file())
+
+    if paths.ready_marker.is_file():
+        if not venv_files_valid() or not paths.pip_lock_path.is_file():
+            raise RuntimeError(f"Ready repository environment is incomplete: {paths.venv_dir}")
+        return paths.venv_python
+
+    paths.pip_lock_path.parent.mkdir(parents=True, exist_ok=True)
+    paths.pip_lock_path.touch(exist_ok=True)
+    # A failed or interrupted creation can leave bin/python behind. Until the
+    # ready marker exists no worker can have used this environment.
+    if paths.venv_dir.exists():
+        shutil.rmtree(paths.venv_dir)
+    subprocess.run([str(config.base_python_path), "-m", "venv", str(paths.venv_dir)],
+                   stdout=sys.stderr, check=True)
+    if not venv_files_valid():
+        raise RuntimeError(f"Repository virtual environment was not created: {paths.venv_dir}")
+    paths.ready_marker.touch()
+    return paths.venv_python
 
 
 def send_device_workflow_report(config, workflow_id, output_stream):
@@ -279,14 +316,14 @@ class Executor:
         job.repository_source_dir = destination
         return destination
 
-    def build_job_spec(self, job):
+    def build_job_spec(self, job, repository_paths):
         return {
             "slurm_job_id": job.slurm_job_id,
             "workflow_id": job.workflow_id,
             "repository_source_dir": str(job.repository_source_dir),
             "job_result_dir": str(job.job_result_dir),
-            "shared_venv_python": str(self.paths.shared_venv_python),
-            "pip_lock_path": str(self.paths.pip_lock_path),
+            "shared_venv_python": str(repository_paths.venv_python),
+            "pip_lock_path": str(repository_paths.pip_lock_path),
             "task_command": job.task_command,
             "task_environment": job.task_environment,
             "task_inputs": job.task_inputs,
@@ -299,16 +336,17 @@ class Executor:
             job = self.executor_jobs_by_slurm_id[slurm_job_id]
             try:
                 self.create_job_result_dir(job)
+                repository_paths = self.paths.repository_environment(job.repository_name)
                 if not job.cancel_requested:
                     await self.ensure_local_repository_source(job)
                     if not job.cancel_requested:
-                        await asyncio.to_thread(ensure_shared_venv, self.config, self.paths)
+                        await asyncio.to_thread(ensure_shared_venv, self.config, repository_paths)
                         job.local_job_resources = resolve_local_job_resources(job.slurm_allocation, self.config)
                 if job.cancel_requested:
                     (job.job_result_dir / "console.log").write_text("CI workflow cancelled before job launch.\n")
                     await self.record_job_completion(job, 143)
                 else:
-                    await self.launch_job_worker(job, self.build_job_spec(job))
+                    await self.launch_job_worker(job, self.build_job_spec(job, repository_paths))
             except Exception as error:
                 if job.job_worker_process is not None:
                     await self.stop_job_worker(job)
@@ -467,7 +505,7 @@ class Executor:
 
     async def run_executor(self):
         self.paths.ci_task_root.mkdir(parents=True, exist_ok=True)
-        self.paths.pip_lock_path.touch(exist_ok=True)
+        self.paths.controller_pip_lock_path.touch(exist_ok=True)
         await self.open_controller_channel()
         await self.send_to_submitter({"type": "ready", "executor_name": self.config.executor_name})
         tasks = [asyncio.create_task(coroutine()) for coroutine in (

@@ -4,7 +4,7 @@
 
 完整设计见 [External Slurm CI 集群方案](../docs/ci-runners_v3.md)。提交器、执行器、worker、仓库 CI 转接及 [用户态 Slurm 部署](../SLURM/README.md) 已采用新架构。实际集群将部署到后续的新用户和环境。
 
-统一部署入口位于 [deployment/](../deployment/README.md)。提交器在控制设备上部署，执行器在各计算设备分别部署；运行目录结构保持兼容，不复制实际密钥或 Runner 凭据。
+统一部署入口位于 [deployment/](../deployment/README.md)。提交器在控制设备上部署，执行器在各计算设备分别部署；部署入口和节点配置保持兼容，不复制实际密钥或 Runner 凭据。
 
 保留全部现有测试内容、CI 类型和覆盖面；GitHub Hosted 后续单独规划。V3 的历史测试依赖映射由控制器统一持久化，仓库仍负责生成映射、校验及影响分析。
 
@@ -13,8 +13,8 @@
 1. CI 选测并生成 `ci_task_list`，`.github/submit_slurm.py` 调用 `submitter.py submit` 的 `submit_ci_task_list()` 入口，常驻提交器通过 `enqueue_ci_task_list()` 登记并入队。
 2. 提交器逐个提交 `sbatch --external`。资源分配后，从 Slurm 取得执行节点、CPU/GPU 编号和内存。
 3. 提交器主动建立到各已配置设备的 SSH 长连接，通过远端 `executor/run.sh serve` 启动执行器，并在该通道下发任务。
-4. 任务到达时，执行器在 `ci_task/` 中创建所需目录，经控制通道请求源码；提交器主动 SSH 到该设备发送完整 checkout。执行器使用收到的源码、读取本机资源配置，并在需要时以 `python -m venv` 创建环境。
-5. 执行器为每个 Job 启动独立 Python 程序 `job_worker.py`，经 stdin 传入任务、本机资源、共享 venv 和各 Job 独立结果路径，worker 执行 `.github/ci_linux.sh <stage>`。普通任务共用 `ci_task/.venv/`；pip 安装通过同一个文件锁串行执行，pytest 并行。
+4. 任务到达时，执行器在 `ci_task/` 中创建所需目录，经控制通道请求源码；提交器主动 SSH 到该设备发送完整 checkout。执行器使用收到的源码、读取本机资源配置，并按仓库名称在 `ci_task/envs/<库名>/` 中按需创建共享 venv 及 pip 安装锁。
+5. 执行器为每个 Job 启动独立 Python 程序 `job_worker.py`，经 stdin 传入任务、本机资源、对应仓库的共享 venv 和安装锁、各 Job 独立结果路径，worker 执行 `.github/ci_linux.sh <stage>`。同一设备上同仓库的普通任务共享 `.venv/`；同仓库 pip 安装串行，不同仓库的安装和测试可以并行。
 6. `job_worker.py` 每 5 秒通过 stdout JSON 向执行器报告；执行器每 5 秒经 SSH 汇报给提交器，提交器转发给 CI Runner。
 7. 子进程结束后写本地结果目录。提交器释放 Slurm 分配；本次 CI 全部测试结束后，各执行器整理报告并通知提交器。提交器主动 SSH 获取报告，保存后确认，执行器才清理本地数据。提交器在本机调用原有 workflow 级 coverage/test-map 整理命令，最后返回 CI 结果。
 
@@ -31,7 +31,7 @@
 | `.github/ci_workflow_report.py` | 提交器本机合并整个 workflow 的报告及覆盖率、发布校验后的 test-map |
 | `submitter.py` | 常驻提交器、External 作业、主动 SSH 启动执行器、发送源码和获取报告；`submit` 调用 `submit_ci_task_list()`，收到提交确认时保存可选的 `selection.json`，常驻进程用 `enqueue_ci_task_list()` 入队 |
 | `test_map_store.py` | 控制器持久化映射的 `publish`、`fetch` CLI；按仓库、分支和提交保存映射，并按 Git 历史与映射格式选择历史记录 |
-| `executor.py` | 每设备一个父进程，接收源码、创建共享 venv、启动 `job_worker.py`、汇报和整理结果；`serve`、`receive-source`、`send-report` 为远端入口 |
+| `executor.py` | 每设备一个父进程，接收源码、创建按仓库划分的共享 venv 及 pip 安装锁、启动 `job_worker.py`、汇报和整理结果；`serve`、`receive-source`、`send-report` 为远端入口 |
 | `job_worker.py` | 每个 Job 一个独立 Python 程序，通过 stdin 接收 Job 描述，通过 stdout JSON 汇报进度和结果 |
 | `config/submitter.toml`、`config/nodes/*.toml` | 本地提交器设置及每设备的资源配置，不入库 |
 | `../runner/` | 通用 CI Runner 管理脚本；部署后从 `ci_runner_core/source/runner/` 使用 |
@@ -46,10 +46,13 @@
 ci_runner/                       # 每个计算节点
 ├── source/                      # 部署源码
 ├── executor/                    # 执行器程序及节点配置
-├── pip.lock
+├── pip.lock                     # 控制端报告依赖安装锁
 └── ci_task/
     ├── source/<库名>/
-    ├── .venv/
+    ├── envs/<库名>/             # 本轮任务的仓库环境
+    │   ├── .venv/
+    │   ├── .venv-ready
+    │   └── pip.lock
     ├── <job_id>/                # 每个 Job 的独立结果
     └── result/<workflow_id>/    # 设备级汇总报告
 
@@ -65,7 +68,7 @@ ci_runner_core/                  # 提交器设备
 └── result/<workflow_id>/<设备名>/
 ```
 
-`workflow_id` 格式为 `YYYYMMDD-HHMMSS-库名-workflow名`。提交器的报告保留 10 天，workflow 结束后清理相应的待分发源码。`persistent/test_maps/` 独立于单次报告，不参与自动清理。执行器在全部 workflow 结束且报告回传后清空 `ci_task/`，不清理部署代码及 `pip.lock`。每台设备只维护一份虚拟环境。
+`workflow_id` 格式为 `YYYYMMDD-HHMMSS-库名-workflow名`。提交器的报告保留 10 天，workflow 结束后清理相应的待分发源码。`persistent/test_maps/` 独立于单次报告，不参与自动清理。每台设备的同一仓库在本轮任务期间只维护一份共享虚拟环境，不因 Job、workflow 或 CPU/GPU 不同而分开。执行器在全部已登记的 workflow 结束且报告回传成功后清空 `ci_task/`（包括各仓库 venv 和安装锁），不清理部署代码及根目录的控制端 `pip.lock`。下一轮任务重新按需创建环境。
 
 CPU/GPU 真实编号及 NUMA、NVLink 绑定关系以每台设备的本地配置表为准。
 

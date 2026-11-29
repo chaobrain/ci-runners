@@ -1,0 +1,102 @@
+"""Exercise the unified deployment entry without connecting to a cluster."""
+import importlib.util
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+
+from deploy import REPO, prepare_core, prepare_executor
+
+
+class DeploymentTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.config = self.root / "config"
+        (self.config / "nodes").mkdir(parents=True)
+        for name in ("submitter", "inventory", "proxy"):
+            shutil.copy2(REPO / f"templates/{name}.toml.example", self.config / f"{name}.toml")
+        shutil.copy2(REPO / "templates/executor.toml.example", self.config / "nodes/node-a.toml")
+
+    def run_deploy(self, *args):
+        return subprocess.run([sys.executable, str(REPO / "deployment/deploy.py"), *map(str, args)],
+                              check=True, capture_output=True, text=True)
+
+    def test_executor_accepts_new_node_name_and_preserves_runtime_state(self):
+        node = "new-device"
+        settings = (self.config / "nodes/node-a.toml").read_text().replace('"node-a"', f'"{node}"')
+        (self.config / f"nodes/{node}.toml").write_text(settings)
+        root = self.root / "executor with spaces"
+        self.run_deploy("executor", "--node", node, "--root", root, "--python", sys.executable,
+                        "--config-dir", self.config)
+        target = root / "executor"
+        config = tomllib.loads((target / "executor.toml").read_text())
+        self.assertEqual(config["executor_name"], node)
+        self.assertEqual(config["executor_root_dir"], str(root))
+        self.assertEqual(config["slurm_cpu_to_os_cpu"], {"0": 0, "1": 1})
+        for name in ("executor.py", "job_worker.py", "ci_pytest_progress.py"):
+            self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/executor" / name).read_bytes())
+        (target / "pip.env").write_text("# local settings\n")
+        (root / "ci_task/state").touch()
+        self.run_deploy("executor", "--node", node, "--root", root, "--python", sys.executable,
+                        "--config-dir", self.config)
+        self.assertEqual((target / "pip.env").read_text(), "# local settings\n")
+        self.assertTrue((root / "ci_task/state").is_file())
+
+    def test_map_only_requires_no_vendor_and_preserves_existing_configuration(self):
+        root = self.root / "core"
+        target = root / "runner/submitter"
+        target.mkdir(parents=True)
+        (target / "submitter.toml").write_text("existing = true\n")
+        self.run_deploy("core", "--root", root, "--map-store-only",
+                        "--config-dir", self.root / "missing-config", "--vendor-dir", self.root / "missing-vendor")
+        self.assertEqual((target / "submitter.toml").read_text(), "existing = true\n")
+        self.assertTrue((root / "persistent/test_maps").is_dir())
+        self.assertFalse((root / "slurm").exists())
+        for name in ("submitter.py", "test_map_store.py"):
+            self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/submitter" / name).read_bytes())
+
+    def test_core_assembly_contains_only_selected_configuration_and_fresh_vendor(self):
+        vendor = self.root / "vendor"
+        runner = vendor / "runner-template-2.338.2"
+        (runner / "bin").mkdir(parents=True)
+        for name in ("config.sh", "run.sh", "bin/Runner.Listener"):
+            (runner / name).touch()
+        (runner / "link").symlink_to("run.sh")
+        (vendor / "slurm-26.11.0.tar.bz2").touch()
+        (self.config / "token.txt").write_text("not for installation")
+        bundle = self.root / "bundle"
+        prepare_core(bundle, self.config, vendor, False)
+        self.assertEqual((bundle / "submitter.toml").read_bytes(), (self.config / "submitter.toml").read_bytes())
+        self.assertEqual((bundle / "SLURM/inventory.toml").read_bytes(), (self.config / "inventory.toml").read_bytes())
+        self.assertFalse((bundle / "token.txt").exists())
+        self.assertTrue((bundle / runner.name / "link").is_symlink())
+        self.assertTrue((bundle / "runner/proxy.toml.example").is_file())
+        (runner / ".credentials").touch()
+        with self.assertRaisesRegex(ValueError, "not clean"):
+            prepare_core(self.root / "dirty-bundle", self.config, vendor, False)
+
+    def test_executor_rejects_config_name_mismatch(self):
+        shutil.copy2(self.config / "nodes/node-a.toml", self.config / "nodes/other.toml")
+        with self.assertRaisesRegex(ValueError, "must match"):
+            prepare_executor(self.root / "bundle", self.config, "other")
+
+    def test_proxy_settings_are_external_and_validated(self):
+        spec = importlib.util.spec_from_file_location("configure_proxy", REPO / "runner/configure-proxy.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        config = self.config / "proxy.toml"
+        settings = module.load_settings(config)
+        self.assertEqual(settings["upstream_host"], "proxy.example.invalid")
+        self.assertEqual(settings["runner_count"], 2)
+        config.write_text(config.read_text().replace("runner_count = 2", "runner_count = 0"))
+        with self.assertRaisesRegex(ValueError, "runner_count"):
+            module.load_settings(config)
+
+
+if __name__ == "__main__":
+    unittest.main()

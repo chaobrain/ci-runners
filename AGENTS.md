@@ -2,8 +2,11 @@
 
 Self-hosted GitHub Actions runners shared by chaobrain projects: host setup, the
 executor, the pre-job hook, and the actions and reusable workflows that projects call.
-The contract is [docs/design.md](docs/design.md); onboarding is
-[docs/consumers.md](docs/consumers.md).
+The current `version_3` migration follows [docs/ci-runners_v3.md](docs/ci-runners_v3.md)
+and [deployment/README.md](deployment/README.md). The legacy design and consumer onboarding
+documents remain available on `main`; references to their sections below describe
+the prior version and should not be assumed to define the new implementation.
+The general collaboration and inventory rules still apply during migration.
 
 ## Working agreement
 

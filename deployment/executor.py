@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Install the standalone CI executor bundle into a user-owned ci_runner directory."""
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import sys
+import tomllib
+from pathlib import Path
+
+
+def read_node_template(bundle_path, node_name):
+    template_path = bundle_path / "nodes" / f"{node_name}.toml"
+    template_text = template_path.read_text(encoding="utf-8")
+    return tomllib.loads(template_text), template_text
+
+
+def local_path(value):
+    return Path(value).expanduser().resolve()
+
+
+def choose_python_path(explicit_python, runtime_settings, node_settings):
+    candidates = (explicit_python,) if explicit_python else (
+        runtime_settings.get("base_python_path"), node_settings.get("base_python_path"),
+    )
+    for configured_python in candidates:
+        if not configured_python:
+            continue
+        executable = shutil.which(str(Path(configured_python).expanduser()))
+        if executable is None:
+            if explicit_python:
+                raise ValueError(f"Python executable not found: {configured_python}")
+            continue
+        # Keep the named interpreter path; resolving a venv interpreter link
+        # can change which environment Python uses.
+        return Path(executable).absolute()
+    if sys.version_info[:2] == (3, 13):
+        return Path(sys.executable).absolute()
+    python313 = shutil.which("python3.13")
+    if python313:
+        return Path(python313).absolute()
+    raise ValueError("No Python 3.13 path is configured for this node; provide --python PATH")
+
+
+def read_previous_runtime_settings(executor_config_path, node_name):
+    if not executor_config_path.is_file():
+        return {}
+    with executor_config_path.open("rb") as stream:
+        settings = tomllib.load(stream)
+    return settings if settings.get("executor_name") == node_name else {}
+
+
+def copy_deployment_source(bundle_path, source_path):
+    if source_path.resolve() == bundle_path:
+        return
+    if source_path.resolve().is_relative_to(bundle_path):
+        raise ValueError("Deployment root must not contain its source bundle recursively")
+    shutil.copytree(bundle_path, source_path, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git"))
+
+
+def build_executor_settings(args, node_settings, previous_settings, executor_root):
+    # The submitter initiates SSH; the executor has no remote address or
+    # private SSH key configuration of its own.
+    return {
+        "executor_name": args.node,
+        "executor_root_dir": str(executor_root),
+        "base_python_path": str(choose_python_path(args.python, previous_settings, node_settings)),
+    }
+
+
+def write_executor_config(config_path, runtime_settings, template_text):
+    # The runtime header changes per deployment. Keep the explicitly reviewed
+    # node CPU/GPU tables and their comments exactly as supplied in the bundle.
+    template_lines = template_text.splitlines(keepends=True)
+    table_start = next(index for index, line in enumerate(template_lines)
+                       if line.strip() == "[slurm_cpu_to_os_cpu]")
+    while table_start and template_lines[table_start - 1].lstrip().startswith("#"):
+        table_start -= 1
+    header = ["# Generated runtime settings by deploy.py."]
+    for key, value in runtime_settings.items():
+        header.append(f"{key} = {json.dumps(value, ensure_ascii=False)}")
+    config_path.write_text("\n".join(header) + "\n\n" + "".join(template_lines[table_start:]), encoding="utf-8")
+
+
+def write_executor_launcher(launcher_path, python_path):
+    launcher_path.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        'script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
+        'if [ -f "$script_dir/pip.env" ]; then\n'
+        '    . "$script_dir/pip.env"\n'
+        'fi\n'
+        f'exec {shlex.quote(python_path)} "$script_dir/executor.py" --config "$script_dir/executor.toml" "$@"\n',
+        encoding="utf-8",
+    )
+    launcher_path.chmod(0o755)
+
+
+def deploy_executor(args):
+    if os.getuid() == 0:
+        raise ValueError("Deploy as the ordinary CI executor user, not root")
+    bundle_path = Path(__file__).resolve().parent
+    node_settings, template_text = read_node_template(bundle_path, args.node)
+    root_setting = args.root or node_settings.get("executor_root_dir")
+    if not root_setting:
+        raise ValueError(f"--root PATH is required for {args.node}")
+    executor_root = local_path(root_setting)
+    source_path = executor_root / "source"
+    executor_dir = executor_root / "executor"
+    config_path = executor_dir / "executor.toml"
+    previous_settings = read_previous_runtime_settings(config_path, args.node)
+    runtime_settings = build_executor_settings(args, node_settings, previous_settings, executor_root)
+
+    # Verify the entire standalone bundle before creating runtime directories.
+    for name in ("executor.py", "job_worker.py", "ci_pytest_progress.py"):
+        if not (bundle_path / name).is_file():
+            raise FileNotFoundError(f"Missing executor bundle file: {name}")
+    copy_deployment_source(bundle_path, source_path)
+    executor_dir.mkdir(parents=True, exist_ok=True)
+    (executor_root / "ci_task").mkdir(exist_ok=True)
+    pip_lock = executor_root / "pip.lock"
+    if not pip_lock.exists():
+        pip_lock.touch()
+
+    for name in ("executor.py", "job_worker.py", "ci_pytest_progress.py"):
+        shutil.copy2(bundle_path / name, executor_dir / name)
+    write_executor_config(config_path, runtime_settings, template_text)
+    write_executor_launcher(executor_dir / "run.sh", runtime_settings["base_python_path"])
+    print(f"Executor installed: {executor_dir}")
+    print(f"Submitter SSH entry: {executor_dir / 'run.sh'} serve")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    nodes = sorted(path.stem for path in (Path(__file__).resolve().parent / "nodes").glob("*.toml"))
+    parser.add_argument("--node", required=True, choices=nodes)
+    parser.add_argument("--root", help="Runtime ci_runner root (defaults to node configuration)")
+    parser.add_argument("--python", help="Local Python used for the executor, workers, and shared venv")
+    args = parser.parse_args()
+    try:
+        deploy_executor(args)
+    except (OSError, ValueError, KeyError) as error:
+        parser.exit(1, f"Deployment: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

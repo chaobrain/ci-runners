@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 from test_map_store import TestMapStore, write_selection
@@ -134,6 +135,64 @@ class TestMapStoreTest(unittest.TestCase):
         )
         self.assertIn(self.main, completed.stdout)
         self.assertEqual(json.loads(self.destination.read_text()), doc)
+
+    def bundle(self, sha, version=1, payload=b"opaque database bytes"):
+        source = self.root / "baseline.zip"
+        with zipfile.ZipFile(source, "w") as archive:
+            archive.writestr("manifest.json", json.dumps({"sha": sha, "version": version}))
+            archive.writestr("db/part.sqlite", payload)
+        return source
+
+    def test_bundle_storage_is_opaque_and_compatible_with_json_maps(self):
+        old = self.store.publish_bundle("org/project", "main", self.base, self.bundle(self.base))
+        source = self.bundle(self.main, payload=b"\x00\x01database with arbitrary content")
+        expected = source.read_bytes()
+        good = self.store.publish_bundle("org/project", "main", self.main, source)
+        incompatible = self.store.publish_bundle("org/project", "main", self.head, self.bundle(self.head, 2))
+        divergent = self.store.publish_bundle("org/project", "main", self.other, self.bundle(self.other))
+        self.publish(self.main)
+        for index, path in enumerate((old, good, incompatible, divergent), 1):
+            os.utime(path, ns=(index, index))
+        destination = self.root / "download" / "baseline.zip"
+        self.assertEqual(self.store.fetch_bundle("org/project", "main", self.checkout, 1, destination), self.main)
+        self.assertEqual(destination.read_bytes(), expected)
+        self.assertEqual(self.fetch(), self.main)
+        self.assertEqual(good.suffix, ".zip")
+        self.assertIsNone(self.store.fetch_bundle("org/project", "main", self.checkout, 9, destination))
+        self.assertFalse(destination.exists())
+
+    def test_bundle_manifest_and_corruption_are_checked_without_extracting(self):
+        good = self.store.publish_bundle("org/project", "main", self.base, self.bundle(self.base))
+        newer = self.store.publish_bundle("org/project", "main", self.main, self.bundle(self.main))
+        newer.write_bytes(b"invalid ZIP")
+        destination = self.root / "download" / "baseline.zip"
+        self.assertEqual(self.store.fetch_bundle("org/project", "main", self.checkout, 1, destination), self.base)
+        self.assertEqual(destination.read_bytes(), good.read_bytes())
+        with self.assertRaisesRegex(ValueError, "commit"):
+            self.store.publish_bundle("org/project", "main", self.head, self.bundle(self.base))
+        source = self.root / "missing-manifest.zip"
+        with zipfile.ZipFile(source, "w") as archive:
+            archive.writestr("db/part.sqlite", "opaque")
+        with self.assertRaisesRegex(ValueError, "manifest"):
+            self.store.publish_bundle("org/project", "main", self.head, source)
+        with self.assertRaises(ValueError):
+            self.store.publish_bundle("org/project", "main", self.head, newer)
+
+    def test_bundle_cli_round_trip_and_atomic_replacement(self):
+        script = Path(__file__).with_name("test_map_store.py")
+        command = [sys.executable, str(script), "--core-root", str(self.root / "core")]
+        identity = ["--repository", "org/project", "--branch", "main"]
+        for payload in (b"old", b"new"):
+            source = self.bundle(self.main, payload=payload)
+            subprocess.run([*command, "publish-bundle", *identity, "--sha", self.main, "--source", str(source)],
+                           check=True, capture_output=True)
+        destination = self.root / "download" / "baseline.zip"
+        subprocess.run([*command, "fetch-bundle", *identity, "--checkout", str(self.checkout), "--version", "1",
+                        "--destination", str(destination)], check=True, capture_output=True)
+        self.assertEqual(destination.read_bytes(), source.read_bytes())
+        with zipfile.ZipFile(destination) as archive:
+            self.assertEqual(archive.read("db/part.sqlite"), b"new")
+        self.assertEqual(len(list(self.store.directory("org/project", "main").glob("*.zip"))), 1)
 
     def test_selection_is_preserved_in_the_run_result_only(self):
         report = self.root / "core/result/run"

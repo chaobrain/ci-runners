@@ -1,2 +1,34 @@
 __pycache__/
 *.pyc
+.ruff_cache/
+.pytest_cache/
+.venv/
+
+# Locally supplied upstream distributions; used when building deploy bundles.
+/vendor/
+runner-template-2.338.2/
+slurm-*.tar.bz2
+
+# Separate consumer checkouts and local runtime state.
+/git_test/
+/deploy/
+/config/
+token.txt
+runner_token
+orgtoken
+remove_token
+id_ed25519
+*.key
+.credentials
+.credentials_rsaparams
+.env
+.runner
+.path
+_work/
+_diag/
+
+# Concrete machine settings from the V3 migration. Replace with portable
+# configuration templates before including them in repository history.
+**/submitter.toml
+**/nodes/*.toml
+**/SLURM/inventory.toml

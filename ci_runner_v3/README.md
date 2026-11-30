@@ -1,0 +1,98 @@
+# BrainCell CI External Slurm
+
+目标架构：CI Runner 只运行在提交器设备；Slurm 只分配资源；每台设备有一个普通用户执行器。所有跨设备通信与文件传输通过 SSH，不使用 NFS 或预创建 workspace。
+
+完整设计见 [External Slurm CI 集群方案](../docs/ci-runners_v3.md)。提交器、执行器、worker、仓库 CI 转接及 [用户态 Slurm 部署](../SLURM/README.md) 已采用新架构。实际集群将部署到后续的新用户和环境。
+
+统一部署入口位于 [deployment/](../deployment/README.md)。提交器在控制设备上部署，执行器在各计算设备分别部署；部署入口和节点配置保持兼容，不复制实际密钥或 Runner 凭据。
+
+保留全部现有测试内容、CI 类型和覆盖面；GitHub Hosted 后续单独规划。V3 的历史测试依赖映射由控制器统一持久化，仓库仍负责生成映射、校验及影响分析。
+
+## 调用流程
+
+1. CI 选测并生成 `ci_task_list`，`.github/submit_slurm.py` 调用 `submitter.py submit` 的 `submit_ci_task_list()` 入口，常驻提交器通过 `enqueue_ci_task_list()` 登记并入队。
+2. 提交器为每个 workflow 准备独立源码快照，允许同仓库不同 workflow 同时提交 `sbatch --external`。资源分配后，从 Slurm 取得执行节点、CPU/GPU 编号和内存。
+3. 提交器主动建立到各已配置设备的 SSH 长连接，通过远端 `executor/run.sh serve` 启动执行器，并在该通道下发任务。
+4. 任务到达时，执行器在 `ci_task/` 中创建所需目录，经控制通道请求源码；提交器主动 SSH 到该设备发送该 workflow 的完整 checkout。执行器使用 `workflow_id` 选择源码，并在 `ci_task/envs/<workflow_id>/` 中按需创建共享 venv 及 pip 安装锁。
+5. 执行器为每个 Job 启动独立 Python 程序 `job_worker.py`，经 stdin 传入任务、本机资源、对应 workflow 的共享 venv 和安装锁、各 Job 独立结果路径，worker 执行 `.github/ci_linux.sh <stage>`。同一设备上同一 workflow 的普通任务共享 `.venv/`；同 workflow pip 安装串行，不同 workflow 的安装和测试可以并行。`CI_VENV_SCOPE=workflow` 声明该隔离契约，仓库可直接在 `VIRTUAL_ENV` 中通过 `CI_PIP_LOCK` 一次准备自身依赖；未声明作用域的旧执行器不会被标记为 workflow 隔离。
+6. `job_worker.py` 每 5 秒通过 stdout JSON 向执行器报告；执行器每 5 秒经 SSH 汇报给提交器，提交器转发给 CI Runner。
+7. 子进程结束后写本地结果目录。提交器释放 Slurm 分配；本次 CI 全部测试结束后，各执行器整理报告并通知提交器。提交器主动 SSH 获取报告，保存后确认，执行器只清理该 workflow 的本地数据。提交器在本机串行运行各 workflow 的原有 coverage/test-map 整理命令，兼容共享控制 Python 环境，不阻塞其他 workflow 的计算任务，最后返回 CI 结果。
+
+## 代码组织
+
+| 入口 | 职责 |
+|---|---|
+| `.github/submit_slurm.py` | `send_ci_task_list_to_submitter()` 将完整任务列表接入提交器并显示进度，不直接调用 Slurm |
+| `.github/ci_slurm_output.py` | 将原有 JSON 通信渲染成 Actions 分组、实时状态、任务控制台日志、错误注释与最终 Summary |
+| `ci_pytest_progress.py`、`.github/ci_pytest_progress.py` | 同一份 pytest 事件聚合实现，保留原生 session 统计和历史 subtest 兼容 |
+| `.github/ci_linux.sh` | 统一测试入口，使用共享环境和 pip 锁，保留原有阶段依赖及执行顺序 |
+| `.github/ci_stages.sh` | 具体测试与报告整理命令 |
+| `.github/ci_install.py` | 当前 Python 环境中的阶段依赖准备，由 `ci_linux.sh` 加锁调用 |
+| `.github/ci_workflow_report.py` | 提交器本机合并整个 workflow 的报告及覆盖率、发布校验后的 test-map |
+| `submitter.py` | 常驻提交器、External 作业、主动 SSH 启动执行器、发送源码和获取报告；`submit` 调用 `submit_ci_task_list()`，收到提交确认时保存可选的 `selection.json`，常驻进程用 `enqueue_ci_task_list()` 入队 |
+| `test_map_store.py` | 控制器持久化映射的 `publish`、`fetch` CLI；按仓库、分支和提交保存映射，并按 Git 历史与映射格式选择历史记录 |
+| `executor.py` | 每设备一个父进程，按 workflow 接收源码、创建共享 venv 及 pip 安装锁、启动 `job_worker.py`、汇报和整理结果；`serve`、`receive-source`、`send-report` 为远端入口 |
+| `job_worker.py` | 每个 Job 一个独立 Python 程序，通过 stdin 接收 Job 描述，通过 stdout JSON 汇报进度和结果 |
+| `config/submitter.toml`、`config/nodes/*.toml` | 本地提交器设置及每设备的资源配置，不入库 |
+| `../runner/` | 通用 CI Runner 管理脚本；部署后从 `ci_runner_core/source/runner/` 使用 |
+
+已移除 `.github/run_ci_task.py`，将环境管理交给执行器，仓库专属依赖安装交给 `ci_linux.sh`。保留 `.github` 的测试选择、分片、所有测试阶段和原有报告判定。现有 wheel-only 纯净安装验证仍作为测试自身的临时隔离环境保留，不为普通 Job 单独创建 venv。
+
+控制设备也可运行一个执行器。节点列表、资源映射及 SSH 连接信息由本地 `config/` 决定，其他计算设备不部署 Slurmd 或控制 Runner。
+
+## 部署后的文件结构
+
+```text
+ci_runner/                       # 每个计算节点
+├── source/                      # 部署源码
+├── executor/                    # 执行器程序及节点配置
+├── pip.lock                     # 控制端报告依赖安装锁
+└── ci_task/
+    ├── source/<workflow_id>/    # 同 workflow 的源码；发布锁位于 source/.locks/
+    ├── envs/<workflow_id>/      # 同 workflow 在本节点的测试环境
+    │   ├── .venv/
+    │   ├── .venv-ready
+    │   └── pip.lock
+    ├── <job_id>/                # 每个 Job 的独立结果
+    └── result/<workflow_id>/    # 设备级汇总报告
+
+ci_runner_core/                  # 提交器设备
+├── source/                      # 部署源码
+├── ssh/<设备名>/id_ed25519{,.pub} # 按设备集中存放 SSH 密钥对
+├── slurm/
+├── runner/
+│   ├── submitter/              # submitter.py、test_map_store.py 及启动脚本
+│   └── source/<workflow_id>/    # 待分发的测试源码
+├── gitrunner/
+├── persistent/test_maps/        # 跨运行的历史依赖映射
+└── result/<workflow_id>/<设备名>/
+```
+
+`workflow_id` 格式为 `YYYYMMDD-HHMMSS-库名-workflow名-UUID`，随机 UUID 由提交器生成并通过独占创建结果目录保留 ID；客户端协议不变。提交器的报告保留 10 天，workflow 结束后清理相应的待分发源码，未完成的源码传输保留其快照。`persistent/test_maps/` 独立于单次报告，不参与自动清理。每台设备为每个 workflow 按需维护一份共享虚拟环境，不因 Job 或 CPU/GPU 不同而分开。单个 workflow 的所有任务退出、报告回传成功后只清理其本地源码、venv、锁及报告；失败数据保留，不影响其他 workflow。部署代码、`ci_task/` 根目录及根目录的控制端 `pip.lock` 不删除。
+
+源码传输入口为 `receive-source <repository> <workflow_id>`；更新时必须在现有任务及报告完成后同步更新提交器和所有执行器。旧的仓库级或设备级任务目录不自动迁移或删除。
+
+CPU/GPU 真实编号及 NUMA、NVLink 绑定关系以每台设备的本地配置表为准。
+
+## 程序入口
+
+完成后续 Slurm 部署、SSH 授权及源码安装后，按以下方式启动程序（配置路径可按各设备调整）：
+
+```bash
+# 提交器设备
+python3 submitter/submitter.py --config ../config/submitter.toml serve
+
+# 不需要在执行器端手动启动常驻服务；提交器经 SSH 调用远端 executor/run.sh serve。
+```
+
+提交器采用 `submitter.toml` 指定的 Slurm 命令及 `SLURM_CONF`，继承当前普通用户的认证环境；启动前加载 `../SLURM/deploy.py --prefix <安装前缀> env` 输出的环境，其中包含私有 `SLURM_SACK_SOCKET`。GPU External 节点通过动态创建及明确的 `gres.conf` 声明得到设备级 GRES `IDX`，提交器不自行猜测 GPU。参见 [用户态 Slurm 部署](../SLURM/README.md)。
+
+`serve` 初始化 `ci_runner_core/ssh/<设备名>/`，权限 0700，不自动生成密钥。每台设备的私钥仅保存在提交器 `ssh/<设备名>/id_ed25519`（0600），将公钥加入该设备执行用户的 `~/.ssh/authorized_keys`。在提交器 `submitter.toml` 的 `[executors.<设备名>]` 中设置 `ssh_target` 和远端 `executor_root`；尚未接入的节点可以留空。控制、源码和报告连接共用该私钥。执行器不保存私钥，也不发起 SSH。
+
+Git 仓库使用 `CI_SUBMITTER_PATH` 指定部署后的 `submitter.py`；未指定时从部署 Runner 提供的 `CI_RUNNER_CORE_ROOT` 推导。可选 `CI_SUBMITTER_CONFIG` 指定配置。V3 使用同目录的 `test_map_store.py` 发布全量映射、获取兼容且为当前 HEAD 祖先的历史映射；没有适用记录时按仓库既有规则运行全量测试。GitHub Hosted 仍使用其自身的 artifact 路径。
+
+已有控制器可通过 `../deployment/deploy.py core --root <core_root> --map-store-only` 仅安装映射存储和提交 CLI，不重启常驻服务，也不修改 Slurm 配置。
+
+未指定 `partition` 时，从本地提交器配置的 `cpu_partitions` 或 `gpu_partitions` 选择默认分区；显式 `partition` 优先。未配置分区时应显式指定。
+
+本机自测：在 `submitter/` 下运行 `python3 -m unittest submitter_test test_map_store_test`，在 `executor/` 下运行 `python3 -m unittest executor_test`。无需连接真实 Slurm 或计算设备。

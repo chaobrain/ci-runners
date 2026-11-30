@@ -1,0 +1,1129 @@
+#!/usr/bin/env python3
+"""External Slurm submitter. Only the serve process owns CI/Slurm state."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import sys
+import tarfile
+import tempfile
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from uuid import uuid4
+
+import tomllib
+
+from test_map_store import write_selection
+
+JSON_LINE_LIMIT = 64 * 1024 * 1024
+ACTIVE_SLURM_STATES = {"PENDING", "CONFIGURING", "RUNNING"}
+
+
+def path_component(value: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", value) or value in {".", ".."}:
+        raise ValueError(f"invalid path component: {value!r}")
+    return value
+
+
+def workflow_identifier(context: dict) -> str:
+    started_at = context["workflow_started_at"]
+    if not re.fullmatch(r"[0-9]{8}-[0-9]{6}", started_at):
+        raise ValueError("workflow_started_at must use YYYYMMDD-HHMMSS")
+    repository = path_component(context["repository_name"])
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "-", context["workflow_name"]).strip("-.")
+    return f"{started_at}-{repository}-{path_component(name)}-{uuid4().hex}"
+
+
+@dataclass(frozen=True)
+class SubmitterConfig:
+    core_root: Path
+    slurm_bin_dir: Path
+    slurm_conf_path: Path
+    executor_names: frozenset[str]
+    poll_interval: float = 5.0
+    cpu_partitions: str = ""
+    gpu_partitions: str = ""
+    executors: dict[str, dict] = field(default_factory=dict)
+
+    @property
+    def submitter_socket_path(self) -> Path:
+        return self.core_root / "runner" / "submitter" / "submitter.sock"
+
+    @property
+    def repository_source_root(self) -> Path:
+        return self.core_root / "runner" / "source"
+
+    @property
+    def workflow_result_root(self) -> Path:
+        return self.core_root / "result"
+
+    @property
+    def ssh_root(self) -> Path:
+        return self.core_root / "ssh"
+
+
+def load_submitter_config(config_path: Path) -> SubmitterConfig:
+    with config_path.open("rb") as stream:
+        settings = tomllib.load(stream)
+    poll_interval = float(settings.get("poll_interval", 5))
+    if poll_interval <= 0:
+        raise ValueError("poll_interval must be positive")
+    names = frozenset(path_component(name) for name in settings["executor_names"])
+    if not names:
+        raise ValueError("executor_names is empty")
+    return SubmitterConfig(
+        core_root=Path(settings["core_root"]).expanduser().resolve(),
+        slurm_bin_dir=Path(settings["slurm_bin_dir"]).expanduser().resolve(),
+        slurm_conf_path=Path(settings["slurm_conf_path"]).expanduser().resolve(),
+        executor_names=names,
+        poll_interval=poll_interval,
+        cpu_partitions=settings.get("cpu_partitions", ""),
+        gpu_partitions=settings.get("gpu_partitions", ""),
+        executors=settings.get("executors", {}),
+    )
+
+
+def encode_message(message: dict) -> bytes:
+    return (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+async def read_message(reader: asyncio.StreamReader) -> dict | None:
+    line = await reader.readline()
+    if not line:
+        return None
+    message = json.loads(line)
+    if not isinstance(message, dict):
+        raise ValueError("expected a JSON object")
+    return message
+
+
+async def send_message(writer: asyncio.StreamWriter, message: dict) -> None:
+    writer.write(encode_message(message))
+    await writer.drain()
+
+
+def executor_ssh_command(config: SubmitterConfig, executor_name: str, *args: str) -> list[str]:
+    settings = config.executors[executor_name]
+    identity = config.ssh_root / executor_name / "id_ed25519"
+    remote_program = str(Path(settings["executor_root"]) / "executor/run.sh")
+    return [
+        "ssh", "-T", "-i", str(identity), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+        settings["ssh_target"], shlex.join([remote_program, *args]),
+    ]
+
+
+def archive_repository(source: Path, stream) -> None:
+    with tarfile.open(fileobj=stream, mode="w|") as archive:
+        for entry in sorted(source.iterdir()):
+            archive.add(entry, arcname=entry.name)
+    stream.seek(0)
+
+
+def extract_executor_report(stream, destination: Path) -> None:
+    stream.seek(0)
+    destination.mkdir()
+    with tarfile.open(fileobj=stream, mode="r|*") as archive:
+        archive.extractall(path=destination, filter="data")
+
+
+async def stop_ssh_process(process: asyncio.subprocess.Process) -> None:
+    if process.returncode is not None:
+        return
+    try:
+        process.terminate()
+    except ProcessLookupError:
+        return
+    try:
+        await asyncio.wait_for(process.wait(), timeout=5)
+    except TimeoutError:
+        process.kill()
+        await process.wait()
+
+
+def expand_slurm_ids(text: str) -> list[int]:
+    values = []
+    for component in text.split(","):
+        if not re.fullmatch(r"\d+(?:-\d+)?", component):
+            raise ValueError(f"invalid Slurm resource index list: {text!r}")
+        bounds = component.split("-")
+        first, last = int(bounds[0]), int(bounds[-1])
+        if last < first:
+            raise ValueError(f"invalid Slurm resource range: {component}")
+        values.extend(range(first, last + 1))
+    if len(values) != len(set(values)):
+        raise ValueError(f"duplicate Slurm resource index: {text!r}")
+    return values
+
+
+def parse_slurm_job_allocation(output: str, requested_resources: dict) -> dict:
+    """Read actual allocation, not the requested CPU/GPU counts.
+
+    Slurm prints one detail line per node with -dd. Mem is in MiB.
+    """
+    lines = re.findall(
+        r"^\s*Nodes=(\S+)[ \t]+CPU_IDs=(\S+)[ \t]+Mem=(\d+)[ \t]+GRES=([^\n]*)$",
+        output,
+        flags=re.MULTILINE,
+    )
+    if len(lines) != 1:
+        raise ValueError("expected an allocated single-node Slurm job")
+    node, cpu_ids, memory, gres = lines[0]
+    executor_name = path_component(node)
+    cpus = expand_slurm_ids(cpu_ids)
+    gpus: list[int] = []
+    # Entries have the form gpu:TYPE:COUNT(IDX:0,2-3), including their
+    # internal commas. Parse each entire entry rather than splitting on comma.
+    gpu_entries = re.findall(r"gpu(?::[^:(), ]+)?:(\d+)(?:\(IDX:([^)]*)\))?", gres)
+    for count_text, indices in gpu_entries:
+        count = int(count_text)
+        if count == 0:
+            continue
+        if not indices:
+            raise ValueError(f"assigned GPUs have no concrete GRES indices: {gres!r}")
+        ids = expand_slurm_ids(indices)
+        if len(ids) != count:
+            raise ValueError(f"GPU allocation count does not match indices: {gres!r}")
+        gpus.extend(ids)
+    if len(gpus) != len(set(gpus)) or len(gpus) != int(requested_resources.get("gpus", 0)):
+        raise ValueError(f"unexpected GPU allocation: {gres!r}")
+    if len(cpus) < int(requested_resources["cpus"]):
+        raise ValueError("allocated CPUs are fewer than requested")
+    return {
+        "executor_name": executor_name,
+        "cpu_ids": cpus,
+        "gpu_ids": gpus,
+        "memory": int(memory),
+    }
+
+
+def slurm_resource_args(config: SubmitterConfig, resources: dict) -> list[str]:
+    cpus, gpus, minutes = (resources[key] for key in ("cpus", "gpus", "minutes"))
+    if any(type(value) is not int for value in (cpus, gpus, minutes)) or cpus < 1 or gpus < 0 or minutes < 1:
+        raise ValueError("invalid Slurm CPU/GPU/time request")
+    memory = resources["memory"]
+    if not isinstance(memory, str) or not re.fullmatch(r"[1-9]\d*[KMGTP]?", memory, re.I):
+        raise ValueError("invalid Slurm memory request")
+    partition = resources.get("partition") or (config.gpu_partitions if gpus else config.cpu_partitions)
+    if not partition:
+        raise ValueError("no Slurm partition specified or configured for this resource request")
+    args = [
+        "--nodes=1", "--ntasks=1", f"--cpus-per-task={cpus}", f"--mem={memory}",
+        f"--time={minutes}", f"--partition={partition}",
+    ]
+    node = resources.get("node")
+    if node and node != "auto":
+        args.append(f"--nodelist={node}")
+    for key in ("constraint", "account", "qos"):
+        if resources.get(key):
+            args.append(f"--{key}={resources[key]}")
+    if gpus:
+        gres_type = resources.get("gpu_group") or resources.get("gpu_type")
+        args.append(f"--gres=gpu:{gres_type}:{gpus}" if gres_type else f"--gres=gpu:{gpus}")
+    return args
+
+
+class Slurm:
+    """Run client commands in the configured Slurm environment, without executing jobs."""
+
+    def __init__(self, config: SubmitterConfig):
+        self.config = config
+
+    async def run(self, command: str, *args: str) -> str:
+        env = {**os.environ, "SLURM_CONF": str(self.config.slurm_conf_path), "LC_ALL": "C"}
+        # Do not allow inherited sbatch/squeue options to replace CI options.
+        env = {key: value for key, value in env.items() if not key.startswith(("SBATCH_", "SQUEUE_"))}
+        process = await asyncio.create_subprocess_exec(
+            str(self.config.slurm_bin_dir / command), *args,
+            env=env, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=30)
+        except (TimeoutError, asyncio.CancelledError):
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+            raise
+        if process.returncode:
+            message = (stderr or stdout).decode(errors="replace").strip()
+            raise RuntimeError(f"{command}: {message or process.returncode}")
+        return stdout.decode(errors="replace")
+
+    async def submit_slurm_external_job(self, requested_resources: dict, workflow_id: str, ci_task_id: str) -> int:
+        output = await self.run(
+            "sbatch", "--external", "--parsable", *slurm_resource_args(self.config, requested_resources),
+            f"--job-name={workflow_id}-{ci_task_id}", f"--comment=workflow={workflow_id} task={ci_task_id}",
+        )
+        job_id = output.strip().split(";", 1)[0]
+        if not re.fullmatch(r"[1-9]\d*", job_id):
+            raise RuntimeError(f"sbatch returned no valid job ID: {output.strip()}")
+        return int(job_id)
+
+    async def query_slurm_jobs(self, job_ids: set[int]) -> dict[int, str]:
+        if not job_ids:
+            return {}
+        output = await self.run("squeue", "--noheader", "--states=all", "--format=%i|%T")
+        states = {}
+        for line in output.splitlines():
+            job_id, separator, state = line.strip().partition("|")
+            if separator and job_id.isdecimal() and int(job_id) in job_ids:
+                states[int(job_id)] = state.strip()
+        return states
+
+    async def read_slurm_job_allocation(self, slurm_job_id: int, requested_resources: dict) -> dict:
+        output = await self.run("scontrol", "show", "job", "-dd", str(slurm_job_id))
+        return parse_slurm_job_allocation(output, requested_resources)
+
+    async def release_slurm_job(self, slurm_job_id: int) -> None:
+        await self.run("scancel", str(slurm_job_id))
+
+
+@dataclass
+class SlurmJob:
+    slurm_job_id: int
+    workflow_id: str
+    ci_task: dict
+    slurm_allocation: dict | None = None
+    dispatched_to_executor: bool = False
+    execution_exit_code: int | None = None
+    finished: bool = False
+    allocation_released: bool = False
+    submitted_at: float = field(default_factory=time.monotonic)
+    allocated_at: float | None = None
+    latest_progress: dict = field(default_factory=dict)
+    conclusion: str = ""
+
+    def snapshot(self) -> dict:
+        allocation = self.slurm_allocation or {}
+        requested = self.ci_task["resources"]
+        state = self.conclusion or (
+            "RUNNING" if self.latest_progress else "ALLOCATED" if self.dispatched_to_executor else "QUEUED"
+        )
+        return {
+            "task_id": self.ci_task["task_id"], "job_id": self.slurm_job_id,
+            "executor_name": allocation.get("executor_name", ""), "state": state,
+            "requested_resources": {key: requested[key] for key in ("cpus", "memory", "gpus", "minutes") if key in requested},
+            "allocation": {
+                "cpus": len(allocation["cpu_ids"]), "gpus": len(allocation["gpu_ids"]),
+                "memory_mib": allocation["memory"],
+            } if allocation else {},
+            "queue_seconds": round(self.allocated_at - self.submitted_at, 1) if self.allocated_at is not None else None,
+            "elapsed_seconds": self.latest_progress.get("elapsed_seconds"),
+            "progress": self.latest_progress, "exit_code": self.execution_exit_code,
+        }
+
+
+@dataclass
+class Workflow:
+    workflow_id: str
+    repository_name: str
+    ci_checkout_dir: Path
+    repository_source_dir: Path
+    ci_task_list: list[dict]
+    workflow_report_steps: list[dict]
+    workflow_result_dir: Path
+    ci_return_stream: asyncio.StreamWriter
+    slurm_job_ids: list[int] = field(default_factory=list)
+    participating_executor_names: set[str] = field(default_factory=set)
+    received_report_executor_names: set[str] = field(default_factory=set)
+    source_transfers_in_flight: set[str] = field(default_factory=set)
+    workflow_phase: str = "QUEUED"
+    submission_complete: bool = False
+    source_prepared: bool = False
+    cancelled: bool = False
+    errors: list[str] = field(default_factory=list)
+    finalizing: bool = False
+    issues: list[dict] = field(default_factory=list)
+    report_states: dict[str, str] = field(default_factory=dict)
+    started_at: float = field(default_factory=time.monotonic)
+    last_heartbeat: float = field(default_factory=time.monotonic)
+
+    def add_error(self, kind: str, message: str, **details) -> None:
+        # Keep the original error list and success predicate for old clients.
+        self.errors.append(message)
+        self.issues.append({"kind": kind, "message": message, **details})
+
+
+class Submitter:
+    """All state transitions happen on the serve process's asyncio event loop."""
+
+    def __init__(self, config: SubmitterConfig, slurm: Slurm | None = None):
+        self.config = config
+        self.slurm = slurm if slurm is not None else Slurm(config)
+        self.pending_workflow_queue: deque[str] = deque()
+        self.workflows_by_id: dict[str, Workflow] = {}
+        self.slurm_jobs_by_id: dict[int, SlurmJob] = {}
+        self.executor_channels_by_name: dict[str, asyncio.StreamWriter] = {}
+        self.connecting_executor_names: set[str] = set()
+        self.background_tasks: set[asyncio.Task] = set()
+        self.report_command_lock = asyncio.Lock()
+
+    def start_background(self, coroutine) -> None:
+        task = asyncio.create_task(coroutine)
+        self.background_tasks.add(task)
+        task.add_done_callback(self.background_tasks.discard)
+
+    async def send_ci_message(self, workflow: Workflow, message: dict) -> None:
+        try:
+            await send_message(workflow.ci_return_stream, message)
+        except (OSError, RuntimeError):
+            # The connection handler treats EOF as CI cancellation. The
+            # executor/report processing can still finish after that EOF.
+            pass
+
+    async def log(self, workflow: Workflow, message: str, **details) -> None:
+        await self.send_ci_message(workflow, {"type": "log", "message": message, **details})
+
+    async def log_job(self, workflow: Workflow, job: SlurmJob, message: str) -> None:
+        await self.log(workflow, message, event="job_state", job=job.snapshot())
+
+    async def log_report(self, workflow: Workflow, node: str, state: str) -> None:
+        workflow.report_states[node] = state
+        await self.log(workflow, f"{node}: report {state.lower()}", event="report_state", node=node, state=state)
+
+    async def handle_submitter_connection(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+    ) -> None:
+        try:
+            request = await read_message(reader)
+            if request is None:
+                return
+            kind = request["type"]
+            if kind == "submit":
+                workflow = await self.enqueue_ci_task_list(
+                    request["ci_task_list"], request["ci_workflow_context"], writer,
+                )
+                # The connection, not the one-shot stdin JSON, is held for
+                # the whole workflow. Disconnecting it cancels that workflow.
+                try:
+                    while workflow.workflow_phase != "FINISHED":
+                        message = await read_message(reader)
+                        if message is None or message.get("type") == "cancel":
+                            break
+                finally:
+                    if workflow.workflow_phase != "FINISHED":
+                        await self.cancel_ci_workflow(workflow, "CI connection closed", kind="cancelled")
+            else:
+                raise ValueError(f"unknown submitter connection: {kind!r}")
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            try:
+                await send_message(writer, {
+                    "type": "result", "workflow_id": "", "success": False,
+                    "report_dir": "", "job_count": 0, "errors": [str(exc)],
+                })
+            except OSError:
+                pass
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+
+    async def enqueue_ci_task_list(
+        self, ci_task_list: list[dict], ci_workflow_context: dict, ci_return_stream: asyncio.StreamWriter,
+    ) -> Workflow:
+        if not isinstance(ci_task_list, list) or not ci_task_list:
+            raise ValueError("CI task list is empty")
+        task_ids = []
+        for task in ci_task_list:
+            task_ids.append(path_component(task["task_id"]))
+            if not isinstance(task["command"], list) or not task["command"]:
+                raise ValueError("CI task command is empty")
+            slurm_resource_args(self.config, task["resources"])
+        if len(set(task_ids)) != len(task_ids):
+            raise ValueError("CI task IDs must be distinct")
+        checkout = Path(ci_workflow_context["ci_checkout_dir"]).resolve(strict=True)
+        if not checkout.is_dir():
+            raise ValueError("CI checkout is not a directory")
+        repository_name = path_component(ci_workflow_context["repository_name"])
+        result_root = self.config.workflow_result_root
+        result_root.mkdir(parents=True, exist_ok=True)
+        # Keep both completed reports and in-memory workflow IDs reserved.
+        # mkdir is exclusive, including when a report from an earlier daemon exists.
+        for _ in range(10):
+            workflow_id = workflow_identifier(ci_workflow_context)
+            if workflow_id in self.workflows_by_id:
+                continue
+            result_dir = result_root / workflow_id
+            try:
+                result_dir.mkdir()
+            except FileExistsError:
+                continue
+            break
+        else:
+            raise RuntimeError("could not reserve a unique workflow result directory")
+        workflow = Workflow(
+            workflow_id=workflow_id,
+            repository_name=repository_name,
+            ci_checkout_dir=checkout,
+            repository_source_dir=self.config.repository_source_root / workflow_id,
+            ci_task_list=ci_task_list,
+            workflow_report_steps=ci_workflow_context.get("workflow_report_steps", []),
+            workflow_result_dir=result_dir,
+            ci_return_stream=ci_return_stream,
+        )
+        self.workflows_by_id[workflow_id] = workflow
+        self.pending_workflow_queue.append(workflow_id)
+        await self.send_ci_message(workflow, {
+            "type": "submitted", "workflow_id": workflow_id, "report_dir": str(result_dir),
+        })
+        return workflow
+
+    async def submit_queued_ci_workflows(self) -> None:
+        # Every workflow owns its source and execution environments. Slurm,
+        # not the repository name, determines when its tasks can run.
+        while self.pending_workflow_queue:
+            workflow = self.workflows_by_id[self.pending_workflow_queue.popleft()]
+            if workflow.workflow_phase != "QUEUED":
+                continue
+            workflow.workflow_phase = "EXECUTING"
+            self.start_background(self.prepare_and_submit_workflow(workflow))
+
+    async def prepare_and_submit_workflow(self, workflow: Workflow) -> None:
+        try:
+            await asyncio.to_thread(
+                prepare_repository_source, workflow.ci_checkout_dir, workflow.repository_source_dir,
+            )
+            workflow.source_prepared = True
+            for task in workflow.ci_task_list:
+                if workflow.cancelled:
+                    break
+                job_id = await self.slurm.submit_slurm_external_job(
+                    task["resources"], workflow.workflow_id, task["task_id"],
+                )
+                job = SlurmJob(job_id, workflow.workflow_id, task)
+                self.slurm_jobs_by_id[job_id] = job
+                workflow.slurm_job_ids.append(job_id)
+                if workflow.cancelled:
+                    await self.finish_undispatched_job(workflow, job)
+                else:
+                    await self.log_job(workflow, job, f"{task['task_id']}: submitted External Job {job_id}")
+        except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+            await self.cancel_ci_workflow(workflow, f"cannot submit workflow: {exc}")
+        finally:
+            workflow.submission_complete = True
+            await self.request_workflow_reports(workflow)
+
+    async def poll_slurm_allocations(self) -> None:
+        pending = {
+            job_id for job_id, job in self.slurm_jobs_by_id.items()
+            if not job.finished and not job.allocation_released and job.execution_exit_code is None
+        }
+        if not pending:
+            return
+        try:
+            states = await self.slurm.query_slurm_jobs(pending)
+        except (OSError, RuntimeError, TimeoutError) as exc:
+            for workflow_id in {
+                self.slurm_jobs_by_id[job_id].workflow_id for job_id in pending
+                if not self.slurm_jobs_by_id[job_id].allocation_released
+                and self.slurm_jobs_by_id[job_id].execution_exit_code is None
+            }:
+                await self.cancel_ci_workflow(self.workflows_by_id[workflow_id], f"Slurm query failed: {exc}")
+            return
+        for job_id in pending:
+            job = self.slurm_jobs_by_id[job_id]
+            # A done message can arrive while squeue is running. Its scancel
+            # is expected to remove the allocation, not cancel the workflow.
+            if job.finished or job.allocation_released or job.execution_exit_code is not None:
+                continue
+            workflow = self.workflows_by_id[job.workflow_id]
+            state = states.get(job_id)
+            # Check running allocations as well as pending ones: a timeout
+            # or external release must also stop the real executor process.
+            if state not in ACTIVE_SLURM_STATES:
+                job.allocation_released = True
+                job.conclusion = "INFRA_ERROR"
+                if not job.dispatched_to_executor:
+                    job.finished = True
+                    await self.log_job(workflow, job, f"Slurm Job {job_id} ended: {state or 'not in queue'}")
+                await self.cancel_ci_workflow(workflow, f"Slurm Job {job_id} ended: {state or 'not in queue'}")
+                continue
+            if state != "RUNNING" or job.dispatched_to_executor or workflow.cancelled:
+                continue
+            try:
+                if job.slurm_allocation is None:
+                    job.slurm_allocation = await self.slurm.read_slurm_job_allocation(
+                        job_id, job.ci_task["resources"],
+                    )
+                if not workflow.cancelled:
+                    await self.send_job_to_executor(workflow, job)
+            except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+                await self.cancel_ci_workflow(workflow, f"Slurm Job {job_id} allocation failed: {exc}")
+
+    async def send_job_to_executor(self, workflow: Workflow, job: SlurmJob) -> None:
+        allocation = job.slurm_allocation
+        assert allocation is not None
+        node = allocation["executor_name"]
+        if node not in self.config.executor_names:
+            raise ValueError(f"no executor configured for {node}")
+        writer = self.executor_channels_by_name.get(node)
+        if writer is None:
+            if node in self.connecting_executor_names:
+                return
+            raise RuntimeError(f"executor {node} has no connected SSH channel")
+        task = job.ci_task
+        job.dispatched_to_executor = True
+        job.allocated_at = time.monotonic()
+        workflow.participating_executor_names.add(node)
+        await send_message(writer, {
+            "type": "task",
+            "workflow_id": workflow.workflow_id,
+            "repository": workflow.repository_name,
+            "task_id": task["task_id"],
+            "job_id": job.slurm_job_id,
+            "command": task["command"],
+            "env": task.get("env", {}),
+            "task_inputs": task.get("task_inputs", {}),
+            "allocation": {key: allocation[key] for key in ("cpu_ids", "gpu_ids", "memory")},
+        })
+        await self.log_job(workflow, job, f"{task['task_id']}: allocated on {node}")
+
+    def start_executor_channels(self) -> None:
+        for name in sorted(self.config.executor_names):
+            settings = self.config.executors.get(name, {})
+            identity = self.config.ssh_root / name / "id_ed25519"
+            if not settings.get("ssh_target") or not settings.get("executor_root") or not identity.is_file():
+                print(f"executor {name}: SSH target, path or private key is missing; not connecting", file=sys.stderr)
+                continue
+            self.connecting_executor_names.add(name)
+            self.start_background(self.connect_executor_channel(name))
+
+    async def connect_executor_channel(self, executor_name: str) -> None:
+        process = None
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *executor_ssh_command(self.config, executor_name, "serve"),
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=JSON_LINE_LIMIT,
+            )
+            ready = await asyncio.wait_for(read_message(process.stdout), timeout=30)
+            if ready != {"type": "ready", "executor_name": executor_name}:
+                raise ValueError(f"unexpected executor ready message: {ready!r}")
+            self.connecting_executor_names.discard(executor_name)
+            print(f"executor {executor_name}: connected", file=sys.stderr)
+            await self.accept_executor_channel(executor_name, process.stdout, process.stdin)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, TimeoutError) as exc:
+            print(f"executor {executor_name}: {exc}", file=sys.stderr)
+        finally:
+            self.connecting_executor_names.discard(executor_name)
+            if process is not None:
+                process.stdin.close()
+                await stop_ssh_process(process)
+
+    async def accept_executor_channel(
+        self, executor_name: str, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+    ) -> None:
+        path_component(executor_name)
+        if executor_name not in self.config.executor_names:
+            raise ValueError(f"unknown executor: {executor_name}")
+        if executor_name in self.executor_channels_by_name:
+            raise ValueError(f"executor already connected: {executor_name}")
+        self.executor_channels_by_name[executor_name] = writer
+        try:
+            while message := await read_message(reader):
+                await self.handle_executor_message(executor_name, message)
+        finally:
+            self.executor_channels_by_name.pop(executor_name, None)
+            # A lost device cannot confirm an executing process has stopped.
+            # Do not manually free that reservation for another process.
+            affected = []
+            for workflow in tuple(self.workflows_by_id.values()):
+                if workflow.workflow_phase == "FINISHED" or executor_name not in workflow.participating_executor_names:
+                    continue
+                if executor_name in workflow.received_report_executor_names:
+                    continue
+                workflow.received_report_executor_names.add(executor_name)
+                workflow.report_states[executor_name] = "FAILED"
+                for job_id in workflow.slurm_job_ids:
+                    job = self.slurm_jobs_by_id[job_id]
+                    if not job.finished and job.dispatched_to_executor and job.slurm_allocation["executor_name"] == executor_name:
+                        job.conclusion = "INFRA_ERROR"
+                        job.finished = True
+                affected.append(workflow)
+            for workflow in affected:
+                await self.cancel_ci_workflow(workflow, f"executor {executor_name} disconnected")
+
+    def executor_job(self, executor_name: str, slurm_job_id: int) -> SlurmJob:
+        job = self.slurm_jobs_by_id[slurm_job_id]
+        if not job.dispatched_to_executor or job.slurm_allocation["executor_name"] != executor_name:
+            raise ValueError(f"Job {slurm_job_id} was not assigned to {executor_name}")
+        return job
+
+    async def handle_executor_message(self, executor_name: str, message: dict) -> None:
+        if message["type"] == "progress":
+            await self.forward_executor_progress(executor_name, message["jobs"])
+        elif message["type"] == "done":
+            job = self.executor_job(executor_name, message["job_id"])
+            await self.record_executor_job_done(job, message["exit_code"], message.get("failure_kind"))
+        elif message["type"] == "source_request":
+            workflow = self.assigned_workflow(executor_name, message["workflow_id"], "EXECUTING")
+            if message["repository"] != workflow.repository_name:
+                raise ValueError("executor requested the wrong repository")
+            if executor_name not in workflow.source_transfers_in_flight:
+                workflow.source_transfers_in_flight.add(executor_name)
+                self.start_background(self.send_repository_source(workflow, executor_name))
+        elif message["type"] == "report_ready":
+            workflow = self.assigned_workflow(executor_name, message["workflow_id"], "COLLECTING_REPORTS")
+            self.start_background(self.receive_executor_report(workflow, executor_name, message.get("error")))
+        else:
+            raise ValueError(f"unknown executor message: {message['type']!r}")
+
+    def assigned_workflow(self, executor_name: str, workflow_id: str, phase: str) -> Workflow:
+        workflow = self.workflows_by_id[workflow_id]
+        if workflow.workflow_phase != phase or executor_name not in workflow.participating_executor_names:
+            raise ValueError(f"unexpected {phase} request for {workflow_id} from {executor_name}")
+        return workflow
+
+    async def transfer_ssh(self, executor_name: str, *args: str, stdin=None, stdout=None) -> None:
+        process = await asyncio.create_subprocess_exec(
+            *executor_ssh_command(self.config, executor_name, *args),
+            stdin=stdin if stdin is not None else asyncio.subprocess.DEVNULL,
+            stdout=stdout if stdout is not None else asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _, stderr = await process.communicate()
+            if process.returncode:
+                raise RuntimeError(stderr.decode(errors="replace").strip() or f"SSH exited {process.returncode}")
+        finally:
+            await stop_ssh_process(process)
+
+    async def send_repository_source(self, workflow: Workflow, executor_name: str) -> None:
+        writer = self.executor_channels_by_name.get(executor_name)
+        error = None
+        try:
+            if writer is None:
+                raise ConnectionError("executor source channel closed")
+            with tempfile.TemporaryFile() as stream:
+                await asyncio.to_thread(archive_repository, workflow.repository_source_dir, stream)
+                await self.transfer_ssh(executor_name, "receive-source", workflow.repository_name,
+                                        workflow.workflow_id, stdin=stream)
+        except (OSError, ValueError, RuntimeError, tarfile.TarError) as exc:
+            error = str(exc)
+        finally:
+            workflow.source_transfers_in_flight.discard(executor_name)
+        if writer is not None:
+            try:
+                await send_message(writer, {
+                    "type": "source_ready", "workflow_id": workflow.workflow_id,
+                    "repository": workflow.repository_name, "error": error,
+                })
+            except (OSError, RuntimeError) as exc:
+                error = error or str(exc)
+                writer.close()
+        if error is not None:
+            await self.cancel_ci_workflow(workflow, f"{executor_name} source transfer failed: {error}")
+
+    async def receive_executor_report(self, workflow: Workflow, executor_name: str,
+                                      collection_error: str | None = None) -> None:
+        writer = self.executor_channels_by_name.get(executor_name)
+        error = collection_error
+        if error is None:
+            try:
+                if writer is None:
+                    raise ConnectionError("executor report channel closed")
+                with tempfile.TemporaryFile() as stream:
+                    await self.transfer_ssh(executor_name, "send-report", workflow.workflow_id, stdout=stream)
+                    await asyncio.to_thread(extract_executor_report, stream, workflow.workflow_result_dir / executor_name)
+            except (OSError, ValueError, RuntimeError, tarfile.TarError) as exc:
+                error = str(exc)
+        if writer is not None:
+            try:
+                await send_message(writer, {
+                    "type": "report_received", "workflow_id": workflow.workflow_id, "error": error,
+                })
+            except (OSError, RuntimeError) as exc:
+                error = error or str(exc)
+                writer.close()
+        # The SSH channel may have failed and already marked this report as
+        # unavailable while an independent transfer was running.
+        if workflow.workflow_phase == "FINISHED" or executor_name in workflow.received_report_executor_names:
+            return
+        if error is None:
+            await self.register_executor_report(workflow.workflow_id, executor_name)
+        else:
+            workflow.received_report_executor_names.add(executor_name)
+            # Record the failure without yielding before cancellation. Another
+            # node may finish its report and trigger finalization meanwhile.
+            workflow.report_states[executor_name] = "FAILED"
+            stage = "collection" if collection_error is not None else "transfer"
+            await self.cancel_ci_workflow(workflow, f"{executor_name} report {stage} failed: {error}")
+
+    async def forward_executor_progress(self, executor_name: str, updates: list[dict]) -> None:
+        by_workflow: dict[str, list[dict]] = {}
+        for update in updates:
+            job = self.executor_job(executor_name, update["job_id"])
+            if not job.finished:
+                job.latest_progress = update["progress"]
+                by_workflow.setdefault(job.workflow_id, []).append(job.snapshot())
+        for workflow_id, jobs in by_workflow.items():
+            await self.send_ci_message(self.workflows_by_id[workflow_id], {
+                "type": "progress", "workflow_id": workflow_id, "jobs": jobs,
+            })
+
+    async def record_executor_job_done(self, job: SlurmJob, execution_exit_code: int, failure_kind=None) -> None:
+        if type(execution_exit_code) is not int:
+            raise ValueError("executor exit code must be an integer")
+        if job.finished:
+            return
+        workflow = self.workflows_by_id[job.workflow_id]
+        job.execution_exit_code = execution_exit_code
+        if not job.conclusion:
+            job.conclusion = (
+                "INFRA_ERROR" if failure_kind == "infrastructure"
+                else "PASSED" if execution_exit_code == 0
+                else "CANCELLED" if workflow.cancelled
+                else "FAILED"
+            )
+        # The executor has confirmed the actual child process exited; only
+        # now release the allocation, irrespective of its Slurm job state.
+        await self.release_slurm_job(workflow, job)
+        job.finished = True
+        if execution_exit_code:
+            workflow.add_error("task", f"{job.ci_task['task_id']} exited with {execution_exit_code}",
+                               task_id=job.ci_task["task_id"], state=job.conclusion)
+        await self.log_job(workflow, job, f"{job.ci_task['task_id']}: exit {execution_exit_code}")
+        await self.request_workflow_reports(workflow)
+
+    async def release_slurm_job(self, workflow: Workflow, job: SlurmJob) -> None:
+        if job.allocation_released:
+            return
+        job.allocation_released = True
+        try:
+            await self.slurm.release_slurm_job(job.slurm_job_id)
+        except (OSError, RuntimeError, TimeoutError) as exc:
+            workflow.add_error("infrastructure", f"could not release Job {job.slurm_job_id}: {exc}")
+
+    async def finish_undispatched_job(self, workflow: Workflow, job: SlurmJob) -> None:
+        if not job.finished and not job.dispatched_to_executor:
+            await self.release_slurm_job(workflow, job)
+            job.finished = True
+            job.conclusion = "CANCELLED"
+            await self.log_job(workflow, job, f"{job.ci_task['task_id']}: cancelled before dispatch")
+
+    async def cancel_ci_workflow(self, workflow: Workflow, reason: str, *, kind="infrastructure") -> None:
+        if workflow.workflow_phase == "FINISHED":
+            return
+        if not workflow.cancelled:
+            workflow.cancelled = True
+            workflow.add_error(kind, reason)
+            await self.log(workflow, reason, event="workflow_issue", kind=kind)
+            if workflow.workflow_phase == "QUEUED":
+                workflow.submission_complete = True
+            active_nodes = set()
+            for job_id in workflow.slurm_job_ids:
+                job = self.slurm_jobs_by_id[job_id]
+                if job.finished:
+                    continue
+                if job.dispatched_to_executor:
+                    active_nodes.add(job.slurm_allocation["executor_name"])
+                else:
+                    await self.finish_undispatched_job(workflow, job)
+            for node in active_nodes:
+                writer = self.executor_channels_by_name.get(node)
+                if writer is not None:
+                    try:
+                        await send_message(writer, {"type": "cancel", "workflow_id": workflow.workflow_id})
+                    except OSError:
+                        writer.close()
+        await self.request_workflow_reports(workflow)
+
+    async def request_workflow_reports(self, workflow: Workflow) -> None:
+        if workflow.workflow_phase in {"COLLECTING_REPORTS", "FINISHED"}:
+            self.maybe_finalize_workflow(workflow)
+            return
+        if not workflow.submission_complete or any(
+            not self.slurm_jobs_by_id[job_id].finished for job_id in workflow.slurm_job_ids
+        ):
+            return
+        workflow.workflow_phase = "COLLECTING_REPORTS"
+        await self.log(workflow, "Collecting job reports", event="collecting_reports",
+                       nodes=sorted(workflow.participating_executor_names))
+        for node in workflow.participating_executor_names - workflow.received_report_executor_names:
+            writer = self.executor_channels_by_name.get(node)
+            if writer is None:
+                workflow.add_error("report", f"no report channel for {node}")
+                workflow.received_report_executor_names.add(node)
+                await self.log_report(workflow, node, "FAILED")
+            else:
+                try:
+                    await send_message(writer, {"type": "finish", "workflow_id": workflow.workflow_id})
+                except OSError:
+                    writer.close()
+        self.maybe_finalize_workflow(workflow)
+
+    async def register_executor_report(self, workflow_id: str, executor_name: str) -> None:
+        workflow = self.workflows_by_id[workflow_id]
+        if workflow.workflow_phase != "COLLECTING_REPORTS" or executor_name not in workflow.participating_executor_names:
+            raise ValueError("unexpected executor report")
+        report = workflow.workflow_result_dir / executor_name
+        if not report.is_dir():
+            raise ValueError("executor report is not saved")
+        workflow.received_report_executor_names.add(executor_name)
+        await self.log_report(workflow, executor_name, "COLLECTED")
+        self.maybe_finalize_workflow(workflow)
+
+    def maybe_finalize_workflow(self, workflow: Workflow) -> None:
+        if (
+            workflow.workflow_phase == "COLLECTING_REPORTS" and not workflow.finalizing
+            and workflow.participating_executor_names <= workflow.received_report_executor_names
+        ):
+            workflow.finalizing = True
+            self.start_background(self.finalize_workflow(workflow))
+
+    def job_index(self, workflow: Workflow) -> list[dict]:
+        index = []
+        for job_id in workflow.slurm_job_ids:
+            job = self.slurm_jobs_by_id[job_id]
+            node = job.slurm_allocation["executor_name"] if job.dispatched_to_executor else ""
+            index.append({
+                **job.snapshot(),
+                "executor_name": node,
+                "result_dir": str(workflow.workflow_result_dir / node / str(job_id)),
+            })
+        return index
+
+    def write_job_index(self, workflow: Workflow) -> Path:
+        index = self.job_index(workflow)
+        index_path = workflow.workflow_result_dir / "job_index.json"
+        index_path.write_text(json.dumps(index, ensure_ascii=False, indent=2) + "\n")
+        return index_path
+
+    async def run_workflow_report_steps(self, workflow: Workflow, job_index_path: Path) -> None:
+        # Legacy report scripts may install dependencies into the shared
+        # controller Python. Serialize their complete command sequences only,
+        # independently of scheduling and the scripts' own pip lock.
+        async with self.report_command_lock:
+            if not workflow.cancelled:
+                await self.run_report_commands(workflow, job_index_path)
+
+    async def run_report_commands(self, workflow: Workflow, job_index_path: Path) -> None:
+        for step in workflow.workflow_report_steps:
+            command = step["command"]
+            await self.log(workflow, "Generating workflow reports", event="report_step", state="RUNNING")
+            env = {
+                **os.environ, **step.get("env", {}),
+                "CI_WORKFLOW_RESULT_DIR": str(workflow.workflow_result_dir),
+                "CI_WORKFLOW_JOB_INDEX": str(job_index_path),
+                "CI_WORKFLOW_ID": workflow.workflow_id,
+            }
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    *command, cwd=workflow.ci_checkout_dir, env=env,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                )
+                assert process.stdout is not None
+                async for line in process.stdout:
+                    await self.log(workflow, line.decode(errors="replace").rstrip("\r\n"), event="report_output")
+                exit_code = await process.wait()
+                if exit_code:
+                    workflow.add_error("report_command", f"report command {command!r} exited with {exit_code}",
+                                       exit_code=exit_code)
+                await self.log(workflow, f"Report command exited with {exit_code}", event="report_step",
+                               state="FINISHED", exit_code=exit_code)
+            except (OSError, ValueError, TypeError) as exc:
+                workflow.add_error("report", f"report command {command!r}: {exc}")
+                await self.log(workflow, "Report command could not run", event="report_step", state="FAILED")
+
+    async def finalize_workflow(self, workflow: Workflow) -> None:
+        try:
+            job_index_path = self.write_job_index(workflow)
+            if not workflow.cancelled:
+                await self.run_workflow_report_steps(workflow, job_index_path)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            workflow.add_error("report", f"report processing failed: {exc}")
+        if workflow.source_prepared:
+            if workflow.source_transfers_in_flight:
+                # A disconnected executor may leave an active transfer whose
+                # tar producer is still reading the snapshot. Keep its data.
+                print(f"Source retained for {workflow.workflow_id}: transfer still in flight", file=sys.stderr)
+            else:
+                try:
+                    await asyncio.to_thread(shutil.rmtree, workflow.repository_source_dir)
+                except OSError as exc:
+                    workflow.add_error("infrastructure", f"source cleanup failed: {exc}")
+        success = (
+            not workflow.cancelled and not workflow.errors
+            and len(workflow.slurm_job_ids) == len(workflow.ci_task_list)
+            and all(self.slurm_jobs_by_id[job_id].execution_exit_code == 0 for job_id in workflow.slurm_job_ids)
+        )
+        workflow.workflow_phase = "FINISHED"
+        await self.send_ci_message(workflow, {
+            "type": "result",
+            "workflow_id": workflow.workflow_id,
+            "success": success,
+            "report_dir": str(workflow.workflow_result_dir),
+            "job_count": len(workflow.slurm_job_ids),
+            "errors": workflow.errors,
+            "issues": workflow.issues,
+            "job_results": self.job_index(workflow),
+            "report_states": workflow.report_states,
+            "elapsed_seconds": round(time.monotonic() - workflow.started_at, 1),
+            "cancelled": workflow.cancelled,
+        })
+        workflow.ci_return_stream.close()
+
+    async def report_workflow_status(self) -> None:
+        now = time.monotonic()
+        for workflow in tuple(self.workflows_by_id.values()):
+            if workflow.workflow_phase == "FINISHED" or now - workflow.last_heartbeat < 60:
+                continue
+            workflow.last_heartbeat = now
+            jobs = [self.slurm_jobs_by_id[job_id] for job_id in workflow.slurm_job_ids]
+            finished = sum(job.finished for job in jobs)
+            await self.log(workflow, f"{workflow.workflow_phase}: {finished}/{len(workflow.ci_task_list)} jobs finished",
+                           event="workflow_status", phase=workflow.workflow_phase,
+                           job_count=len(workflow.ci_task_list), submitted=len(jobs), finished=finished)
+
+    def remove_expired_workflow_results(self) -> None:
+        cutoff = time.time() - 10 * 24 * 3600
+        for path in self.config.workflow_result_root.iterdir():
+            if (
+                not re.match(r"^\d{8}-\d{6}-", path.name)
+                or path.is_symlink() or not path.is_dir()
+                or path.stat().st_mtime >= cutoff
+            ):
+                continue
+            workflow = self.workflows_by_id.get(path.name)
+            if workflow is None or workflow.workflow_phase == "FINISHED":
+                shutil.rmtree(path)
+
+    async def serve_submitter(self) -> None:
+        config = self.config
+        config.submitter_socket_path.parent.mkdir(parents=True, exist_ok=True)
+        config.repository_source_root.mkdir(parents=True, exist_ok=True)
+        config.workflow_result_root.mkdir(parents=True, exist_ok=True)
+        config.ssh_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        config.ssh_root.chmod(0o700)
+        for executor_name in config.executor_names:
+            key_dir = config.ssh_root / executor_name
+            key_dir.mkdir(mode=0o700, exist_ok=True)
+            key_dir.chmod(0o700)
+        if config.submitter_socket_path.exists():
+            raise RuntimeError(f"submitter socket already exists: {config.submitter_socket_path}")
+        server = await asyncio.start_unix_server(
+            self.handle_submitter_connection, path=config.submitter_socket_path, limit=JSON_LINE_LIMIT,
+        )
+        config.submitter_socket_path.chmod(0o600)
+        next_cleanup = 0.0
+        try:
+            async with server:
+                self.start_executor_channels()
+                while True:
+                    await self.submit_queued_ci_workflows()
+                    await self.poll_slurm_allocations()
+                    await self.report_workflow_status()
+                    if time.monotonic() >= next_cleanup:
+                        try:
+                            await asyncio.to_thread(self.remove_expired_workflow_results)
+                        except OSError as exc:
+                            print(f"report cleanup: {exc}", file=sys.stderr)
+                        next_cleanup = time.monotonic() + 3600
+                    await asyncio.sleep(config.poll_interval)
+        finally:
+            for task in tuple(self.background_tasks):
+                task.cancel()
+            if self.background_tasks:
+                await asyncio.gather(*self.background_tasks, return_exceptions=True)
+            config.submitter_socket_path.unlink(missing_ok=True)
+
+
+def prepare_repository_source(ci_checkout_dir: Path, repository_source_dir: Path) -> None:
+    if repository_source_dir.resolve().is_relative_to(ci_checkout_dir):
+        raise ValueError("the staged source directory must not be inside its checkout")
+    if os.path.lexists(repository_source_dir):
+        raise FileExistsError(f"Workflow source already exists: {repository_source_dir}")
+    repository_source_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=repository_source_dir.parent) as staging_dir:
+        checkout = Path(staging_dir) / "checkout"
+        shutil.copytree(ci_checkout_dir, checkout, symlinks=True, ignore=shutil.ignore_patterns(".venv"))
+        # The submitter starts preparation once for each reserved workflow ID.
+        # Never remove an existing snapshot, even if a copy was interrupted.
+        if os.path.lexists(repository_source_dir):
+            raise FileExistsError(f"Workflow source already exists: {repository_source_dir}")
+        checkout.rename(repository_source_dir)
+
+
+def connect_submitter(config: SubmitterConfig) -> socket.socket:
+    connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        connection.connect(str(config.submitter_socket_path))
+    except BaseException:
+        connection.close()
+        raise
+    return connection
+
+
+def submit_ci_task_list(config: SubmitterConfig, ci_task_list: list[dict], ci_workflow_context: dict) -> int:
+    with connect_submitter(config) as connection:
+        connection.sendall(encode_message({
+            "type": "submit", "ci_task_list": ci_task_list, "ci_workflow_context": ci_workflow_context,
+        }))
+        with connection.makefile("rb") as stream:
+            for line in stream:
+                message = json.loads(line)
+                # Persist at submission, even when a later task fails or is
+                # cancelled. The client can do this with an already-running
+                # controller; the socket protocol and daemon state need no change.
+                if message.get("type") == "submitted" and "selection" in ci_workflow_context:
+                    try:
+                        report_dir = config.workflow_result_root / path_component(message["workflow_id"])
+                        if not report_dir.is_dir() or report_dir.resolve() != Path(message["report_dir"]).resolve():
+                            raise ValueError("unexpected workflow result directory")
+                        write_selection(report_dir, ci_workflow_context["selection"])
+                    except (OSError, ValueError, TypeError, KeyError) as error:
+                        print(f"submitter: could not save selection.json: {error}", file=sys.stderr)
+                sys.stdout.buffer.write(line)
+                sys.stdout.buffer.flush()
+                if message.get("type") == "result":
+                    return 0 if message["success"] else 1
+    print("submitter connection closed without a result", file=sys.stderr)
+    return 1
+
+
+async def run_submitter(config: SubmitterConfig) -> None:
+    task = asyncio.create_task(Submitter(config).serve_submitter())
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, task.cancel)
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=Path(__file__).with_name("submitter.toml"))
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("serve")
+    commands.add_parser("submit")
+    args = parser.parse_args()
+    try:
+        config = load_submitter_config(args.config)
+        if args.command == "serve":
+            asyncio.run(run_submitter(config))
+        else:
+            request = json.load(sys.stdin)
+            return submit_ci_task_list(config, request["ci_task_list"], request["ci_workflow_context"])
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+        print(f"submitter: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

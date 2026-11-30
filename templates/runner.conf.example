@@ -1,0 +1,18 @@
+# Copy to ROOT/gitrunner/runner.conf and set your repository or organization.
+# Registration tokens are supplied on stdin, not stored here.
+RUNNER_URL=https://github.com/OWNER/REPOSITORY
+RUNNER_COUNT=20
+# The defaults derive from ROOT/source/runner and the local hostname.
+# RUNNER_NAME_PREFIX=controller-slurm
+# RUNNER_TEMPLATE=/path/to/clean-runner-template
+# RUNNER_ROOT=/path/to/runner-instances
+# The core deployment writes its --python choice in gitrunner/deployment.env.
+# Optional override:
+# RUNNER_CONTROL_PYTHON=/path/to/python3.13
+# Optional if the controller executor has a non-default root:
+# CI_PIP_LOCK=/path/to/ci_runner/pip.lock
+# Optional neutral, private directory for the job-start log masking script.
+# Defaults to /run/user/<uid>/ci-v3-privacy or /tmp/ci-v3-privacy-<uid>.
+# RUNNER_PRIVACY_DIR=/path/to/neutral-private-directory
+# For organization-level registration only:
+# RUNNER_GROUP=Default

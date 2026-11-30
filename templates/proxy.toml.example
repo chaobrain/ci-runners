@@ -1,0 +1,11 @@
+# Optional: no upstream password is persisted in this configuration.
+upstream_host = "proxy.example.invalid"
+upstream_port = 1443
+upstream_user = "user"
+local_port = 18183
+local_user = "runner"
+expected_user = ""
+runner_name_prefix = "controller-slurm"
+runner_count = 2
+gost_binary = "/path/to/gost"
+no_proxy = ["node-a.example.invalid"]

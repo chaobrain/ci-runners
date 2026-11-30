@@ -1,0 +1,24 @@
+# Fictional example; replace all node topology and resource limits locally.
+cluster_name = "ci-example"
+default_time = "01:00:00"
+max_time = "1-00:00:00"
+
+[nodes.node-a]
+address = "node-a.example.invalid"
+sockets = 1
+cores_per_socket = 2
+threads_per_core = 1
+memory_mb = 8192
+features = ["example"]
+
+[[nodes.node-a.gpu_groups]]
+gres_type = "example-gpu"
+gpu_indices = [0]
+device_minors = [0]
+
+[partitions.cpu]
+nodes = ["node-a"]
+max_cpus_per_node = 2
+
+[partitions.gpu]
+nodes = ["node-a"]

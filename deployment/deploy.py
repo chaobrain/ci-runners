@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Deploy a V3 controller or executor directly from the single source tree."""
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+REPO = Path(__file__).resolve().parents[1]
+SUBMITTER = REPO / "ci_runner_v3/submitter"
+EXECUTOR = REPO / "ci_runner_v3/executor"
+RUNNER_VERSION = "2.338.2"
+SLURM_VERSION = "26.11.0"
+
+
+def copy_files(source: Path, target: Path, names: tuple[str, ...]) -> None:
+    target.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        shutil.copy2(source / name, target / name)
+
+
+def copy_local_config(source: Path, target: Path) -> None:
+    """Install optional local settings without overwriting existing settings."""
+    if not source.is_file() or target.exists():
+        return
+    with source.open("rb") as stream:
+        data = stream.read()
+    try:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+
+
+def prepare_core(bundle: Path, config: Path, vendor: Path, map_only: bool) -> None:
+    copy_files(SUBMITTER, bundle, ("submitter.py", "test_map_store.py", "submitter_test.py", "test_map_store_test.py"))
+    shutil.copy2(REPO / "deployment/core.py", bundle / "deploy.py")
+    if map_only:
+        return
+    shutil.copy2(REPO / "deployment/core.md", bundle / "README.md")
+    shutil.copy2(config / "submitter.toml", bundle / "submitter.toml")
+    copy_files(REPO / "SLURM", bundle / "SLURM", ("README.md", "SHA256SUMS", "build.sh", "deploy.py", "gpu_topology.py"))
+    shutil.copy2(config / "inventory.toml", bundle / "SLURM/inventory.toml")
+    shutil.copy2(vendor / f"slurm-{SLURM_VERSION}.tar.bz2", bundle / "SLURM")
+    runner_template = vendor / f"runner-template-{RUNNER_VERSION}"
+    for name in ("config.sh", "run.sh", "bin/Runner.Listener"):
+        if not (runner_template / name).is_file():
+            raise ValueError(f"missing official Runner template file: {runner_template / name}")
+    for name in (".runner", ".credentials", ".credentials_rsaparams", ".service", ".env", ".path", "_work", "_diag"):
+        if (runner_template / name).exists() or (runner_template / name).is_symlink():
+            raise ValueError(f"Runner template is not clean: {name}")
+    shutil.copytree(runner_template, bundle / runner_template.name, symlinks=True)
+    copy_files(REPO / "runner", bundle / "runner", (
+        "README.md", "common.sh", "configure-python.sh", "configure-proxy.py", "register.sh", "run-instance.sh",
+        "services.sh", "mask-job-paths.sh",
+    ))
+    shutil.copy2(REPO / "templates/runner.conf.example", bundle / "runner/runner.conf.example")
+    shutil.copy2(REPO / "templates/proxy.toml.example", bundle / "runner/proxy.toml.example")
+    copy_files(REPO / "docs", bundle / "docs", ("ci-runners_v3.md",))
+
+
+def prepare_executor(bundle: Path, config: Path, node: str) -> None:
+    if not node or node in {".", ".."} or Path(node).name != node:
+        raise ValueError("invalid node name")
+    node_file = config / "nodes" / f"{node}.toml"
+    with node_file.open("rb") as stream:
+        settings = tomllib.load(stream)
+    if settings.get("executor_name") != node:
+        raise ValueError(f"executor_name in {node_file} must match --node")
+    copy_files(EXECUTOR, bundle, ("executor.py", "job_worker.py", "ci_pytest_progress.py", "executor_test.py"))
+    shutil.copy2(REPO / "deployment/executor.py", bundle / "deploy.py")
+    shutil.copy2(REPO / "deployment/executor.md", bundle / "README.md")
+    copy_files(node_file.parent, bundle / "nodes", (node_file.name,))
+
+
+def deploy(args: argparse.Namespace) -> int:
+    config = args.config_dir.expanduser().resolve()
+    with tempfile.TemporaryDirectory(prefix="ci-runner-v3-") as temp:
+        bundle = Path(temp)
+        command = [sys.executable, str(bundle / "deploy.py")]
+        if args.component == "core":
+            prepare_core(bundle, config, args.vendor_dir.expanduser().resolve(), args.map_store_only)
+            command += ["--root", str(args.root), "--port", str(args.port), "--jobs", str(args.jobs)]
+            if args.python:
+                command += ["--python", args.python]
+            if args.deps_prefix:
+                command += ["--deps-prefix", str(args.deps_prefix)]
+            if args.layout_only:
+                command.append("--layout-only")
+            if args.map_store_only:
+                command.append("--map-store-only")
+        else:
+            prepare_executor(bundle, config, args.node)
+            command += ["--node", args.node]
+            if args.root:
+                command += ["--root", str(args.root)]
+            if args.python:
+                command += ["--python", args.python]
+        # The existing standalone installers create the production-compatible
+        # runtime layout. The temporary bundle is discarded automatically.
+        completed = subprocess.run(command, check=False)
+        if completed.returncode:
+            return completed.returncode
+        if args.component == "core" and not args.map_store_only:
+            target = args.root.expanduser().resolve() / "gitrunner"
+            for name in ("runner.conf", "proxy.toml"):
+                copy_local_config(config / name, target / name)
+        return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    roles = parser.add_subparsers(dest="component", required=True)
+    core = roles.add_parser("core", help="deploy the controller, Slurm and Runner management")
+    executor = roles.add_parser("executor", help="deploy an executor on the current device")
+    for role in (core, executor):
+        role.add_argument("--config-dir", type=Path, default=REPO / "config")
+        role.add_argument("--python", help="Python interpreter on this device")
+    core.add_argument("--root", type=Path, required=True)
+    core.add_argument("--vendor-dir", type=Path, default=REPO / "vendor")
+    core.add_argument("--port", type=int, default=16817)
+    core.add_argument("--jobs", type=int, default=8)
+    core.add_argument("--deps-prefix", type=Path)
+    modes = core.add_mutually_exclusive_group()
+    modes.add_argument("--layout-only", action="store_true", help="install files/config without building Slurm")
+    modes.add_argument("--map-store-only", action="store_true", help="update only the map store and submit CLI")
+    executor.add_argument("--node", required=True, help="name of the TOML file in config/nodes/")
+    executor.add_argument("--root", type=Path, help="override the local executor root")
+    args = parser.parse_args()
+    try:
+        if os.getuid() == 0:
+            raise ValueError("deploy with the ordinary CI user, not root")
+        return deploy(args)
+    except (OSError, ValueError, KeyError) as error:
+        print(f"Deployment failed: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,15 @@
+# Copy to config/nodes/<node-name>.toml and fill the actual device mapping.
+executor_name = "node-a"
+executor_root_dir = "/path/to/ci_runner"
+base_python_path = "/path/to/python3.13"
+
+[slurm_cpu_to_os_cpu]
+0 = 0
+1 = 1
+
+[slurm_gpu_to_cuda_device]
+0 = 0
+
+[local_resource_groups.example]
+gpu_ids = [0]
+os_cpu_ids = [0, 1]

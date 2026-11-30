@@ -1,0 +1,808 @@
+#!/usr/bin/env python3
+"""Local tests of the executor/worker contracts, without connecting to a cluster."""
+
+import asyncio
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import executor
+import job_worker
+
+
+def create_venv_files(directory):
+    """A minimal on-disk venv for testing initialization and failure handling."""
+    (directory / "bin").mkdir(parents=True)
+    (directory / "bin/python").touch()
+    (directory / "bin/python").chmod(0o755)
+    (directory / "pyvenv.cfg").touch()
+
+
+def assigned_job(job_id, workflow_id, repository, command=None):
+    return {
+        "type": "task", "job_id": job_id, "workflow_id": workflow_id,
+        "repository": repository, "task_id": f"test-{job_id}",
+        "command": command or ["python", "case.py"], "env": {}, "task_inputs": {},
+        "allocation": {"cpu_ids": [0], "gpu_ids": [], "memory": 128},
+    }
+
+
+def source_archive(files):
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as archive:
+        for name, content in files.items():
+            member = tarfile.TarInfo(name)
+            member.size = len(content)
+            archive.addfile(member, io.BytesIO(content))
+    return stream.getvalue()
+
+
+class ExecutorTests(unittest.TestCase):
+    def config(self, root):
+        return executor.ExecutorConfig(
+            executor_name="node", executor_root_dir=root,
+            base_python_path=Path(sys.executable), slurm_cpu_to_os_cpu={0: [0, 8], 1: 2},
+            slurm_gpu_to_cuda_device={0: 1, 1: 0}, local_resource_groups={},
+        )
+
+    def test_resource_mapping(self):
+        config = self.config(Path("/tmp/ci"))
+        self.assertEqual(executor.resolve_local_job_resources(
+            {"cpu_ids": [0, 1], "gpu_ids": [0], "memory": 64}, config,
+        ), {"os_cpu_ids": [0, 8, 2], "cuda_device_ids": [1], "memory_limit": 64})
+
+    def test_workflow_environment_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = executor.ExecutorPaths.from_config(self.config(root))
+            for workflow_id in ("repo-one", "repo-two"):
+                environment = paths.workflow_environment(workflow_id)
+                expected = root / "ci_task/envs" / workflow_id
+                self.assertEqual(environment.venv_dir, expected / ".venv")
+                self.assertEqual(environment.venv_python, expected / ".venv/bin/python")
+                self.assertEqual(environment.pip_lock_path, expected / "pip.lock")
+                self.assertEqual(environment.ready_marker, expected / ".venv-ready")
+                self.assertEqual(environment, paths.workflow_environment(workflow_id))
+                self.assertEqual(paths.workflow_source(workflow_id), root / "ci_task/source" / workflow_id)
+                self.assertEqual(paths.workflow_source_lock(workflow_id),
+                                 root / "ci_task/source/.locks" / f"{workflow_id}.lock")
+            self.assertFalse(paths.workflow_env_root.exists())
+            for name in ("", ".", "..", "../other", "owner/repo", "/repo"):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    paths.workflow_environment(name)
+
+    def test_failed_creation_retries_only_the_unready_workflow(self):
+        async def exercise(root):
+            device = executor.Executor(self.config(root))
+            first = device.paths.workflow_environment("one")
+            second = device.paths.workflow_environment("two")
+            device.launch_job_worker = AsyncMock()
+            messages = []
+            creation_attempts = []
+
+            async def prepare_source(job):
+                job.repository_source_dir = device.paths.workflow_source(job.workflow_id)
+
+            async def send(message):
+                messages.append((message, first.ready_marker.exists()))
+
+            def create(command, **kwargs):
+                self.assertEqual(command[:3], [sys.executable, "-m", "venv"])
+                self.assertTrue(kwargs["check"])
+                directory = Path(command[3])
+                # Retrying a partial creation must not preserve its old files.
+                self.assertFalse(directory.exists())
+                create_venv_files(directory)
+                creation_attempts.append(directory)
+                if len(creation_attempts) == 1:
+                    (directory / "partial").touch()
+                    # bin/python and pyvenv.cfg can already exist when venv fails.
+                    raise subprocess.CalledProcessError(1, command)
+                if directory == second.venv_dir:
+                    (directory / "second-dependency").touch()
+
+            device.ensure_local_repository_source = prepare_source
+            device.send_to_submitter = send
+            for job_id, workflow_id in ((1, "one"), (2, "two"), (3, "one"), (4, "one"), (5, "two")):
+                assignment = assigned_job(job_id, workflow_id, "repo")
+                if job_id == 4:
+                    assignment["allocation"]["gpu_ids"] = [0]
+                    assignment["env"]["CI_DEVICE"] = "cuda"
+                device.accept_assigned_job(assignment)
+
+            with patch.object(executor.subprocess, "run", side_effect=create):
+                task = asyncio.create_task(device.prepare_queued_jobs())
+                try:
+                    await asyncio.wait_for(device.pending_job_queue.join(), 5)
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+            self.assertEqual(messages, [
+                ({"type": "done", "job_id": 1, "exit_code": 1,
+                  "failure_kind": "infrastructure"}, False),
+            ])
+            self.assertEqual(creation_attempts, [
+                first.venv_dir, second.venv_dir, first.venv_dir,
+            ])
+            self.assertFalse((first.venv_dir / "partial").exists())
+            self.assertTrue((second.venv_dir / "second-dependency").is_file())
+            self.assertTrue(first.ready_marker.is_file())
+            self.assertTrue(second.ready_marker.is_file())
+            launched = [call.args for call in device.launch_job_worker.await_args_list]
+            self.assertEqual([job.slurm_job_id for job, _ in launched], [2, 3, 4, 5])
+            for job, spec in launched:
+                paths = first if job.workflow_id == "one" else second
+                self.assertEqual(spec["shared_venv_python"], str(paths.venv_python))
+                self.assertEqual(spec["pip_lock_path"], str(paths.pip_lock_path))
+                self.assertEqual(spec["venv_scope"], "workflow")
+                self.assertEqual(spec["local_job_resources"]["cuda_device_ids"],
+                                 [1] if job.slurm_job_id == 4 else [])
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory)))
+
+    def test_incomplete_venv_is_not_marked_ready(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = self.config(Path(directory))
+            paths = executor.ExecutorPaths.from_config(config).workflow_environment("one")
+            with patch.object(executor.subprocess, "run"):
+                with self.assertRaisesRegex(RuntimeError, "virtual environment was not created"):
+                    executor.ensure_shared_venv(config, paths)
+            self.assertFalse(paths.ready_marker.exists())
+
+    def test_ready_workflow_environment_is_not_rebuilt_if_damaged(self):
+        for damaged in ("bin/python", "not executable", "pyvenv.cfg", "pip.lock", ".venv"):
+            with self.subTest(damaged=damaged), tempfile.TemporaryDirectory() as directory:
+                config = self.config(Path(directory))
+                paths = executor.ExecutorPaths.from_config(config).workflow_environment("one")
+                create_venv_files(paths.venv_dir)
+                paths.pip_lock_path.touch()
+                paths.ready_marker.touch()
+                if damaged == ".venv":
+                    shutil.rmtree(paths.venv_dir)
+                elif damaged == "not executable":
+                    paths.venv_python.chmod(0o644)
+                elif damaged == "pip.lock":
+                    paths.pip_lock_path.unlink()
+                else:
+                    (paths.venv_dir / damaged).unlink()
+                with patch.object(executor.subprocess, "run") as create:
+                    with self.assertRaisesRegex(RuntimeError, "Ready workflow environment is incomplete"):
+                        executor.ensure_shared_venv(config, paths)
+                create.assert_not_called()
+                self.assertTrue(paths.ready_marker.is_file())
+                if damaged == "pip.lock":
+                    self.assertFalse(paths.pip_lock_path.exists())
+
+    def test_preparation_never_rebuilds_a_previously_ready_environment(self):
+        async def exercise(root):
+            device = executor.Executor(self.config(root))
+            paths = device.paths.workflow_environment("one")
+            device.send_to_submitter = AsyncMock()
+
+            async def prepare_source(job):
+                job.repository_source_dir = device.paths.workflow_source(job.workflow_id)
+
+            async def launch(job, _spec):
+                self.assertEqual(job.slurm_job_id, 1)
+                paths.ready_marker.unlink()
+
+            def create(command, **_kwargs):
+                create_venv_files(Path(command[3]))
+                (paths.venv_dir / "installed-package").touch()
+
+            device.ensure_local_repository_source = prepare_source
+            device.launch_job_worker = AsyncMock(side_effect=launch)
+            device.accept_assigned_job(assigned_job(1, "one", "repo"))
+            device.accept_assigned_job(assigned_job(2, "one", "repo"))
+            with patch.object(executor.subprocess, "run", side_effect=create) as creator:
+                task = asyncio.create_task(device.prepare_queued_jobs())
+                try:
+                    await asyncio.wait_for(device.pending_job_queue.join(), 5)
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            self.assertEqual(creator.call_count, 1)
+            device.launch_job_worker.assert_awaited_once()
+            self.assertTrue((paths.venv_dir / "installed-package").exists())
+            device.send_to_submitter.assert_awaited_once_with({
+                "type": "done", "job_id": 2, "exit_code": 1, "failure_kind": "infrastructure",
+            })
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory)))
+
+    def test_source_transfer_publishes_only_complete_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = self.config(Path(directory))
+            paths = executor.ExecutorPaths.from_config(config)
+            data = source_archive({"first.txt": b"first", "second.txt": b"x" * 4096})
+            with self.assertRaises((tarfile.TarError, OSError)):
+                executor.receive_repository_source(config, "repo", "one", io.BytesIO(data[:1541]))
+            self.assertFalse(paths.workflow_source("one").exists())
+            executor.receive_repository_source(config, "repo", "one", io.BytesIO(data))
+            self.assertEqual((paths.workflow_source("one") / "second.txt").read_bytes(), b"x" * 4096)
+
+    def test_source_transfer_never_replaces_published_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = self.config(Path(directory))
+            paths = executor.ExecutorPaths.from_config(config)
+            with patch.object(executor.fcntl, "flock", wraps=executor.fcntl.flock) as lock:
+                executor.receive_repository_source(config, "repo", "one", io.BytesIO(source_archive({"version": b"one"})))
+            self.assertEqual(lock.call_count, 1)
+            self.assertEqual(lock.call_args.args[1], executor.fcntl.LOCK_EX)
+            with self.assertRaises(FileExistsError):
+                executor.receive_repository_source(config, "repo", "one", io.BytesIO(source_archive({"version": b"other"})))
+            self.assertEqual((paths.workflow_source("one") / "version").read_bytes(), b"one")
+
+    def test_source_receiver_requires_workflow_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_path = root / "executor.toml"
+            config_path.write_text(f'executor_name="node"\nexecutor_root_dir={json.dumps(str(root))}\n'
+                                   f'base_python_path={json.dumps(sys.executable)}\n'
+                                   '[slurm_cpu_to_os_cpu]\n[slurm_gpu_to_cuda_device]\n')
+            result = subprocess.run([sys.executable, executor.__file__, "--config", str(config_path),
+                                     "receive-source", "repo"],
+                                    input=source_archive({"file": b"sample"}), capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"workflow_id", result.stderr)
+            self.assertFalse((root / "ci_task/source").exists())
+
+    def test_ready_source_missing_is_not_requested_again(self):
+        async def exercise(root):
+            device = executor.Executor(self.config(root))
+            device.accept_assigned_job(assigned_job(1, "one", "repo"))
+            device.device_workflows_by_id["one"].source_ready = True
+            device.send_to_submitter = AsyncMock()
+            with self.assertRaisesRegex(FileNotFoundError, "Ready workflow source is missing"):
+                await asyncio.wait_for(device.ensure_local_repository_source(device.executor_jobs_by_slurm_id[1]), 1)
+            device.send_to_submitter.assert_not_awaited()
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory)))
+
+    def workflow_fixture(self, device, workflow_id, job_id, *, exited=True):
+        source = device.paths.workflow_source(workflow_id)
+        source.mkdir(parents=True)
+        (source / "version").write_text(workflow_id)
+        lock = device.paths.workflow_source_lock(workflow_id)
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.touch()
+        paths = device.paths.workflow_environment(workflow_id)
+        create_venv_files(paths.venv_dir)
+        paths.pip_lock_path.touch()
+        paths.ready_marker.touch()
+        result = device.paths.ci_task_root / str(job_id)
+        result.mkdir()
+        (result / "console.log").write_text(workflow_id)
+        workflow = executor.DeviceWorkflow("repo", [job_id], device.paths.device_workflow_result_root / workflow_id,
+                                           source_ready=True)
+        device.device_workflows_by_id[workflow_id] = workflow
+        device.executor_jobs_by_slurm_id[job_id] = executor.JobState(
+            job_id, workflow_id, "test", "repo", [], {}, {}, {},
+            repository_source_dir=source, job_result_dir=result, execution_exit_code=0 if exited else None,
+        )
+        return workflow
+
+    def assert_workflow_resources(self, device, workflow_id, *, present):
+        paths = device.paths.workflow_environment(workflow_id)
+        for path in (device.paths.workflow_source(workflow_id), device.paths.workflow_source_lock(workflow_id),
+                     paths.venv_dir, paths.pip_lock_path, paths.ready_marker):
+            self.assertEqual(path.exists(), present, str(path))
+
+    def test_cleanup_after_individual_report_keeps_active_workflow(self):
+        async def exercise(root):
+            device = executor.Executor(self.config(root))
+            first = self.workflow_fixture(device, "one", 1)
+            second = self.workflow_fixture(device, "two", 2, exited=False)
+            device.paths.controller_pip_lock_path.touch()
+            control_lock_inode = device.paths.controller_pip_lock_path.stat().st_ino
+            legacy = device.paths.ci_task_root / ".venv"
+            legacy.mkdir()
+
+            async def send(message):
+                device.report_requests[message["workflow_id"]].set_result(None)
+
+            device.send_to_submitter = send
+            await device.finish_device_workflow("one")
+            self.assert_workflow_resources(device, "one", present=False)
+            self.assert_workflow_resources(device, "two", present=True)
+            self.assertFalse(first.device_workflow_result_dir.exists())
+            self.assertNotIn(1, device.executor_jobs_by_slurm_id)
+            self.assertNotIn("one", device.device_workflows_by_id)
+            self.assertIn("one", device.finished_workflow_ids)
+            with self.assertRaisesRegex(ValueError, "already finished"):
+                device.accept_assigned_job(assigned_job(3, "one", "repo"))
+            self.assertIs(device.device_workflows_by_id["two"], second)
+            self.assertIsNone(device.executor_jobs_by_slurm_id[2].execution_exit_code)
+            self.assertTrue(device.executor_jobs_by_slurm_id[2].job_result_dir.is_dir())
+            device.executor_jobs_by_slurm_id[2].execution_exit_code = 0
+            await device.finish_device_workflow("two")
+            self.assert_workflow_resources(device, "two", present=False)
+            self.assertTrue(legacy.is_dir())
+            self.assertEqual(device.paths.controller_pip_lock_path.stat().st_ino, control_lock_inode)
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory)))
+
+    def test_workflow_repository_and_finished_state_are_checked(self):
+        with tempfile.TemporaryDirectory() as directory:
+            device = executor.Executor(self.config(Path(directory)))
+            device.accept_assigned_job(assigned_job(1, "one", "repo"))
+            with self.assertRaisesRegex(ValueError, "repository changed"):
+                device.accept_assigned_job(assigned_job(2, "one", "other"))
+            device.queue_workflow_report("one")
+            device.queue_workflow_report("one")
+            self.assertEqual(device.pending_workflow_report_queue.qsize(), 1)
+            with self.assertRaisesRegex(ValueError, "already finished"):
+                device.accept_assigned_job(assigned_job(2, "one", "repo"))
+
+    def test_cancellation_is_limited_to_the_selected_workflow(self):
+        with tempfile.TemporaryDirectory() as directory:
+            device = executor.Executor(self.config(Path(directory)))
+            self.workflow_fixture(device, "one", 1, exited=False)
+            self.workflow_fixture(device, "two", 2, exited=False)
+            device.stop_cancelled_workflow_jobs("one")
+            self.assertTrue(device.executor_jobs_by_slurm_id[1].cancel_requested)
+            self.assertFalse(device.executor_jobs_by_slurm_id[2].cancel_requested)
+            self.assert_workflow_resources(device, "two", present=True)
+
+    def test_report_transfer_keeps_progress_running(self):
+        async def exercise(root):
+            device = executor.Executor(self.config(root))
+            report_dir = device.paths.device_workflow_result_root / "one"
+            workflow = executor.DeviceWorkflow("repo", [], report_dir)
+            device.device_workflows_by_id["one"] = workflow
+            device.device_workflows_by_id["two"] = executor.DeviceWorkflow("other", [7], root / "other")
+            device.executor_jobs_by_slurm_id[7] = executor.JobState(
+                7, "two", "job", "other", [], {}, {}, {}, latest_pytest_progress={"passed": 1},
+            )
+            transfer_started = asyncio.Event()
+            progress_sent = asyncio.Event()
+
+            async def send(message):
+                if message["type"] == "report_ready":
+                    self.assertEqual(message["workflow_id"], "one")
+                    transfer_started.set()
+                elif message["type"] == "progress":
+                    self.assertEqual(message["jobs"][0]["job_id"], 7)
+                    progress_sent.set()
+
+            device.send_to_submitter = send
+            with patch.object(executor, "PROGRESS_INTERVAL", 0.01):
+                report_task = asyncio.create_task(device.finish_device_workflow("one"))
+                progress_task = asyncio.create_task(device.report_executor_progress())
+                try:
+                    await asyncio.wait_for(transfer_started.wait(), 1)
+                    await asyncio.wait_for(progress_sent.wait(), 1)
+                    self.assertFalse(report_task.done())
+                    self.assertFalse(workflow.device_report_uploaded)
+                finally:
+                    device.report_requests["one"].set_result(None)
+                    await report_task
+                    progress_task.cancel()
+                    await asyncio.gather(progress_task, return_exceptions=True)
+            self.assertTrue(workflow.device_report_uploaded)
+            self.assertTrue(device.paths.ci_task_root.is_dir())
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory)))
+
+    def test_failed_report_ack_preserves_local_data(self):
+        async def exercise(root):
+            device = executor.Executor(self.config(root))
+            first = self.workflow_fixture(device, "one", 1)
+            second = self.workflow_fixture(device, "two", 2)
+
+            async def send(message):
+                self.assertEqual(message["type"], "report_ready")
+                workflow_id = message["workflow_id"]
+                self.assertNotIn("error", message)
+                device.report_requests[workflow_id].set_result("copy failed" if workflow_id == "one" else None)
+
+            device.send_to_submitter = send
+            await device.finish_device_workflow("one")
+            await device.finish_device_workflow("two")
+            self.assertFalse(first.device_report_uploaded)
+            self.assertTrue(first.device_workflow_result_dir.is_dir())
+            self.assert_workflow_resources(device, "one", present=True)
+            self.assert_workflow_resources(device, "two", present=False)
+            self.assertFalse(second.device_workflow_result_dir.exists())
+            self.assertTrue(first.closed)
+            with self.assertRaisesRegex(ValueError, "already finished"):
+                device.accept_assigned_job(assigned_job(3, "one", "repo"))
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory)))
+
+    def test_report_collection_error_keeps_data_and_other_workflows_running(self):
+        async def exercise(root):
+            device = executor.Executor(self.config(root))
+            first = self.workflow_fixture(device, "one", 1)
+            self.workflow_fixture(device, "two", 2)
+            collect = device.collect_device_workflow_report
+            messages = []
+
+            def collect_report(workflow):
+                if workflow is first:
+                    raise OSError("cannot collect report")
+                return collect(workflow)
+
+            async def send(message):
+                messages.append(message)
+                device.report_requests[message["workflow_id"]].set_result(message.get("error"))
+
+            device.collect_device_workflow_report = collect_report
+            device.send_to_submitter = send
+            await device.finish_device_workflow("one")
+            await device.finish_device_workflow("two")
+            self.assertEqual(messages, [
+                {"type": "report_ready", "workflow_id": "one", "error": "cannot collect report"},
+                {"type": "report_ready", "workflow_id": "two"},
+            ])
+            self.assert_workflow_resources(device, "one", present=True)
+            self.assert_workflow_resources(device, "two", present=False)
+            self.assertTrue(device.executor_jobs_by_slurm_id[1].job_result_dir.is_dir())
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory)))
+
+    def test_cleanup_error_does_not_interrupt_other_workflows(self):
+        async def exercise(root):
+            device = executor.Executor(self.config(root))
+            self.workflow_fixture(device, "one", 1)
+            self.workflow_fixture(device, "two", 2)
+            blocked = device.paths.workflow_environment("one").venv_dir.parent
+            remove = shutil.rmtree
+
+            def remove_tree(path, *args, **kwargs):
+                if path == blocked:
+                    raise PermissionError("cannot remove environment")
+                return remove(path, *args, **kwargs)
+
+            async def send(message):
+                device.report_requests[message["workflow_id"]].set_result(None)
+
+            device.send_to_submitter = send
+            with patch.object(executor.shutil, "rmtree", side_effect=remove_tree):
+                await device.finish_device_workflow("one")
+                await device.finish_device_workflow("two")
+            self.assertTrue(blocked.is_dir())
+            self.assertFalse(device.paths.workflow_source("one").exists())
+            self.assertNotIn("one", device.device_workflows_by_id)
+            self.assert_workflow_resources(device, "two", present=False)
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory)))
+
+    def test_controller_pipe_and_tar_transfer(self):
+        async def exercise(root):
+            ci_task_root = root / "ci_task"
+            env_root = ci_task_root / "envs"
+            config_path = root / "executor.toml"
+            config_path.write_text(f'executor_name="node"\nexecutor_root_dir={json.dumps(str(root))}\n'
+                                   f'base_python_path={json.dumps(sys.executable)}\n'
+                                   f'[slurm_cpu_to_os_cpu]\n"0"={min(os.sched_getaffinity(0))}\n'
+                                   '[slurm_gpu_to_cuda_device]\n')
+            program = [sys.executable, executor.__file__, "--config", str(config_path)]
+            environment = WorkerTests().worker_environment(root)
+            process = await asyncio.create_subprocess_exec(
+                *program, "serve", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                env=environment,
+            )
+
+            async def read():
+                line = await asyncio.wait_for(process.stdout.readline(), 20)
+                self.assertTrue(line, "Executor closed its controller channel")
+                return json.loads(line)
+
+            async def send(message):
+                process.stdin.write((json.dumps(message) + "\n").encode())
+                await process.stdin.drain()
+
+            async def expect(message_type, **fields):
+                async with asyncio.timeout(30):
+                    message = await read()
+                    while message["type"] == "progress":
+                        message = await read()
+                    self.assertEqual(message, {"type": message_type, **fields})
+
+            async def wait_until(condition, description):
+                deadline = time.monotonic() + 15
+                while not condition() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+                self.assertTrue(condition(), description)
+
+            async def submit(job_id, workflow_id, repository, mode):
+                await send(assigned_job(job_id, workflow_id, repository,
+                                        ["python", "case.py", mode, repository]))
+
+            async def push_source(workflow_id, repository, version):
+                await expect("source_request", workflow_id=workflow_id, repository=repository)
+                # The fixture writes a tiny module to the actual venv's
+                # site-packages instead of fetching any dependencies. One job
+                # holds its workflow lock while another workflow of the same
+                # repository installs into its own environment.
+                source = f"source_version = {version!r}\n".encode() + b"""
+import fcntl
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import sysconfig
+import time
+
+mode, repository = sys.argv[1:]
+job_temp = Path(os.environ["RUNNER_TEMP"])
+with Path(os.environ["CI_PIP_LOCK"]).open("r+") as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        acquired = True
+    except BlockingIOError:
+        acquired = False
+    if mode in ("hold", "install"):
+        assert acquired, "workflow's install lock must be available"
+        path = Path(sysconfig.get_path("purelib")) / f"ci_venv_fixture_{repository}.py"
+        path.write_text("fixture = True\\n")
+    if mode == "hold":
+        (job_temp / "lock-held").touch()
+        deadline = time.monotonic() + 60
+        while not (job_temp / "release-lock").is_file():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("fixture lock was not released")
+            time.sleep(0.05)
+
+(Path(os.environ["CI_TASK_TMP"]) / "scratch-only").touch()
+assert Path("source-version.txt").read_text() == source_version
+print(json.dumps({
+    "source": source_version,
+    "source_dir": str(Path.cwd()),
+    "prefix": sys.prefix,
+    "virtual_env": os.environ["VIRTUAL_ENV"],
+    "path_head": os.environ["PATH"].split(os.pathsep)[0],
+    "pip_lock": os.environ["CI_PIP_LOCK"],
+    "acquired": acquired,
+    "packages": [name for name in ("braincell", "brainspike")
+                 if importlib.util.find_spec(f"ci_venv_fixture_{name}") is not None],
+}))
+"""
+                transfer = subprocess.run([*program, "receive-source", repository, workflow_id],
+                                          input=source_archive({"case.py": source, "source-version.txt": version.encode()}),
+                                          capture_output=True, check=True)
+                self.assertEqual(transfer.stdout, b"")
+                await send({"type": "source_ready", "workflow_id": workflow_id,
+                            "repository": repository, "error": None})
+
+            logs = {}
+
+            async def completed(job_id, workflow_id, version, *, acquired, packages):
+                await expect("done", job_id=job_id, exit_code=0)
+                logs[job_id] = (ci_task_root / str(job_id) / "console.log").read_bytes()
+                venv = env_root / workflow_id / ".venv"
+                self.assertEqual(json.loads(logs[job_id]), {
+                    "source": version, "source_dir": str(ci_task_root / "source" / workflow_id),
+                    "prefix": str(venv), "virtual_env": str(venv),
+                    "path_head": str(venv / "bin"),
+                    "pip_lock": str(venv.parent / "pip.lock"),
+                    "acquired": acquired, "packages": packages,
+                })
+
+            async def finish(workflow_id, job_ids):
+                await send({"type": "finish", "workflow_id": workflow_id})
+                await expect("report_ready", workflow_id=workflow_id)
+                report = subprocess.run([*program, "send-report", workflow_id],
+                                        capture_output=True, check=True)
+                with tarfile.open(fileobj=io.BytesIO(report.stdout), mode="r:") as archive:
+                    expected_jobs = {str(job_id) for job_id in job_ids}
+                    for job_id in job_ids:
+                        self.assertEqual(archive.extractfile(f"{job_id}/console.log").read(), logs[job_id])
+                    self.assertTrue(all(Path(name).parts[0] in expected_jobs
+                                        for name in archive.getnames()))
+                    self.assertFalse(any(len(Path(name).parts) > 1 and Path(name).parts[1] == "scratch"
+                                         for name in archive.getnames()))
+                await send({"type": "report_received", "workflow_id": workflow_id, "error": None})
+
+            def assert_environments(*workflow_ids):
+                self.assertEqual({path.name for path in env_root.iterdir()}, set(workflow_ids))
+                for workflow_id in workflow_ids:
+                    directory = env_root / workflow_id
+                    self.assertTrue((directory / ".venv/bin/python").is_file())
+                    self.assertTrue((directory / "pip.lock").is_file())
+                    self.assertTrue((directory / ".venv-ready").is_file())
+
+            def workflow_data_cleared(workflow_id):
+                return all(not path.exists() for path in (
+                    ci_task_root / "source" / workflow_id, env_root / workflow_id,
+                    ci_task_root / "result" / workflow_id,
+                    ci_task_root / "source/.locks" / f"{workflow_id}.lock",
+                ))
+
+            release_lock = ci_task_root / "12/temp/release-lock"
+            try:
+                await expect("ready", executor_name="node")
+                controller_lock = root / "pip.lock"
+                control_lock_inode = controller_lock.stat().st_ino
+                self.assertFalse(env_root.exists())
+                # Upgrading does not reuse or migrate the former device venv.
+                create_venv_files(ci_task_root / ".venv")
+
+                await submit(12, "bc-one", "braincell", "hold")
+                await push_source("bc-one", "braincell", "bc-v1")
+                await wait_until((release_lock.parent / "lock-held").is_file, "BC job did not acquire its lock")
+                assert_environments("bc-one")
+
+                await submit(13, "bc-one", "braincell", "probe")
+                await completed(13, "bc-one", "bc-v1", acquired=False, packages=["braincell"])
+
+                # A different workflow of the same repository can prepare and
+                # run on this node while the first still holds its lock.
+                await submit(21, "bc-two", "braincell", "probe")
+                await push_source("bc-two", "braincell", "bc-v2")
+                await completed(21, "bc-two", "bc-v2", acquired=True, packages=[])
+                await submit(22, "bc-two", "braincell", "install")
+                await completed(22, "bc-two", "bc-v2", acquired=True, packages=["braincell"])
+                await submit(23, "bc-two", "braincell", "probe")
+                await completed(23, "bc-two", "bc-v2", acquired=True, packages=["braincell"])
+                assert_environments("bc-one", "bc-two")
+                await finish("bc-two", [21, 22, 23])
+                await wait_until(lambda: workflow_data_cleared("bc-two"), "finished workflow not cleaned up")
+                assert_environments("bc-one")
+                self.assertTrue((ci_task_root / "source/bc-one/source-version.txt").is_file())
+
+                release_lock.touch()
+                await completed(12, "bc-one", "bc-v1", acquired=True, packages=["braincell"])
+                await finish("bc-one", [12, 13])
+                await wait_until(lambda: workflow_data_cleared("bc-one"), "first workflow not cleaned up")
+                assert_environments()
+                self.assertTrue((ci_task_root / ".venv").is_dir())
+                self.assertEqual(controller_lock.stat().st_ino, control_lock_inode)
+
+                # After the device is idle a fresh batch must install into a
+                # new environment; the former repo module cannot be reused.
+                await submit(31, "bc-next", "braincell", "probe")
+                await push_source("bc-next", "braincell", "bc-v2")
+                await completed(31, "bc-next", "bc-v2", acquired=True, packages=[])
+                assert_environments("bc-next")
+                await finish("bc-next", [31])
+                await wait_until(lambda: workflow_data_cleared("bc-next"), "new workflow not cleaned up")
+                self.assertEqual(controller_lock.stat().st_ino, control_lock_inode)
+            finally:
+                if release_lock.parent.is_dir():
+                    release_lock.touch()
+                process.stdin.close()
+                await asyncio.wait_for(process.wait(), 15)
+            self.assertEqual(process.returncode, 0)
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory)))
+
+
+class WorkerTests(unittest.TestCase):
+    def test_subtest_failure_and_native_session_counts(self):
+        progress = job_worker.PytestProgress()
+        for outcome in ("passed", "failed", "passed"):
+            progress.record_event(dict(type="report", session_id="legacy", nodeid="case", when="call", outcome=outcome))
+        progress.record_event(dict(type="report", session_id="legacy", nodeid="case", when="teardown", outcome="passed"))
+        self.assertEqual((progress.passed, progress.failed), (1, 1))
+        progress.record_event(dict(type="sessionstart", session_id="native"))
+        progress.record_event(dict(type="report", session_id="native", nodeid="case", when="call", outcome="failed",
+                                   summary_category="failed", count_towards_summary=True))
+        progress.record_event(dict(type="sessionfinish", session_id="native", counts=dict(passed=2, failed=2, skipped=1)))
+        self.assertEqual((progress.passed, progress.failed, progress.skipped), (3, 3, 1))
+
+    def test_pytest_completion_counts(self):
+        def event(node, phase, result):
+            return json.dumps({"session_id": "a", "type": "report", "nodeid": node,
+                               "when": phase, "outcome": result}).encode() + b"\n"
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pytest-events.jsonl"
+            path.write_bytes(event("passed", "call", "passed") + event("passed", "teardown", "passed") +
+                             event("failed", "call", "failed") + event("failed", "teardown", "passed") +
+                             event("skipped", "setup", "skipped") + event("skipped", "teardown", "passed")[:-1])
+            progress = job_worker.PytestProgress()
+            offset = job_worker.read_job_pytest_events(path, 0, progress)
+            self.assertEqual((progress.passed, progress.failed, progress.skipped), (1, 1, 0))
+            with path.open("ab") as stream:
+                stream.write(b"\n")
+            job_worker.read_job_pytest_events(path, offset, progress)
+            self.assertEqual((progress.passed, progress.failed, progress.skipped), (1, 1, 1))
+            self.assertEqual(progress.last_failed, "failed")
+
+    def job_spec(self, root, command):
+        return {
+            "slurm_job_id": 1, "workflow_id": "workflow", "repository_source_dir": str(root),
+            "job_result_dir": str(root / "job"), "shared_venv_python": str(root / "venv/bin/python"),
+            "pip_lock_path": str(root / "pip.lock"), "venv_scope": "workflow", "task_command": command,
+            "task_environment": {}, "task_inputs": {"temp/input.json": [1]},
+            "local_job_resources": {"os_cpu_ids": [min(os.sched_getaffinity(0))],
+                                    "cuda_device_ids": [], "memory_limit": 128},
+        }
+
+    def worker_environment(self, root):
+        fake_bin = root / "bin"
+        fake_bin.mkdir()
+        systemd_run = fake_bin / "systemd-run"
+        systemd_run.write_text('#!/bin/sh\nwhile [ "$1" != taskset ]; do shift; done\nexec "$@"\n')
+        systemd_run.chmod(0o755)
+        systemctl = fake_bin / "systemctl"
+        systemctl.write_text('#!/bin/sh\nexit 0\n')
+        systemctl.chmod(0o755)
+        return {**os.environ, "PATH": str(fake_bin) + os.pathsep + os.environ["PATH"]}
+
+    def test_worker_environment_scope_is_authoritative_and_legacy_safe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            spec = self.job_spec(root, ["true"])
+            spec["task_environment"] = {"CI_VENV_SCOPE": "repository",
+                                        "VIRTUAL_ENV": "/wrong", "CI_PIP_LOCK": "/wrong"}
+            env = job_worker.build_job_environment(spec)
+            self.assertEqual(env["CI_VENV_SCOPE"], "workflow")
+            self.assertEqual(env["VIRTUAL_ENV"], str(root / "venv"))
+            self.assertEqual(env["CI_PIP_LOCK"], str(root / "pip.lock"))
+            del spec["venv_scope"]
+            spec["task_environment"]["CI_VENV_SCOPE"] = "workflow"
+            self.assertEqual(job_worker.build_job_environment(spec)["CI_VENV_SCOPE"], "repository")
+            spec["venv_scope"] = "unknown"
+            with self.assertRaises(ValueError):
+                job_worker.build_job_environment(spec)
+
+    def test_worker_json_round_trip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            command = [sys.executable, "-c", """
+import json, os, pathlib
+assert os.environ['CUDA_VISIBLE_DEVICES'] == ''
+assert os.environ['CUDA_DEVICE_ORDER'] == 'PCI_BUS_ID'
+assert os.environ['CI_VENV_SCOPE'] == 'workflow'
+assert pathlib.Path(os.environ['RUNNER_TEMP'], 'input.json').exists()
+pathlib.Path(os.environ['CI_PYTEST_EVENT_FILE']).write_text(json.dumps({
+    'session_id': 'a', 'type': 'report', 'nodeid': 'test', 'when': 'teardown', 'outcome': 'passed',
+}) + '\\n')
+print('job output')
+"""]
+            process = subprocess.run(
+                [sys.executable, job_worker.__file__], input=json.dumps(self.job_spec(root, command)),
+                text=True, capture_output=True, env=self.worker_environment(root), check=True,
+            )
+            messages = [json.loads(line) for line in process.stdout.splitlines()]
+            self.assertEqual(messages[-2]["progress"]["passed"], 1)
+            self.assertEqual(messages[-1], {"type": "done", "exit_code": 0})
+            self.assertEqual((root / "job/console.log").read_text(), "job output\n")
+
+    def test_worker_cancellation_stops_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            command = [sys.executable, "-c", "import os,pathlib,time; pathlib.Path('test.pid').write_text(str(os.getpid())); time.sleep(30)"]
+            with subprocess.Popen([sys.executable, job_worker.__file__], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True, env=self.worker_environment(root)) as process:
+                process.stdin.write(json.dumps(self.job_spec(root, command)))
+                process.stdin.close()
+                try:
+                    deadline = time.monotonic() + 5
+                    while not (root / "test.pid").is_file() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue((root / "test.pid").is_file())
+                finally:
+                    process.terminate()
+                    process.wait(timeout=10)
+                messages = [json.loads(line) for line in process.stdout]
+                self.assertEqual(messages[-1], {"type": "done", "exit_code": 143})
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int((root / "test.pid").read_text()), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

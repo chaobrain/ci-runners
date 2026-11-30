@@ -33,6 +33,11 @@ def write_job_test_inputs(job_result_dir, task_inputs):
 def build_job_environment(job_spec):
     job_result_dir = Path(job_spec["job_result_dir"])
     shared_venv_python = Path(job_spec["shared_venv_python"])
+    # A legacy executor does not advertise workflow isolation. Never let a
+    # task claim that isolation by overriding its own environment variables.
+    venv_scope = job_spec.get("venv_scope", "repository")
+    if venv_scope not in ("workflow", "repository"):
+        raise ValueError(f"Unknown virtual environment scope: {venv_scope}")
     job_scratch = job_result_dir / "scratch"
     runner_temp = job_result_dir / "temp"
     results_dir = job_result_dir / "results"
@@ -43,6 +48,7 @@ def build_job_environment(job_spec):
     environment.update(
         CI_LOCAL="true",
         CI_PIP_LOCK=job_spec["pip_lock_path"],
+        CI_VENV_SCOPE=venv_scope,
         CI_WORKFLOW_ID=job_spec["workflow_id"],
         CI_SLURM_JOB_ID=str(job_spec["slurm_job_id"]),
         CI_TASK_TMP=str(job_scratch),

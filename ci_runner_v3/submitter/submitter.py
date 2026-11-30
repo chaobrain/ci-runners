@@ -335,6 +335,7 @@ class Workflow:
     slurm_job_ids: list[int] = field(default_factory=list)
     participating_executor_names: set[str] = field(default_factory=set)
     received_report_executor_names: set[str] = field(default_factory=set)
+    source_transfers_in_flight: set[str] = field(default_factory=set)
     workflow_phase: str = "QUEUED"
     submission_complete: bool = False
     source_prepared: bool = False
@@ -364,6 +365,7 @@ class Submitter:
         self.executor_channels_by_name: dict[str, asyncio.StreamWriter] = {}
         self.connecting_executor_names: set[str] = set()
         self.background_tasks: set[asyncio.Task] = set()
+        self.report_command_lock = asyncio.Lock()
 
     def start_background(self, coroutine) -> None:
         task = asyncio.create_task(coroutine)
@@ -464,7 +466,7 @@ class Submitter:
             workflow_id=workflow_id,
             repository_name=repository_name,
             ci_checkout_dir=checkout,
-            repository_source_dir=self.config.repository_source_root / repository_name,
+            repository_source_dir=self.config.repository_source_root / workflow_id,
             ci_task_list=ci_task_list,
             workflow_report_steps=ci_workflow_context.get("workflow_report_steps", []),
             workflow_result_dir=result_dir,
@@ -478,18 +480,11 @@ class Submitter:
         return workflow
 
     async def submit_queued_ci_workflows(self) -> None:
-        # A fixed source directory is shared for a repository, so serialize
-        # that repository only. Other repositories can submit/execute together.
-        for _ in range(len(self.pending_workflow_queue)):
+        # Every workflow owns its source and execution environments. Slurm,
+        # not the repository name, determines when its tasks can run.
+        while self.pending_workflow_queue:
             workflow = self.workflows_by_id[self.pending_workflow_queue.popleft()]
             if workflow.workflow_phase != "QUEUED":
-                continue
-            if any(
-                other.repository_name == workflow.repository_name
-                and other.workflow_phase in {"EXECUTING", "COLLECTING_REPORTS"}
-                for other in self.workflows_by_id.values() if other is not workflow
-            ):
-                self.pending_workflow_queue.append(workflow.workflow_id)
                 continue
             workflow.workflow_phase = "EXECUTING"
             self.start_background(self.prepare_and_submit_workflow(workflow))
@@ -674,10 +669,12 @@ class Submitter:
             workflow = self.assigned_workflow(executor_name, message["workflow_id"], "EXECUTING")
             if message["repository"] != workflow.repository_name:
                 raise ValueError("executor requested the wrong repository")
-            self.start_background(self.send_repository_source(workflow, executor_name))
+            if executor_name not in workflow.source_transfers_in_flight:
+                workflow.source_transfers_in_flight.add(executor_name)
+                self.start_background(self.send_repository_source(workflow, executor_name))
         elif message["type"] == "report_ready":
             workflow = self.assigned_workflow(executor_name, message["workflow_id"], "COLLECTING_REPORTS")
-            self.start_background(self.receive_executor_report(workflow, executor_name))
+            self.start_background(self.receive_executor_report(workflow, executor_name, message.get("error")))
         else:
             raise ValueError(f"unknown executor message: {message['type']!r}")
 
@@ -702,47 +699,65 @@ class Submitter:
             await stop_ssh_process(process)
 
     async def send_repository_source(self, workflow: Workflow, executor_name: str) -> None:
-        writer = self.executor_channels_by_name[executor_name]
+        writer = self.executor_channels_by_name.get(executor_name)
         error = None
         try:
+            if writer is None:
+                raise ConnectionError("executor source channel closed")
             with tempfile.TemporaryFile() as stream:
                 await asyncio.to_thread(archive_repository, workflow.repository_source_dir, stream)
-                await self.transfer_ssh(executor_name, "receive-source", workflow.repository_name, stdin=stream)
+                await self.transfer_ssh(executor_name, "receive-source", workflow.repository_name,
+                                        workflow.workflow_id, stdin=stream)
         except (OSError, ValueError, RuntimeError, tarfile.TarError) as exc:
             error = str(exc)
-        try:
-            await send_message(writer, {
-                "type": "source_ready", "workflow_id": workflow.workflow_id,
-                "repository": workflow.repository_name, "error": error,
-            })
-        except (OSError, RuntimeError) as exc:
-            error = error or str(exc)
-            writer.close()
+        finally:
+            workflow.source_transfers_in_flight.discard(executor_name)
+        if writer is not None:
+            try:
+                await send_message(writer, {
+                    "type": "source_ready", "workflow_id": workflow.workflow_id,
+                    "repository": workflow.repository_name, "error": error,
+                })
+            except (OSError, RuntimeError) as exc:
+                error = error or str(exc)
+                writer.close()
         if error is not None:
             await self.cancel_ci_workflow(workflow, f"{executor_name} source transfer failed: {error}")
 
-    async def receive_executor_report(self, workflow: Workflow, executor_name: str) -> None:
-        writer = self.executor_channels_by_name[executor_name]
-        error = None
-        try:
-            with tempfile.TemporaryFile() as stream:
-                await self.transfer_ssh(executor_name, "send-report", workflow.workflow_id, stdout=stream)
-                await asyncio.to_thread(extract_executor_report, stream, workflow.workflow_result_dir / executor_name)
-        except (OSError, ValueError, RuntimeError, tarfile.TarError) as exc:
-            error = str(exc)
-        try:
-            await send_message(writer, {
-                "type": "report_received", "workflow_id": workflow.workflow_id, "error": error,
-            })
-        except (OSError, RuntimeError) as exc:
-            error = error or str(exc)
-            writer.close()
+    async def receive_executor_report(self, workflow: Workflow, executor_name: str,
+                                      collection_error: str | None = None) -> None:
+        writer = self.executor_channels_by_name.get(executor_name)
+        error = collection_error
+        if error is None:
+            try:
+                if writer is None:
+                    raise ConnectionError("executor report channel closed")
+                with tempfile.TemporaryFile() as stream:
+                    await self.transfer_ssh(executor_name, "send-report", workflow.workflow_id, stdout=stream)
+                    await asyncio.to_thread(extract_executor_report, stream, workflow.workflow_result_dir / executor_name)
+            except (OSError, ValueError, RuntimeError, tarfile.TarError) as exc:
+                error = str(exc)
+        if writer is not None:
+            try:
+                await send_message(writer, {
+                    "type": "report_received", "workflow_id": workflow.workflow_id, "error": error,
+                })
+            except (OSError, RuntimeError) as exc:
+                error = error or str(exc)
+                writer.close()
+        # The SSH channel may have failed and already marked this report as
+        # unavailable while an independent transfer was running.
+        if workflow.workflow_phase == "FINISHED" or executor_name in workflow.received_report_executor_names:
+            return
         if error is None:
             await self.register_executor_report(workflow.workflow_id, executor_name)
         else:
             workflow.received_report_executor_names.add(executor_name)
+            # Record the failure without yielding before cancellation. Another
+            # node may finish its report and trigger finalization meanwhile.
             workflow.report_states[executor_name] = "FAILED"
-            await self.cancel_ci_workflow(workflow, f"{executor_name} report transfer failed: {error}")
+            stage = "collection" if collection_error is not None else "transfer"
+            await self.cancel_ci_workflow(workflow, f"{executor_name} report {stage} failed: {error}")
 
     async def forward_executor_progress(self, executor_name: str, updates: list[dict]) -> None:
         by_workflow: dict[str, list[dict]] = {}
@@ -885,6 +900,14 @@ class Submitter:
         return index_path
 
     async def run_workflow_report_steps(self, workflow: Workflow, job_index_path: Path) -> None:
+        # Legacy report scripts may install dependencies into the shared
+        # controller Python. Serialize their complete command sequences only,
+        # independently of scheduling and the scripts' own pip lock.
+        async with self.report_command_lock:
+            if not workflow.cancelled:
+                await self.run_report_commands(workflow, job_index_path)
+
+    async def run_report_commands(self, workflow: Workflow, job_index_path: Path) -> None:
         for step in workflow.workflow_report_steps:
             command = step["command"]
             await self.log(workflow, "Generating workflow reports", event="report_step", state="RUNNING")
@@ -921,10 +944,15 @@ class Submitter:
         except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
             workflow.add_error("report", f"report processing failed: {exc}")
         if workflow.source_prepared:
-            try:
-                await asyncio.to_thread(shutil.rmtree, workflow.repository_source_dir)
-            except OSError as exc:
-                workflow.add_error("infrastructure", f"source cleanup failed: {exc}")
+            if workflow.source_transfers_in_flight:
+                # A disconnected executor may leave an active transfer whose
+                # tar producer is still reading the snapshot. Keep its data.
+                print(f"Source retained for {workflow.workflow_id}: transfer still in flight", file=sys.stderr)
+            else:
+                try:
+                    await asyncio.to_thread(shutil.rmtree, workflow.repository_source_dir)
+                except OSError as exc:
+                    workflow.add_error("infrastructure", f"source cleanup failed: {exc}")
         success = (
             not workflow.cancelled and not workflow.errors
             and len(workflow.slurm_job_ids) == len(workflow.ci_task_list)
@@ -1014,12 +1042,17 @@ class Submitter:
 def prepare_repository_source(ci_checkout_dir: Path, repository_source_dir: Path) -> None:
     if repository_source_dir.resolve().is_relative_to(ci_checkout_dir):
         raise ValueError("the staged source directory must not be inside its checkout")
-    if repository_source_dir.exists():
-        shutil.rmtree(repository_source_dir)
-    shutil.copytree(
-        ci_checkout_dir, repository_source_dir,
-        symlinks=True, ignore=shutil.ignore_patterns(".venv"),
-    )
+    if os.path.lexists(repository_source_dir):
+        raise FileExistsError(f"Workflow source already exists: {repository_source_dir}")
+    repository_source_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=repository_source_dir.parent) as staging_dir:
+        checkout = Path(staging_dir) / "checkout"
+        shutil.copytree(ci_checkout_dir, checkout, symlinks=True, ignore=shutil.ignore_patterns(".venv"))
+        # The submitter starts preparation once for each reserved workflow ID.
+        # Never remove an existing snapshot, even if a copy was interrupted.
+        if os.path.lexists(repository_source_dir):
+            raise FileExistsError(f"Workflow source already exists: {repository_source_dir}")
+        checkout.rename(repository_source_dir)
 
 
 def connect_submitter(config: SubmitterConfig) -> socket.socket:

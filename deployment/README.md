@@ -40,6 +40,8 @@ python3 deployment/deploy.py executor --node node-a --root /path/to/ci_runner --
 
 `--root` 和 `--python` 可按本机配置省略。执行器只需本节点配置及执行器源码，不需要 Slurm 或 Runner 分发物。目标目录兼容之前的生产布置，可保留既有任务目录、pip 配置和报告。
 
+从仓库级环境升级到 workflow 级隔离时，先等待现有 workflow 和报告回传结束，再同步更新提交器和所有执行器的源码与运行副本，最后启动提交器。新 `receive-source <repository> <workflow_id>` 接口与旧执行器不混用。保留节点配置、Slurm 配置、控制端安装锁、已保存报告以及持久化 test map；旧任务目录按确认的结束状态单独归档或清理，不会自动迁移，也不需要重新注册 GitHub Runner。
+
 ## 启动
 
 部署不会自动启动常驻服务、注册 Runner 或安装 SSH 密钥。按实际设备配置完成 SSH 授权后：

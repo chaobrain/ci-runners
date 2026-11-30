@@ -17,7 +17,7 @@ export CI_RUNNER_CORE_ROOT="$core_root"
 export CI_SUBMITTER_PATH="${CI_SUBMITTER_PATH:-$core_root/runner/submitter/submitter.py}"
 export CI_SUBMITTER_CONFIG="${CI_SUBMITTER_CONFIG:-$core_root/runner/submitter/submitter.toml}"
 # Controller report dependency installs use the root lock, independently of
-# repository test locks. Merely export the path; the executor owns that directory.
+# workflow test locks. Merely export the path; the executor owns that directory.
 export CI_PIP_LOCK="${CI_PIP_LOCK:-$(dirname -- "$core_root")/ci_runner/pip.lock}"
 # This hook only registers log masks. The legacy planning/execution hooks stay off.
 export CI_RUNNER_INSTANCE_DIR="$instance"

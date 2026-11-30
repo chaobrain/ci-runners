@@ -46,19 +46,21 @@ class DeploymentTest(unittest.TestCase):
         self.assertFalse((root / "ci_task/envs").exists())
         (target / "pip.env").write_text("# local settings\n")
         (root / "ci_task/state").touch()
-        repository_env = root / "ci_task/envs/braincell"
-        (repository_env / ".venv").mkdir(parents=True)
-        (repository_env / "pip.lock").touch()
-        (repository_env / ".venv-ready").touch()
+        environments = [root / "ci_task/envs/braincell", root / "ci_task/envs/workflow-one"]
+        for environment in environments:
+            (environment / ".venv").mkdir(parents=True)
+            (environment / "pip.lock").touch()
+            (environment / ".venv-ready").touch()
         self.run_deploy("executor", "--node", node, "--root", root, "--python", sys.executable,
                         "--config-dir", self.config)
         self.assertEqual((target / "pip.env").read_text(), "# local settings\n")
         self.assertTrue((root / "ci_task/state").is_file())
         self.assertEqual(controller_lock.stat().st_ino, controller_lock_inode)
         self.assertEqual(controller_lock.read_text(), "preserve control lock\n")
-        self.assertTrue((repository_env / ".venv").is_dir())
-        self.assertTrue((repository_env / "pip.lock").is_file())
-        self.assertTrue((repository_env / ".venv-ready").is_file())
+        for environment in environments:
+            self.assertTrue((environment / ".venv").is_dir())
+            self.assertTrue((environment / "pip.lock").is_file())
+            self.assertTrue((environment / ".venv-ready").is_file())
 
     def test_map_only_requires_no_vendor_and_preserves_existing_configuration(self):
         root = self.root / "core"

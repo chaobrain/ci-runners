@@ -3,6 +3,7 @@
 
 import argparse
 import asyncio
+import fcntl
 import json
 import os
 import shutil
@@ -31,7 +32,7 @@ class ExecutorConfig:
 
 
 @dataclass(frozen=True)
-class RepositoryEnvironmentPaths:
+class WorkflowEnvironmentPaths:
     venv_dir: Path
     venv_python: Path
     pip_lock_path: Path
@@ -45,8 +46,8 @@ class RepositoryEnvironmentPaths:
 class ExecutorPaths:
     job_worker_program_path: Path
     ci_task_root: Path
-    repository_source_root: Path
-    repository_env_root: Path
+    workflow_source_root: Path
+    workflow_env_root: Path
     controller_pip_lock_path: Path
     device_workflow_result_root: Path
 
@@ -58,16 +59,22 @@ class ExecutorPaths:
         return cls(
             job_worker_program_path=Path(__file__).resolve().with_name("job_worker.py"),
             ci_task_root=ci_task_root,
-            repository_source_root=ci_task_root / "source",
-            repository_env_root=ci_task_root / "envs",
+            workflow_source_root=ci_task_root / "source",
+            workflow_env_root=ci_task_root / "envs",
             controller_pip_lock_path=config.executor_root_dir / "pip.lock",
             device_workflow_result_root=ci_task_root / "result",
         )
 
-    def repository_environment(self, repository_name) -> RepositoryEnvironmentPaths:
-        directory = self.repository_env_root / checked_path_segment(repository_name)
+    def workflow_source(self, workflow_id) -> Path:
+        return self.workflow_source_root / checked_path_segment(workflow_id)
+
+    def workflow_source_lock(self, workflow_id) -> Path:
+        return self.workflow_source_root / ".locks" / f"{checked_path_segment(workflow_id)}.lock"
+
+    def workflow_environment(self, workflow_id) -> WorkflowEnvironmentPaths:
+        directory = self.workflow_env_root / checked_path_segment(workflow_id)
         venv_dir = directory / ".venv"
-        return RepositoryEnvironmentPaths(
+        return WorkflowEnvironmentPaths(
             venv_dir=venv_dir,
             venv_python=venv_dir / "bin" / "python",
             pip_lock_path=directory / "pip.lock",
@@ -101,6 +108,9 @@ class DeviceWorkflow:
     slurm_job_ids: list[int]
     device_workflow_result_dir: Path
     device_report_uploaded: bool = False
+    source_ready: bool = False
+    environment_ready: bool = False
+    closed: bool = False
 
 
 def load_executor_config(path):
@@ -151,32 +161,42 @@ def resolve_local_job_resources(slurm_allocation, config):
     }
 
 
-def receive_repository_source(config, repository_name, source_stream):
-    repository_source_dir = ExecutorPaths.from_config(config).repository_source_root / checked_path_segment(repository_name)
-    repository_source_dir.parent.mkdir(parents=True, exist_ok=True)
-    # An interrupted transfer must not leave a checkout that can be reused.
-    with tempfile.TemporaryDirectory(dir=repository_source_dir.parent) as staging_dir:
-        with tarfile.open(fileobj=source_stream, mode="r|*") as archive:
-            archive.extractall(staging_dir, filter="data")
-        # The receiver must consume the full stream before reporting success;
-        # this also lets the sending process finish the tar padding normally.
-        while source_stream.read(65536):
-            pass
-        if repository_source_dir.exists():
-            shutil.rmtree(repository_source_dir)
-        Path(staging_dir).rename(repository_source_dir)
+def receive_repository_source(config, repository_name, workflow_id, source_stream):
+    checked_path_segment(repository_name)
+    paths = ExecutorPaths.from_config(config)
+    destination = paths.workflow_source(workflow_id)
+    lock_path = paths.workflow_source_lock(workflow_id)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    # Separate SSH receiver processes must never replace a published checkout,
+    # including when the same transfer is requested twice.
+    with lock_path.open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.path.lexists(destination):
+            raise FileExistsError(f"Workflow source already exists: {destination}")
+        # An interrupted transfer must not leave a checkout that can be reused.
+        with tempfile.TemporaryDirectory(dir=destination.parent) as staging_dir:
+            with tarfile.open(fileobj=source_stream, mode="r|*") as archive:
+                archive.extractall(staging_dir, filter="data")
+            # The receiver must consume the full stream before reporting success;
+            # this also lets the sending process finish the tar padding normally.
+            while source_stream.read(65536):
+                pass
+            if os.path.lexists(destination):
+                raise FileExistsError(f"Workflow source already exists: {destination}")
+            Path(staging_dir).rename(destination)
 
 
-def ensure_shared_venv(config: ExecutorConfig, paths: RepositoryEnvironmentPaths) -> Path:
+def ensure_shared_venv(config: ExecutorConfig, paths: WorkflowEnvironmentPaths, *, already_ready=False) -> Path:
     # Only the parent's serial preparation queue creates environments. A venv
     # that was already given to workers (or its lock) must not be replaced.
     def venv_files_valid():
         return (paths.venv_python.is_file() and os.access(paths.venv_python, os.X_OK)
                 and (paths.venv_dir / "pyvenv.cfg").is_file())
 
-    if paths.ready_marker.is_file():
-        if not venv_files_valid() or not paths.pip_lock_path.is_file():
-            raise RuntimeError(f"Ready repository environment is incomplete: {paths.venv_dir}")
+    marker_exists = paths.ready_marker.is_file()
+    if already_ready or marker_exists:
+        if not marker_exists or not venv_files_valid() or not paths.pip_lock_path.is_file():
+            raise RuntimeError(f"Ready workflow environment is incomplete: {paths.venv_dir}")
         return paths.venv_python
 
     paths.pip_lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -188,7 +208,7 @@ def ensure_shared_venv(config: ExecutorConfig, paths: RepositoryEnvironmentPaths
     subprocess.run([str(config.base_python_path), "-m", "venv", str(paths.venv_dir)],
                    stdout=sys.stderr, check=True)
     if not venv_files_valid():
-        raise RuntimeError(f"Repository virtual environment was not created: {paths.venv_dir}")
+        raise RuntimeError(f"Workflow virtual environment was not created: {paths.venv_dir}")
     paths.ready_marker.touch()
     return paths.venv_python
 
@@ -219,7 +239,7 @@ class Executor:
         self.pending_workflow_report_queue = asyncio.Queue()
         self.device_workflows_by_id = {}
         self.executor_jobs_by_slurm_id = {}
-        self.source_workflows_by_repository = {}
+        self.finished_workflow_ids = set()
         self.source_requests = {}
         self.report_requests = {}
 
@@ -243,7 +263,7 @@ class Executor:
             elif message_type == "cancel":
                 self.stop_cancelled_workflow_jobs(message["workflow_id"])
             elif message_type == "finish":
-                self.pending_workflow_report_queue.put_nowait(message["workflow_id"])
+                self.queue_workflow_report(message["workflow_id"])
             elif message_type == "source_ready":
                 key = (message["workflow_id"], message["repository"])
                 self.source_requests[key].set_result(message.get("error"))
@@ -258,6 +278,14 @@ class Executor:
         slurm_job_id = int(assigned_job["job_id"])
         if slurm_job_id <= 0 or slurm_job_id in self.executor_jobs_by_slurm_id:
             raise ValueError(f"Invalid or duplicate Slurm job ID: {slurm_job_id}")
+        if workflow_id in self.finished_workflow_ids:
+            raise ValueError(f"Workflow has already finished: {workflow_id}")
+        workflow = self.device_workflows_by_id.get(workflow_id)
+        if workflow is not None:
+            if workflow.closed:
+                raise ValueError(f"Workflow has already finished: {workflow_id}")
+            if workflow.repository_name != repository_name:
+                raise ValueError(f"Workflow repository changed: {workflow_id}")
         job = JobState(
             slurm_job_id=slurm_job_id,
             workflow_id=workflow_id,
@@ -268,13 +296,20 @@ class Executor:
             task_inputs=assigned_job.get("task_inputs", {}),
             slurm_allocation=assigned_job["allocation"],
         )
-        workflow = self.device_workflows_by_id.setdefault(
-            workflow_id,
-            DeviceWorkflow(repository_name, [], self.paths.device_workflow_result_root / workflow_id),
-        )
+        if workflow is None:
+            workflow = DeviceWorkflow(repository_name, [], self.paths.device_workflow_result_root / workflow_id)
+            self.device_workflows_by_id[workflow_id] = workflow
         workflow.slurm_job_ids.append(slurm_job_id)
         self.executor_jobs_by_slurm_id[slurm_job_id] = job
         self.pending_job_queue.put_nowait(slurm_job_id)
+
+    def queue_workflow_report(self, workflow_id):
+        if workflow_id in self.finished_workflow_ids:
+            return
+        workflow = self.device_workflows_by_id[workflow_id]
+        if not workflow.closed:
+            workflow.closed = True
+            self.pending_workflow_report_queue.put_nowait(workflow_id)
 
     def stop_cancelled_workflow_jobs(self, workflow_id):
         workflow = self.device_workflows_by_id.get(workflow_id)
@@ -297,8 +332,9 @@ class Executor:
         return job.job_result_dir
 
     async def ensure_local_repository_source(self, job):
-        destination = self.paths.repository_source_root / job.repository_name
-        if self.source_workflows_by_repository.get(job.repository_name) != job.workflow_id or not destination.is_dir():
+        destination = self.paths.workflow_source(job.workflow_id)
+        workflow = self.device_workflows_by_id[job.workflow_id]
+        if not workflow.source_ready:
             key = (job.workflow_id, job.repository_name)
             source_ready = asyncio.get_running_loop().create_future()
             self.source_requests[key] = source_ready
@@ -312,18 +348,21 @@ class Executor:
                 raise RuntimeError(f"Source transfer failed: {error}")
             if not destination.is_dir():
                 raise FileNotFoundError(f"Controller reported missing source directory: {destination}")
-            self.source_workflows_by_repository[job.repository_name] = job.workflow_id
+            workflow.source_ready = True
+        elif not destination.is_dir():
+            raise FileNotFoundError(f"Ready workflow source is missing: {destination}")
         job.repository_source_dir = destination
         return destination
 
-    def build_job_spec(self, job, repository_paths):
+    def build_job_spec(self, job, workflow_paths):
         return {
             "slurm_job_id": job.slurm_job_id,
             "workflow_id": job.workflow_id,
             "repository_source_dir": str(job.repository_source_dir),
             "job_result_dir": str(job.job_result_dir),
-            "shared_venv_python": str(repository_paths.venv_python),
-            "pip_lock_path": str(repository_paths.pip_lock_path),
+            "shared_venv_python": str(workflow_paths.venv_python),
+            "pip_lock_path": str(workflow_paths.pip_lock_path),
+            "venv_scope": "workflow",
             "task_command": job.task_command,
             "task_environment": job.task_environment,
             "task_inputs": job.task_inputs,
@@ -336,17 +375,20 @@ class Executor:
             job = self.executor_jobs_by_slurm_id[slurm_job_id]
             try:
                 self.create_job_result_dir(job)
-                repository_paths = self.paths.repository_environment(job.repository_name)
+                workflow_paths = self.paths.workflow_environment(job.workflow_id)
+                workflow = self.device_workflows_by_id[job.workflow_id]
                 if not job.cancel_requested:
                     await self.ensure_local_repository_source(job)
                     if not job.cancel_requested:
-                        await asyncio.to_thread(ensure_shared_venv, self.config, repository_paths)
+                        await asyncio.to_thread(ensure_shared_venv, self.config, workflow_paths,
+                                                already_ready=workflow.environment_ready)
+                        workflow.environment_ready = True
                         job.local_job_resources = resolve_local_job_resources(job.slurm_allocation, self.config)
                 if job.cancel_requested:
                     (job.job_result_dir / "console.log").write_text("CI workflow cancelled before job launch.\n")
                     await self.record_job_completion(job, 143)
                 else:
-                    await self.launch_job_worker(job, self.build_job_spec(job, repository_paths))
+                    await self.launch_job_worker(job, self.build_job_spec(job, workflow_paths))
             except Exception as error:
                 if job.job_worker_process is not None:
                     await self.stop_job_worker(job)
@@ -455,32 +497,45 @@ class Executor:
                 await self.send_to_submitter({"type": "progress", "jobs": jobs})
 
     def collect_device_workflow_report(self, workflow):
+        jobs = [self.executor_jobs_by_slurm_id[job_id] for job_id in workflow.slurm_job_ids]
+        for job in jobs:
+            if job.execution_exit_code is None:
+                raise RuntimeError(f"Workflow finish arrived while job {job.slurm_job_id} is running")
         report_dir = workflow.device_workflow_result_dir
         report_dir.mkdir(parents=True, exist_ok=True)
-        for slurm_job_id in workflow.slurm_job_ids:
-            job = self.executor_jobs_by_slurm_id[slurm_job_id]
-            if job.execution_exit_code is None:
-                raise RuntimeError(f"Workflow finish arrived while job {slurm_job_id} is running")
-            destination = report_dir / str(slurm_job_id)
+        for job in jobs:
+            destination = report_dir / str(job.slurm_job_id)
             if not destination.exists():
                 shutil.move(str(job.job_result_dir), destination)
         return report_dir
 
     async def finish_device_workflow(self, workflow_id):
         workflow = self.device_workflows_by_id[workflow_id]
-        await asyncio.to_thread(self.collect_device_workflow_report, workflow)
+        workflow.closed = True
+        collection_error = None
+        try:
+            await asyncio.to_thread(self.collect_device_workflow_report, workflow)
+        except OSError as error:
+            collection_error = str(error)
         report_received = asyncio.get_running_loop().create_future()
         self.report_requests[workflow_id] = report_received
         try:
-            await self.send_to_submitter({"type": "report_ready", "workflow_id": workflow_id})
+            message = {"type": "report_ready", "workflow_id": workflow_id}
+            if collection_error is not None:
+                message["error"] = collection_error
+            await self.send_to_submitter(message)
             error = await report_received
         finally:
             self.report_requests.pop(workflow_id, None)
-        if error is not None:
-            print(f"Report transfer failed for {workflow_id}: {error}", file=sys.stderr, flush=True)
+        if collection_error is not None or error is not None:
+            print(f"Report failed for {workflow_id}: {collection_error or error}", file=sys.stderr, flush=True)
             return
         workflow.device_report_uploaded = True
-        self.clear_ci_task_if_all_workflows_finished()
+        await asyncio.to_thread(self.clear_workflow_resources, workflow_id, workflow)
+        self.finished_workflow_ids.add(workflow_id)
+        for slurm_job_id in workflow.slurm_job_ids:
+            self.executor_jobs_by_slurm_id.pop(slurm_job_id, None)
+        self.device_workflows_by_id.pop(workflow_id)
 
     async def finish_queued_workflows(self):
         # A report transfer can be slow. Keep the long-lived SSH channel
@@ -493,15 +548,24 @@ class Executor:
             finally:
                 self.pending_workflow_report_queue.task_done()
 
-    def clear_ci_task_if_all_workflows_finished(self):
-        if self.device_workflows_by_id and all(
-            workflow.device_report_uploaded for workflow in self.device_workflows_by_id.values()
+    def clear_workflow_resources(self, workflow_id, workflow):
+        # Only called after all jobs have stopped and this report is acknowledged.
+        # Cleanup is independent of other workflows and never removes ci_task/.
+        for path in (
+            self.paths.workflow_source(workflow_id),
+            self.paths.workflow_environment(workflow_id).venv_dir.parent,
+            workflow.device_workflow_result_dir,
         ):
-            shutil.rmtree(self.paths.ci_task_root)
-            self.paths.ci_task_root.mkdir(parents=True, exist_ok=True)
-            self.device_workflows_by_id.clear()
-            self.executor_jobs_by_slurm_id.clear()
-            self.source_workflows_by_repository.clear()
+            try:
+                shutil.rmtree(path)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                print(f"Workflow {workflow_id} cleanup: {error}", file=sys.stderr, flush=True)
+        try:
+            self.paths.workflow_source_lock(workflow_id).unlink(missing_ok=True)
+        except OSError as error:
+            print(f"Workflow {workflow_id} source lock cleanup: {error}", file=sys.stderr, flush=True)
 
     async def run_executor(self):
         self.paths.ci_task_root.mkdir(parents=True, exist_ok=True)
@@ -546,13 +610,14 @@ def main():
     commands.add_parser("serve", help="Handle the controller's stdin/stdout channel")
     receive_source = commands.add_parser("receive-source", help="Receive a repository's tar stream from stdin")
     receive_source.add_argument("repository")
+    receive_source.add_argument("workflow_id")
     send_report = commands.add_parser("send-report", help="Write a completed workflow report tar stream to stdout")
     send_report.add_argument("workflow_id")
     args = parser.parse_args()
     try:
         config = load_executor_config(args.config)
         if args.command == "receive-source":
-            receive_repository_source(config, args.repository, sys.stdin.buffer)
+            receive_repository_source(config, args.repository, args.workflow_id, sys.stdin.buffer)
         elif args.command == "send-report":
             send_device_workflow_report(config, args.workflow_id, sys.stdout.buffer)
         else:

@@ -11,12 +11,12 @@
 ## 调用流程
 
 1. CI 选测并生成 `ci_task_list`，`.github/submit_slurm.py` 调用 `submitter.py submit` 的 `submit_ci_task_list()` 入口，常驻提交器通过 `enqueue_ci_task_list()` 登记并入队。
-2. 提交器逐个提交 `sbatch --external`。资源分配后，从 Slurm 取得执行节点、CPU/GPU 编号和内存。
+2. 提交器为每个 workflow 准备独立源码快照，允许同仓库不同 workflow 同时提交 `sbatch --external`。资源分配后，从 Slurm 取得执行节点、CPU/GPU 编号和内存。
 3. 提交器主动建立到各已配置设备的 SSH 长连接，通过远端 `executor/run.sh serve` 启动执行器，并在该通道下发任务。
-4. 任务到达时，执行器在 `ci_task/` 中创建所需目录，经控制通道请求源码；提交器主动 SSH 到该设备发送完整 checkout。执行器使用收到的源码、读取本机资源配置，并按仓库名称在 `ci_task/envs/<库名>/` 中按需创建共享 venv 及 pip 安装锁。
-5. 执行器为每个 Job 启动独立 Python 程序 `job_worker.py`，经 stdin 传入任务、本机资源、对应仓库的共享 venv 和安装锁、各 Job 独立结果路径，worker 执行 `.github/ci_linux.sh <stage>`。同一设备上同仓库的普通任务共享 `.venv/`；同仓库 pip 安装串行，不同仓库的安装和测试可以并行。
+4. 任务到达时，执行器在 `ci_task/` 中创建所需目录，经控制通道请求源码；提交器主动 SSH 到该设备发送该 workflow 的完整 checkout。执行器使用 `workflow_id` 选择源码，并在 `ci_task/envs/<workflow_id>/` 中按需创建共享 venv 及 pip 安装锁。
+5. 执行器为每个 Job 启动独立 Python 程序 `job_worker.py`，经 stdin 传入任务、本机资源、对应 workflow 的共享 venv 和安装锁、各 Job 独立结果路径，worker 执行 `.github/ci_linux.sh <stage>`。同一设备上同一 workflow 的普通任务共享 `.venv/`；同 workflow pip 安装串行，不同 workflow 的安装和测试可以并行。`CI_VENV_SCOPE=workflow` 声明该隔离契约，仓库可直接在 `VIRTUAL_ENV` 中通过 `CI_PIP_LOCK` 一次准备自身依赖；未声明作用域的旧执行器不会被标记为 workflow 隔离。
 6. `job_worker.py` 每 5 秒通过 stdout JSON 向执行器报告；执行器每 5 秒经 SSH 汇报给提交器，提交器转发给 CI Runner。
-7. 子进程结束后写本地结果目录。提交器释放 Slurm 分配；本次 CI 全部测试结束后，各执行器整理报告并通知提交器。提交器主动 SSH 获取报告，保存后确认，执行器才清理本地数据。提交器在本机调用原有 workflow 级 coverage/test-map 整理命令，最后返回 CI 结果。
+7. 子进程结束后写本地结果目录。提交器释放 Slurm 分配；本次 CI 全部测试结束后，各执行器整理报告并通知提交器。提交器主动 SSH 获取报告，保存后确认，执行器只清理该 workflow 的本地数据。提交器在本机串行运行各 workflow 的原有 coverage/test-map 整理命令，兼容共享控制 Python 环境，不阻塞其他 workflow 的计算任务，最后返回 CI 结果。
 
 ## 代码组织
 
@@ -31,7 +31,7 @@
 | `.github/ci_workflow_report.py` | 提交器本机合并整个 workflow 的报告及覆盖率、发布校验后的 test-map |
 | `submitter.py` | 常驻提交器、External 作业、主动 SSH 启动执行器、发送源码和获取报告；`submit` 调用 `submit_ci_task_list()`，收到提交确认时保存可选的 `selection.json`，常驻进程用 `enqueue_ci_task_list()` 入队 |
 | `test_map_store.py` | 控制器持久化映射的 `publish`、`fetch` CLI；按仓库、分支和提交保存映射，并按 Git 历史与映射格式选择历史记录 |
-| `executor.py` | 每设备一个父进程，接收源码、创建按仓库划分的共享 venv 及 pip 安装锁、启动 `job_worker.py`、汇报和整理结果；`serve`、`receive-source`、`send-report` 为远端入口 |
+| `executor.py` | 每设备一个父进程，按 workflow 接收源码、创建共享 venv 及 pip 安装锁、启动 `job_worker.py`、汇报和整理结果；`serve`、`receive-source`、`send-report` 为远端入口 |
 | `job_worker.py` | 每个 Job 一个独立 Python 程序，通过 stdin 接收 Job 描述，通过 stdout JSON 汇报进度和结果 |
 | `config/submitter.toml`、`config/nodes/*.toml` | 本地提交器设置及每设备的资源配置，不入库 |
 | `../runner/` | 通用 CI Runner 管理脚本；部署后从 `ci_runner_core/source/runner/` 使用 |
@@ -48,8 +48,8 @@ ci_runner/                       # 每个计算节点
 ├── executor/                    # 执行器程序及节点配置
 ├── pip.lock                     # 控制端报告依赖安装锁
 └── ci_task/
-    ├── source/<库名>/
-    ├── envs/<库名>/             # 本轮任务的仓库环境
+    ├── source/<workflow_id>/    # 同 workflow 的源码；发布锁位于 source/.locks/
+    ├── envs/<workflow_id>/      # 同 workflow 在本节点的测试环境
     │   ├── .venv/
     │   ├── .venv-ready
     │   └── pip.lock
@@ -62,13 +62,15 @@ ci_runner_core/                  # 提交器设备
 ├── slurm/
 ├── runner/
 │   ├── submitter/              # submitter.py、test_map_store.py 及启动脚本
-│   └── source/<库名>/            # 待分发的测试源码
+│   └── source/<workflow_id>/    # 待分发的测试源码
 ├── gitrunner/
 ├── persistent/test_maps/        # 跨运行的历史依赖映射
 └── result/<workflow_id>/<设备名>/
 ```
 
-`workflow_id` 格式为 `YYYYMMDD-HHMMSS-库名-workflow名-UUID`，随机 UUID 由提交器生成并通过独占创建结果目录保留 ID；客户端协议不变。提交器的报告保留 10 天，workflow 结束后清理相应的待分发源码。`persistent/test_maps/` 独立于单次报告，不参与自动清理。每台设备的同一仓库在本轮任务期间只维护一份共享虚拟环境，不因 Job、workflow 或 CPU/GPU 不同而分开。执行器在全部已登记的 workflow 结束且报告回传成功后清空 `ci_task/`（包括各仓库 venv 和安装锁），不清理部署代码及根目录的控制端 `pip.lock`。下一轮任务重新按需创建环境。
+`workflow_id` 格式为 `YYYYMMDD-HHMMSS-库名-workflow名-UUID`，随机 UUID 由提交器生成并通过独占创建结果目录保留 ID；客户端协议不变。提交器的报告保留 10 天，workflow 结束后清理相应的待分发源码，未完成的源码传输保留其快照。`persistent/test_maps/` 独立于单次报告，不参与自动清理。每台设备为每个 workflow 按需维护一份共享虚拟环境，不因 Job 或 CPU/GPU 不同而分开。单个 workflow 的所有任务退出、报告回传成功后只清理其本地源码、venv、锁及报告；失败数据保留，不影响其他 workflow。部署代码、`ci_task/` 根目录及根目录的控制端 `pip.lock` 不删除。
+
+源码传输入口为 `receive-source <repository> <workflow_id>`；更新时必须在现有任务及报告完成后同步更新提交器和所有执行器。旧的仓库级或设备级任务目录不自动迁移或删除。
 
 CPU/GPU 真实编号及 NUMA、NVLink 绑定关系以每台设备的本地配置表为准。
 

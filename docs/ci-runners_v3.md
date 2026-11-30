@@ -67,7 +67,7 @@ submitter.py（serve 常驻进程）
 
 CLI 的 stdin JSON 外层只包含 `ci_task_list` 和 `ci_workflow_context` 两个字段；stdout 持续输出该 workflow 的进度及最终结果，进程退出码返回 CI 成败。
 
-提交器将本次 CI 的完整 checkout 放在固定的 `ci_runner_core/runner/source/<库名>/` 中，并为本次 workflow 生成统一标识。随后每个任务单独调用一次 `sbatch --external --parsable`，不向 Slurm 提交脚本。
+提交器为本次 workflow 生成统一标识，将完整 checkout 复制到临时目录，成功后发布到 `ci_runner_core/runner/source/<workflow_id>/`，不覆盖已有源码。不同 workflow 独立准备和提交，即使属于同一仓库也不再等待前一个 workflow 结束。每个任务单独调用一次 `sbatch --external --parsable`，不向 Slurm 提交脚本。
 
 提交器查询 Slurm 作业状态。当某个 External Job 进入 RUNNING（表示已分配资源），读取分配节点、CPU 编号、GPU GRES 编号和内存，然后通过 SSH 通道将任务交给该节点执行器。Slurm 决定执行节点和资源，提交器不重新调度。原有覆盖率和测试映射整理阶段在结果回传后执行，不再另外占用 Slurm 作业。
 
@@ -115,11 +115,11 @@ ssh -T -i ci_runner_core/ssh/node-a/id_ed25519 user@node-a.example.invalid \
 | `progress` | 执行器 → 提交器 | 本次 CI 各任务的 pytest 进度 |
 | `done` | 执行器 → 提交器 | 任务 ID 和退出结果 |
 | `finish` | 提交器 → 执行器 | 本次 CI 测试结束，开始整理报告 |
-| `report_ready` | 执行器 → 提交器 | 本机 workflow 报告已整理，请获取 |
+| `report_ready` | 执行器 → 提交器 | 本机 workflow 报告已整理，请获取；本地整理失败时携带 `error` |
 | `report_received` | 提交器 → 执行器 | 提交器已保存报告（含错误状态） |
 | `cancel` | 提交器 → 执行器 | 停止对应 workflow 的测试，返回实际退出状态 |
 
-执行器远端 `run.sh receive-source <库名>` 从 stdin 接收源码 tar，`run.sh send-report <workflow_id>` 将本机报告 tar 写到 stdout。这两个独立 SSH 命令也由提交器发起。提交器成功保存报告后发送确认，执行器据此决定清理本地 `ci_task/`。
+执行器远端 `run.sh receive-source <库名> <workflow_id>` 从 stdin 接收源码 tar，`run.sh send-report <workflow_id>` 将本机报告 tar 写到 stdout。这两个独立 SSH 命令也由提交器发起。提交器成功保存报告后发送确认，执行器据此清理该 workflow 的资源。源码传输接口需要提交器与所有执行器同步升级，不与旧的单参数版本混用。
 
 ## 4. 部署后的文件结构
 
@@ -135,18 +135,13 @@ ci_runner/
 ├── executor/                    # 部署后的执行器程序及本机设置表
 ├── pip.lock                     # 控制端报告依赖安装锁
 └── ci_task/
-    ├── source/                  # 提交器发送的测试仓库，一库一目录
-    │   ├── braincell/
-    │   └── brainspike/
-    ├── envs/                    # 按仓库划分的共享测试环境，按需创建
-    │   ├── braincell/
-    │   │   ├── .venv/
-    │   │   ├── .venv-ready
-    │   │   └── pip.lock
-    │   └── brainspike/
-    │       ├── .venv/
-    │       ├── .venv-ready
-    │       └── pip.lock
+    ├── source/
+    │   ├── .locks/<workflow_id>.lock  # 源码发布锁
+    │   └── <workflow_id>/             # 当前 workflow 的完整 checkout
+    ├── envs/<workflow_id>/           # 按 workflow 划分，按需创建
+    │   ├── .venv/
+    │   ├── .venv-ready
+    │   └── pip.lock
     ├── 123/                     # Slurm Job ID 123 的独立结果
     ├── 124/                     # Slurm Job ID 124 的独立结果
     └── result/
@@ -154,13 +149,13 @@ ci_runner/
                                  # 本设备归属于该 workflow 的完整整理结果
 ```
 
-所有 Job 使用 `ci_task/source/<库名>/` 中对应仓库的源码及 `ci_task/envs/<库名>/.venv/`。各 Job 运行时及最终的独立结果写入 `ci_task/<job_id>/`；执行器父进程按 workflow 汇总写入 `ci_task/result/<workflow_id>/`。
+所有 Job 使用 `ci_task/source/<workflow_id>/` 中所属 workflow 的源码及 `ci_task/envs/<workflow_id>/.venv/`。各 Job 运行时及最终的独立结果写入 `ci_task/<job_id>/`；执行器父进程按 workflow 汇总写入 `ci_task/result/<workflow_id>/`。
 
-执行器收到任务后才建立所需本地目录。如果该 workflow 的仓库源码尚未收到，通过控制通道发送 `source_request`；提交器从固定源码位置打包完整仓库，并主动 SSH 到 `receive-source` 入口，放入 `ci_task/source/<库名>/`。收到 `source_ready` 后继续准备共享环境。
+执行器收到任务后才建立所需本地目录。如果该 workflow 的仓库源码尚未就绪，通过控制通道发送 `source_request`；提交器打包该 workflow 的快照，并主动 SSH 到 `receive-source` 入口。接收方在 workflow 级传输锁下完整解包到临时目录后发布 `ci_task/source/<workflow_id>/`，拒绝覆盖已有目录。收到成功的 `source_ready` 后记录该 workflow 的源码就绪状态；后续分片共享此目录，就绪的源码缺失时报告错误而不重新替换。
 
-执行器沿用任务消息 `repository` 解析得到的 `repository_name` 作为环境标识。首次收到该仓库的测试任务时，使用本机 `base_python_path` 执行 `python -m venv ci_task/envs/<库名>/.venv`，同时创建对应仓库的 `pip.lock`。venv 创建成功后在其同级记录 `.venv-ready`；初始化失败的未就绪环境不交给 worker，后续任务可重新创建。已就绪的环境若缺少可执行的解释器、`pyvenv.cfg` 或安装锁则报告基础设施错误，不在可能还有 Job 使用时重建。同一仓库在本轮 `ci_task/` 生命周期内的不同 Job、分片及 workflow 复用其环境，不同仓库使用不同环境和安装锁，不按 Job、workflow 或 CPU/GPU 分别创建普通测试 venv。
+执行器使用 `workflow_id` 作为环境标识，`repository_name` 仍用于校验仓库归属。同一节点首次收到某个 workflow 的测试任务时，使用本机 `base_python_path` 执行 `python -m venv ci_task/envs/<workflow_id>/.venv`，同时创建该 workflow 的 `pip.lock`。venv 创建成功后在其同级记录 `.venv-ready`，并记录内存中的就绪状态；初始化失败的未就绪环境不交给 worker，后续任务可重新创建。已就绪的环境若缺少可执行的解释器、`pyvenv.cfg`、安装锁或就绪标记则报告基础设施错误，不在可能还有 Job 使用时重建。同一 workflow 在该节点的不同 Job、分片及 CPU/GPU 任务复用其环境；不同 workflow 即使属于同一仓库也使用独立环境和安装锁。
 
-仓库源码仍按原有规则随 workflow 更新，同一仓库的 workflow 仍由提交器串行执行。依赖准备及更新仍由仓库的测试入口负责，执行器只选择、创建和复用 venv。
+依赖准备及更新仍由仓库的测试入口负责，执行器只选择、创建和复用 venv。`.venv-ready` 仅表示虚拟环境已创建，不表示仓库依赖已安装；共享同一依赖集的仓库可在 `CI_PIP_LOCK` 内一次安装并原子记录自己的依赖就绪状态。各 workflow 独立运行，实际资源并发由 Slurm 控制，不预先分配每个 Job 的 venv。
 
 ### 提交器：ci_runner_core
 
@@ -175,9 +170,7 @@ ci_runner_core/
 ├── slurm/                       # 部署后的用户态 Slurm
 ├── runner/
 │   ├── submitter/               # 部署后的提交器程序及配置
-│   └── source/                  # 准备通过 SSH 发给执行器的完整测试仓库
-│       ├── braincell/
-│       └── brainspike/
+│   └── source/<workflow_id>/    # 准备通过 SSH 发给执行器的完整 checkout
 ├── gitrunner/                   # GitHub Actions Runner 实例
 └── result/
     └── 20261127-164000-braincell-Main-CI-0123456789abcdef0123456789abcdef/
@@ -197,17 +190,17 @@ GitHub Actions 公开日志不得直接暴露控制 Runner 的安装路径、实
 
 ### 目录清理
 
-- 执行器：所有已登记的 workflow 结束、整理结果并确认回传成功后，清空整个 `ci_task/`，包括各仓库 venv 和安装锁；保留 `source/`（部署源码）、`executor/` 和根目录的控制端 `pip.lock`。部分 workflow 完成或报告回传失败时不提前清理任何仓库环境。清理后的新一轮任务按需重新创建环境，不跨空闲周期持久化。升级执行器时不迁移旧的 `ci_task/.venv/`；旧目录随原有任务清理流程删除。
-- 提交器：workflow 结束后清理其对应的待分发源码，全部 workflow 结束后清空 `runner/source/`。部署源码 `source/` 不清理。
+- 执行器：确认单个 workflow 的所有 Job 退出、报告整理并回传成功后，只清理该 ID 的源码、源码发布锁、venv、安装锁、本地报告及相关状态；其他 workflow 不必等待。报告整理或回传失败时保留该 workflow 的本地数据；清理错误不终止其他任务。已结束的 ID 不接受新任务。不清空 `ci_task/` 根目录、不删除部署源码、`executor/` 或根目录的控制端 `pip.lock`。
+- 提交器：workflow 结束后只清理其对应的待分发源码；仍有未完成传输时保留源码。部署源码 `source/` 不清理。升级前确认现有任务和报告均已结束，按实际状态归档或处理旧设备级、仓库级任务目录，不自动迁移或删除遗留诊断数据。
 - 提交器的 `result/<workflow_id>/` 保留 10 天。
 - `persistent/test_maps/` 独立于单次运行结果，不参与上述自动清理。
 - 保存 SSH 密钥的 `ssh/` 与部署代码均不参与任务清理。
 
 ## 5. 子进程及 pip
 
-收到任务后，执行器父进程启动独立的 `job_worker.py` Python 子进程，每个 Slurm Job 对应一个子进程。子进程使用 `ci_task/envs/<库名>/.venv/` 和 `ci_task/source/<库名>/`，按照任务给定的测试列表和参数运行。每台设备可以同时运行多个由 Slurm 分配的任务。`job_worker.py` 将对应仓库共享 venv 的 `bin/` 放到 PATH 前面，设置 `VIRTUAL_ENV`、指向该仓库 `pip.lock` 的 `CI_PIP_LOCK`，以及每个 Job 独立的 `RUNNER_TEMP`、`CI_RESULTS_DIR`、`CI_TASK_TMP` 和 `COVERAGE_FILE`，再调用仓库统一入口 `.github/ci_linux.sh <stage>`。
+收到任务后，执行器父进程启动独立的 `job_worker.py` Python 子进程，每个 Slurm Job 对应一个子进程。子进程使用 `ci_task/envs/<workflow_id>/.venv/` 和 `ci_task/source/<workflow_id>/`，按照任务给定的测试列表和参数运行。每台设备可以同时运行多个由 Slurm 分配的任务。`job_worker.py` 将对应 workflow 共享 venv 的 `bin/` 放到 PATH 前面，设置 `VIRTUAL_ENV`、指向该 workflow `pip.lock` 的 `CI_PIP_LOCK`、`CI_VENV_SCOPE=workflow`，以及每个 Job 独立的 `RUNNER_TEMP`、`CI_RESULTS_DIR`、`CI_TASK_TMP` 和 `COVERAGE_FILE`，再调用仓库统一入口 `.github/ci_linux.sh <stage>`。环境作用域由执行器声明，worker 的设置覆盖任务环境；旧执行器未声明作用域时为 `repository`，需要 workflow 隔离的仓库应拒绝使用该环境，以避免滚动升级期间误用仓库级 venv。
 
-执行器不识别 BrainCell 的具体测试类型。各仓库根据自己的 CI 配置和依赖声明决定各阶段需要安装什么；普通安装使用该仓库共享环境的 Python，并通过执行器提供的仓库级锁运行 pip：
+执行器不识别 BrainCell 的具体测试类型。各仓库根据自己的 CI 配置和依赖声明决定各阶段需要安装什么；普通安装使用该 workflow 共享环境的 Python，并通过执行器提供的 workflow 级锁运行 pip：
 
 ```python
 with open(pip_lock, "a") as lock:
@@ -215,7 +208,7 @@ with open(pip_lock, "a") as lock:
     subprocess.run([venv_python, "-m", "pip", "install", *requirements], check=True)
 ```
 
-退出锁之后，子进程正常运行 pytest。锁只包围 pip 安装行为：同一设备、同一仓库的子进程共用 `ci_task/envs/<库名>/pip.lock`，同一仓库的 pip 操作串行，不同仓库的安装和测试可以并行。其他 pytest 子进程继续运行；同仓库各阶段仍须使用彼此兼容的依赖。控制端报告流程使用根目录的 `pip.lock`，与计算任务的仓库级锁独立。
+退出锁之后，子进程正常运行 pytest。锁只包围 pip 安装行为：同一设备、同一 workflow 的子进程共用 `ci_task/envs/<workflow_id>/pip.lock`，其 pip 操作串行，不同 workflow 的安装和测试可以并行。其他 pytest 子进程继续运行；同一 workflow 各阶段仍须使用彼此兼容的依赖。控制端报告流程使用根目录的 `pip.lock`，与计算任务的 workflow 级锁独立。
 
 每项任务将自己的 pytest 事件、JUnit、覆盖率、footprints 等结果写入 `ci_task/<job_id>/`，执行器不为普通任务创建私有源码副本或虚拟环境。现有 checks 中的 wheel-only 纯净安装验证属于测试自身的临时隔离环境：仍只安装构建出的 wheel，验证 BrainPy 未安装、未导入；不能因为普通任务共用 venv 而取消该测试。其安装行为也使用对应仓库的 pip 锁。
 
@@ -247,15 +240,15 @@ pytest 子进程 ── 每 5 秒 ──> 执行器父进程
 
 `job_worker.py` 子进程通过自身 stdout 管道以逐行 JSON 向父进程汇报 pytest 运行事件和结果，实际测试命令的 stdout/stderr 写入 Job 日志文件，不混入控制消息。父进程每 5 秒将各任务进度汇总后经原有 SSH 连接发送给提交器；提交器转发给 CI Runner。
 
-GitHub 展示层由仓库 `.github/ci_slurm_output.py` 统一渲染：准备和任务资源申请使用可折叠分组，排队、资源分配、开始、失败与结束即时输出；每个任务的普通进度最多每 30 秒显示一次，60 秒无变化输出心跳。提交器保留原有逐行 JSON 协议，在已有消息中添加节点、资源、任务状态、实际退出码和耗时；旧执行器仍可使用原有消息。报告回传后按任务顺序分别回放 `console.log`，失败测试通过原生 Actions 错误注释定位，`GITHUB_STEP_SUMMARY` 显示逐任务结果、失败明细及报告状态，不将并行任务伪造为独立的 GitHub Jobs。内部 5 秒汇报频率、资源释放和 CI 成功判定保持不变。
+GitHub 展示层由仓库 `.github/ci_slurm_output.py` 统一渲染：准备和任务资源申请使用可折叠分组，排队、资源分配、开始、失败与结束即时输出；每个任务的普通进度最多每 30 秒显示一次，60 秒无变化输出心跳。提交器保留面向仓库的逐行 JSON 协议，包含节点、资源、任务状态、实际退出码和耗时；内部源码传输接口须与执行器版本匹配。报告回传后按任务顺序分别回放 `console.log`，失败测试通过原生 Actions 错误注释定位，`GITHUB_STEP_SUMMARY` 显示逐任务结果、失败明细及报告状态，不将并行任务伪造为独立的 GitHub Jobs。内部 5 秒汇报频率、资源释放和 CI 成功判定保持不变。
 
 执行器及仓库共用 `ci_pytest_progress.py` 的事件聚合逻辑。pytest 事件增加原生结果分类和 session 结束时的最终统计，避免同一 nodeid 的失败 subtest 被之后的成功 call 覆盖；历史事件仍可读取。JUnit 保留完整失败信息，无 pytest 记录的任务不报告虚构的测试数量。Coverage 与 test-map 根据原有条件执行，输出明确区分生成成功、跳过和整理错误。
 
 每个子进程结束后将完整测试结果写到自身固定结果目录，并向父进程报告退出状态；执行器将该任务的结束状态通知提交器，提交器释放对应的 Slurm 资源分配。
 
-提交器在本次 CI 的全部测试任务结束后，向参与该次 CI 的执行器发送结束消息。各执行器父进程调用本地报告整理程序，将属于该 workflow 的所有 Job 结果整理到 `ci_task/result/<workflow_id>/`，发送 `report_ready` 通知。提交器主动 SSH 获取报告并保存到 `ci_runner_core/result/<workflow_id>/<设备名>/`，成功后发送 `report_received`。
+提交器在本次 CI 的全部测试任务结束后，向参与该次 CI 的执行器发送结束消息。各执行器父进程调用本地报告整理程序，将属于该 workflow 的所有 Job 结果整理到 `ci_task/result/<workflow_id>/`，发送 `report_ready` 通知。提交器主动 SSH 获取报告并保存到 `ci_runner_core/result/<workflow_id>/<设备名>/`，成功后发送 `report_received`。若本机整理失败，`report_ready` 携带错误，提交器记录该 workflow 报告失败并返回错误确认，不获取不完整的报告。
 
-设备级报告不替代整个 workflow 的覆盖率报告。提交器收齐各设备的报告后，按 CI 提供的整理阶段声明，在本机调用仓库原有的 `coverage_report`、`test_map` 等整理命令，使用已有 checkout 和 CI Runner 控制环境，不再创建 External Job。保留 CPU/GPU 分片的全量合并、JUnit/footprints 校验、全量/增量覆盖率判定以及 PR 的 diff-cover 门槛；合并时以仓库相对路径统一不同设备的源码路径。保持原有的报告生成条件；V3 的历史映射迁入独立的控制器存储。仓库负责定义这些命令及其所需的报告、成功条件和依赖，提交器只负责汇集数据、执行命令和返回结果。最终整理产物存放在同一个 `result/<workflow_id>/` 下。
+设备级报告不替代整个 workflow 的覆盖率报告。提交器收齐各设备的报告后，按 CI 提供的整理阶段声明，在本机调用仓库原有的 `coverage_report`、`test_map` 等整理命令，使用已有 checkout 和 CI Runner 控制环境，不再创建 External Job。为兼容在共享控制环境中安装报告依赖的客户端，提交器以独立的异步锁串行执行每个 workflow 的完整报告命令序列；等待该锁不阻塞 Slurm 调度、源码传输、任务执行或报告回传。保留 CPU/GPU 分片的全量合并、JUnit/footprints 校验、全量/增量覆盖率判定以及 PR 的 diff-cover 门槛；合并时以仓库相对路径统一不同设备的源码路径。保持原有的报告生成条件；V3 的历史映射迁入独立的控制器存储。仓库负责定义这些命令及其所需的报告、成功条件和依赖，提交器只负责汇集数据、执行命令和返回结果。最终整理产物存放在同一个 `result/<workflow_id>/` 下。
 
 ### V3 跨运行 test map 存储
 
@@ -363,7 +356,8 @@ main()
     │                       └── maybe_finalize_workflow()
     │                           └── finalize_workflow()
     │                               ├── write_job_index()
-    │                               ├── run_workflow_report_steps()
+    │                               ├── run_workflow_report_steps() # 独立报告命令锁
+    │                               │   └── run_report_commands()
     │                               └── send_ci_message()
     ├── submit_queued_ci_workflows()
     │   └── prepare_and_submit_workflow()
@@ -394,6 +388,7 @@ submitter_config
 submitter_state
 ├── pending_workflow_queue                 # 等待提交的 workflow_id 队列
 ├── connecting_executor_names             # 正在建立 SSH 控制连接的设备
+├── report_command_lock                    # 仅串行执行控制端报告命令
 ├── workflows_by_id[workflow_id]
 │   ├── repository_name
 │   ├── ci_checkout_dir                    # CI Runner 的原始 checkout
@@ -401,6 +396,7 @@ submitter_state
 │   ├── ci_task_list                       # 仓库声明的完整任务列表
 │   ├── slurm_job_ids                       # 该 workflow 包含的 Slurm Job
 │   ├── participating_executor_names      # 已接收任务的设备集合
+│   ├── source_transfers_in_flight         # 尚在传输该 workflow 源码的设备
 │   ├── received_report_executor_names    # 已回传完整报告的设备集合
 │   ├── workflow_report_steps              # 仓库声明的原有整理步骤
 │   ├── workflow_result_dir
@@ -440,7 +436,7 @@ submitter_state
 ```text
 main()
 ├── load_executor_config()
-├── receive_repository_source()               # receive-source：stdin tar → 本机共享源码
+├── receive_repository_source()               # receive-source：stdin tar → workflow 源码
 ├── send_device_workflow_report()             # send-report：本机报告 → stdout tar
 └── run_executor()                           # serve：控制通道中的父进程
     ├── open_controller_channel()             # 读取当前 stdin/stdout，不建立 SSH
@@ -448,10 +444,11 @@ main()
     ├── receive_submitter_messages()
     │   ├── accept_assigned_job()
     │   ├── stop_cancelled_workflow_jobs()
-    │   └── 登记 source_ready / report_received / finish
+    │   ├── queue_workflow_report()          # finish，不再接受该 workflow 的新 Job
+    │   └── 登记 source_ready / report_received
     ├── prepare_queued_jobs()
     │   ├── create_job_result_dir()
-    │   ├── repository_environment()         # 按 repository_name 取得环境及安装锁路径
+    │   ├── workflow_environment()           # 按 workflow_id 取得环境及安装锁路径
     │   ├── ensure_local_repository_source() # 发送 source_request，等待 source_ready
     │   ├── ensure_shared_venv()
     │   ├── resolve_local_job_resources()
@@ -469,10 +466,10 @@ main()
         └── finish_device_workflow()
             ├── collect_device_workflow_report()
             ├── send_to_submitter()            # report_ready，等待 report_received
-            └── clear_ci_task_if_all_workflows_finished()
+            └── clear_workflow_resources()
 ```
 
-各仓库的共享源码和 venv 由父进程串行准备，真实测试由 worker 并行运行。报告整理流程等待提交器确认，不阻塞其他 workflow 的进度接收；全部报告收到成功确认后才清理本机任务数据及各仓库环境。控制通道 EOF 后停止父进程和其测试子进程，不另行发起连接。
+各 workflow 的共享源码和 venv 由父进程串行准备，真实测试由 worker 并行运行。报告整理流程等待提交器确认，不阻塞其他 workflow 的进度接收；单个 workflow 收到成功确认后独立清理自己的数据，整理或回传失败时保留数据。控制通道 EOF 后停止父进程和其测试子进程，不另行发起连接。
 
 #### Job 子进程：job_worker.py
 
@@ -482,7 +479,7 @@ job_worker.py
     ├── read_job_spec_from_parent()               # stdin 读取该 Job 的完整 JSON
     └── run_job_worker()                          # 只执行这一个 Job
         ├── write_job_test_inputs()               # 选测输入写入独立 Job 目录
-        ├── build_job_environment()               # 仓库共享 venv、仓库 pip.lock、结果路径、GPU
+        ├── build_job_environment()               # workflow 共享 venv、pip.lock、结果路径、GPU
         ├── build_resource_limited_command()      # CPU affinity、用户态内存限制
         ├── start_job_test_process()              # 执行仓库给定的 ci_linux.sh 命令
         ├── monitor_job_test_process()            # 测试执行期间持续监控
@@ -491,9 +488,9 @@ job_worker.py
         └── send_job_done_to_parent()            # stdout JSON done，包含实际退出码
 ```
 
-父进程独占执行器状态。`launch_job_worker()` 使用本机基础 Python 启动独立程序 `job_worker.py`（无需为 worker 创建额外 venv），通过 stdin 传入 `job_spec`，之后读取子进程 stdout 的逐行 JSON。Job 子进程只接收自己的命令、路径和本机实际资源，通过 stdout 返回 `progress` 和 `done`，不直接连接提交器。实际测试进程由 worker 启动，工作目录为对应共享仓库，stdout/stderr 写入独立 Job 日志；运行环境使用对应仓库的共享 venv，`ci_linux.sh` 使用 `CI_PIP_LOCK` 完成该仓库内 pip 串行安装。worker 不参与源码拉取、虚拟环境选择或创建、整个 workflow 的管理。
+父进程独占执行器状态。`launch_job_worker()` 使用本机基础 Python 启动独立程序 `job_worker.py`（无需为 worker 创建额外 venv），通过 stdin 传入 `job_spec`，之后读取子进程 stdout 的逐行 JSON。Job 子进程只接收自己的命令、路径和本机实际资源，通过 stdout 返回 `progress` 和 `done`，不直接连接提交器。实际测试进程由 worker 启动，工作目录为对应 workflow 的源码，stdout/stderr 写入独立 Job 日志；运行环境使用该 workflow 的共享 venv，`ci_linux.sh` 使用 `CI_PIP_LOCK` 完成该 workflow 内 pip 串行安装。worker 不参与源码拉取、虚拟环境选择或创建、整个 workflow 的管理。
 
-`job_spec` 包含 `slurm_job_id`、`workflow_id`、`repository_source_dir`、`job_result_dir`、`shared_venv_python`、`pip_lock_path`、`task_command`、`task_environment`、`task_inputs`、`local_job_resources`。字段保持不变，`shared_venv_python` 和 `pip_lock_path` 由父进程按当前 Job 的仓库选择。父进程与子进程无需共享内存或 `multiprocessing.Queue`。
+`job_spec` 包含 `slurm_job_id`、`workflow_id`、`repository_source_dir`、`job_result_dir`、`shared_venv_python`、`pip_lock_path`、`venv_scope`、`task_command`、`task_environment`、`task_inputs`、`local_job_resources`。`repository_source_dir`、`shared_venv_python` 和 `pip_lock_path` 由父进程按当前 Job 的 workflow 选择；新版父进程声明 `venv_scope=workflow`，兼容旧字段集合时 worker 不声明 workflow 隔离。父进程与子进程无需共享内存或 `multiprocessing.Queue`。
 
 关键业务函数接口（下表只列业务参数，公共配置及父进程状态在各自作用域传递）：
 
@@ -501,20 +498,20 @@ job_worker.py
 |---|---|---|
 | `accept_assigned_job` | `assigned_job`（提交器的 task 消息） | 登记 `slurm_job_id` 与 workflow，任务入队 |
 | `create_job_result_dir` | `slurm_job_id` | `job_result_dir` |
-| `ensure_local_repository_source` | `repository_name` | 本机 `repository_source_dir` |
-| `repository_environment` | `repository_name` | 对应仓库的 `RepositoryEnvironmentPaths` |
-| `ensure_shared_venv` | `base_python_path`, `RepositoryEnvironmentPaths` | 创建或复用仓库 venv 及安装锁，返回 `venv_python` |
+| `ensure_local_repository_source` | `job` | 本机 `repository_source_dir` |
+| `workflow_environment` | `workflow_id` | 对应 workflow 的 `WorkflowEnvironmentPaths` |
+| `ensure_shared_venv` | `base_python_path`, `WorkflowEnvironmentPaths`, `already_ready` | 创建或复用 workflow venv 及安装锁，返回 `venv_python` |
 | `resolve_local_job_resources` | `slurm_allocation` | `local_job_resources`（OS CPU、CUDA 设备、内存限制） |
-| `build_job_spec` | `assigned_job`, `repository_source_dir`, `job_result_dir`, `local_job_resources`, `RepositoryEnvironmentPaths` | 单个 worker 的完整 JSON 输入 `job_spec` |
+| `build_job_spec` | `assigned_job`, `repository_source_dir`, `job_result_dir`, `local_job_resources`, `WorkflowEnvironmentPaths` | 单个 worker 的完整 JSON 输入 `job_spec` |
 | `launch_job_worker` | `job_spec` | 启动 `job_worker.py`，得到 `job_worker_process` 及消息管道 |
 | `send_job_spec_to_worker` | `job_worker_process`, `job_spec` | 通过 stdin 将该 Job 的 JSON 发送给独立 worker |
 | `read_job_spec_from_parent`（worker） | stdin | `job_spec` |
-| `build_job_environment` | `task_environment`, `job_result_dir`, `local_job_resources`, `shared_venv_python`, `pip_lock_path` | `job_environment`（包含仓库共享 venv、仓库 pip 锁及各结果路径） |
+| `build_job_environment` | `task_environment`, `job_result_dir`, `local_job_resources`, `shared_venv_python`, `pip_lock_path`, `venv_scope` | `job_environment`（包含 workflow 共享 venv、pip 锁、环境作用域及各结果路径） |
 | `read_job_pytest_events` | `pytest_event_file`, `pytest_event_read_offset` | 新增测试事件及读取位置 |
 | `record_job_completion` | `slurm_job_id`, `execution_exit_code` | 记录真实结果、通知提交器 |
 | `collect_device_workflow_report` | `workflow_id` | `device_workflow_result_dir` |
 | `send_device_workflow_report` | `workflow_id`, stdout | 将本机报告 tar 输出到提交器主动发起的 SSH 连接 |
-| `clear_ci_task_if_all_workflows_finished` | 本机已登记 workflow 的报告上传状态 | 全部完成后清空 `ci_task/` |
+| `clear_workflow_resources` | `workflow_id`, `workflow` | 报告成功确认后只清理该 workflow 的目录和锁 |
 
 #### 执行器变量表
 
@@ -532,16 +529,16 @@ executor_config
 executor_paths                           # 从 executor_root_dir 推导，不重复填写配置
 ├── job_worker_program_path              # ci_runner/executor/job_worker.py
 ├── ci_task_root                         # ci_runner/ci_task/
-├── repository_source_root               # ci_task/source/
-├── repository_env_root                  # ci_task/envs/
+├── workflow_source_root                 # ci_task/source/
+├── workflow_env_root                    # ci_task/envs/
 ├── controller_pip_lock_path             # ci_runner/pip.lock
 └── device_workflow_result_root           # ci_task/result/
 
-repository_environment_paths             # 按 repository_name 推导，仅用于当前 Job
-├── venv_dir                             # ci_task/envs/<库名>/.venv/
-├── venv_python                          # ci_task/envs/<库名>/.venv/bin/python
-├── pip_lock_path                         # ci_task/envs/<库名>/pip.lock
-└── ready_marker                          # ci_task/envs/<库名>/.venv-ready
+workflow_environment_paths               # 按 workflow_id 推导，仅用于当前 Job
+├── venv_dir                             # ci_task/envs/<workflow_id>/.venv/
+├── venv_python                          # ci_task/envs/<workflow_id>/.venv/bin/python
+├── pip_lock_path                         # ci_task/envs/<workflow_id>/pip.lock
+└── ready_marker                          # ci_task/envs/<workflow_id>/.venv-ready
 
 executor_state
 ├── controller_input_transport          # 当前 SSH 会话的 stdin
@@ -550,11 +547,15 @@ executor_state
 ├── submitter_read_stream                # 提交器下行 JSON
 ├── pending_job_queue                    # 等待父进程准备的 slurm_job_id
 ├── pending_workflow_report_queue         # 等待整理上传报告的 workflow_id
+├── finished_workflow_ids                # 已成功回传并处理完清理的 ID
 │
 ├── device_workflows_by_id[workflow_id]
 │   ├── repository_name
 │   ├── slurm_job_ids
 │   ├── device_workflow_result_dir
+│   ├── source_ready                     # 已收到完整源码
+│   ├── environment_ready                # venv 曾成功创建，不允许重建
+│   ├── closed                           # 已收到 finish，不再接受 Job
 │   └── device_report_uploaded           # 该设备完整报告是否已上传
 │
 └── executor_jobs_by_slurm_id[slurm_job_id]
@@ -588,7 +589,7 @@ job_worker.py 的 run_job_worker() 局部变量（每个 Job 各自独立）
 └── execution_exit_code
 ```
 
-`slurm_job_id` 用于 Job 独立结果目录与消息关联；`workflow_id` 用于设备级报告；`local_job_resources` 只能由 `slurm_allocation` 和节点本地映射得出，不能独立选择资源。Job 结果中的 JUnit、覆盖率数据、footprints、pytest 事件等原始文件均保留到设备级报告中，供提交器按整个 workflow 合并。
+`slurm_job_id` 用于 Job 独立结果目录与消息关联；`workflow_id` 用于源码、共享 venv、锁和设备级报告；`local_job_resources` 只能由 `slurm_allocation` 和节点本地映射得出，不能独立选择资源。Job 结果中的 JUnit、覆盖率数据、footprints、pytest 事件等原始文件均保留到设备级报告中，供提交器按整个 workflow 合并。
 
 `executor.py` 按入口 → 父进程流程 → SSH 消息 → 源码/环境准备 → 本机资源与 worker 启动 → 进度/结束消息 → 报告及清理组织；`job_worker.py` 按读取 Job → 准备执行环境与命令 → 运行测试 → 监控进度 → 返回退出码组织。共享源码及 venv 只由父进程准备；仓库命令和测试执行只在独立 worker 中处理。不新增独立调度器、workspace 或 NFS 服务。
 

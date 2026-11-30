@@ -19,6 +19,7 @@ from submitter import (
     SubmitterConfig,
     executor_ssh_command,
     parse_slurm_job_allocation,
+    prepare_repository_source,
     slurm_resource_args,
     submit_ci_task_list,
 )
@@ -77,12 +78,12 @@ class SlurmAllocationTest(unittest.IsolatedAsyncioTestCase):
         settings = replace(config(Path("/tmp/core space")), executors={
             "node-a": {"ssh_target": "runner@node", "executor_root": "/tmp/executor space"},
         })
-        command = executor_ssh_command(settings, "node-a", "receive-source", "repo")
+        command = executor_ssh_command(settings, "node-a", "receive-source", "repo", "workflow-one")
         self.assertEqual(command[:-1], [
             "ssh", "-T", "-i", "/tmp/core space/ssh/node-a/id_ed25519", "-o", "IdentitiesOnly=yes",
             "-o", "BatchMode=yes", "runner@node",
         ])
-        self.assertEqual(shlex.split(command[-1]), ["/tmp/executor space/executor/run.sh", "receive-source", "repo"])
+        self.assertEqual(shlex.split(command[-1]), ["/tmp/executor space/executor/run.sh", "receive-source", "repo", "workflow-one"])
 
 
 class SubmitterClientTest(unittest.TestCase):
@@ -104,6 +105,41 @@ class SubmitterClientTest(unittest.TestCase):
                 self.assertEqual(submit_ci_task_list(settings, [], {"selection": selection}), 1)
             self.assertEqual(json.loads((report / "selection.json").read_text()), selection)
             self.assertEqual(output.getvalue(), response)
+
+
+class WorkflowSourceTest(unittest.TestCase):
+    def test_snapshot_is_prepared_once_without_replacing_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            (checkout / "version").write_text("first")
+            (checkout / ".venv").mkdir()
+            destination = root / "source" / "one"
+            prepare_repository_source(checkout, destination)
+            self.assertFalse((destination / ".venv").exists())
+            (checkout / "version").write_text("second")
+            with self.assertRaises(FileExistsError):
+                prepare_repository_source(checkout, destination)
+            self.assertEqual((destination / "version").read_text(), "first")
+
+    def test_failed_snapshot_copy_is_not_published(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            destination = root / "source" / "one"
+
+            def interrupted_copy(_checkout, staging, **_kwargs):
+                staging.mkdir()
+                (staging / "partial").touch()
+                raise OSError("copy interrupted")
+
+            with patch("submitter.shutil.copytree", side_effect=interrupted_copy):
+                with self.assertRaisesRegex(OSError, "copy interrupted"):
+                    prepare_repository_source(checkout, destination)
+            self.assertFalse(destination.exists())
+            self.assertEqual(list(destination.parent.iterdir()), [])
 
 
 class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):
@@ -134,12 +170,107 @@ class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(writer.messages[0]["workflow_id"], workflow.workflow_id)
             self.assertEqual(writer.messages[0]["report_dir"], str(workflow.workflow_result_dir))
         self.assertNotEqual(first.workflow_result_dir, second.workflow_result_dir)
+        self.assertNotEqual(first.repository_source_dir, second.repository_source_dir)
+        for workflow in (first, second):
+            self.assertEqual(workflow.repository_source_dir,
+                             self.submitter.config.repository_source_root / workflow.workflow_id)
         self.assertEqual(list(self.submitter.pending_workflow_queue), [first.workflow_id, second.workflow_id])
-        # The unique ID fix does not change the source/environment serialization rule.
-        first.workflow_phase = "EXECUTING"
+
+    async def test_same_repository_workflows_prepare_and_submit_independently(self):
+        checkout = Path(self.context["ci_checkout_dir"])
+        (checkout / "version").write_text("first")
+        other_checkout = checkout.with_name("other-checkout")
+        other_checkout.mkdir()
+        (other_checkout / "version").write_text("second")
+        first = await self.enqueue()
+        second = await self.submitter.enqueue_ci_task_list(
+            self.tasks, {**self.context, "ci_checkout_dir": str(other_checkout)}, MemoryWriter(),
+        )
+        self.submitter.slurm.submit_slurm_external_job = AsyncMock(side_effect=[101, 102])
         await self.submitter.submit_queued_ci_workflows()
-        self.assertEqual(second.workflow_phase, "QUEUED")
-        self.assertEqual(list(self.submitter.pending_workflow_queue), [second.workflow_id])
+        await asyncio.gather(*self.submitter.background_tasks)
+        self.assertEqual(list(self.submitter.pending_workflow_queue), [])
+        for workflow, version in ((first, "first"), (second, "second")):
+            self.assertEqual(workflow.workflow_phase, "EXECUTING")
+            self.assertTrue(workflow.source_prepared)
+            self.assertEqual((workflow.repository_source_dir / "version").read_text(), version)
+            self.assertEqual(len(workflow.slurm_job_ids), 1)
+            self.assertEqual(self.submitter.slurm_jobs_by_id[workflow.slurm_job_ids[0]].workflow_id,
+                             workflow.workflow_id)
+        job = self.submitter.slurm_jobs_by_id[first.slurm_job_ids[0]]
+        job.finished = True
+        job.execution_exit_code = 0
+        first.workflow_phase = "COLLECTING_REPORTS"
+        await self.submitter.finalize_workflow(first)
+        self.assertFalse(first.repository_source_dir.exists())
+        self.assertEqual((second.repository_source_dir / "version").read_text(), "second")
+        self.assertEqual(second.workflow_phase, "EXECUTING")
+
+    async def test_cancellation_releases_only_the_selected_workflow(self):
+        first, second = await self.enqueue(), await self.enqueue()
+        self.submitter.slurm.submit_slurm_external_job = AsyncMock(side_effect=[101, 102])
+        self.submitter.slurm.release_slurm_job = AsyncMock()
+        await self.submitter.submit_queued_ci_workflows()
+        await asyncio.gather(*self.submitter.background_tasks)
+        await self.submitter.cancel_ci_workflow(first, "cancelled by client", kind="cancelled")
+        await asyncio.gather(*self.submitter.background_tasks)
+        self.submitter.slurm.release_slurm_job.assert_awaited_once_with(first.slurm_job_ids[0])
+        self.assertTrue(first.cancelled)
+        self.assertEqual(first.workflow_phase, "FINISHED")
+        self.assertFalse(second.cancelled)
+        self.assertEqual(second.workflow_phase, "EXECUTING")
+        self.assertFalse(self.submitter.slurm_jobs_by_id[second.slurm_job_ids[0]].finished)
+        self.assertTrue(second.repository_source_dir.is_dir())
+
+    async def test_report_commands_serialize_without_blocking_workflow_submission(self):
+        first, second = await self.enqueue(), await self.enqueue()
+        first_started, release_first, second_waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        events = []
+
+        async def report_commands(workflow, _index):
+            events.append((workflow.workflow_id, "start"))
+            if workflow is first:
+                first_started.set()
+                await release_first.wait()
+            events.append((workflow.workflow_id, "end"))
+
+        async def second_report():
+            second_waiting.set()
+            await self.submitter.run_workflow_report_steps(second, second.workflow_result_dir / "job_index.json")
+
+        self.submitter.run_report_commands = report_commands
+        first_report = asyncio.create_task(self.submitter.run_workflow_report_steps(
+            first, first.workflow_result_dir / "job_index.json",
+        ))
+        await first_started.wait()
+        pending_report = asyncio.create_task(second_report())
+        await second_waiting.wait()
+        try:
+            self.assertEqual(events, [(first.workflow_id, "start")])
+            self.submitter.prepare_and_submit_workflow = AsyncMock()
+            await self.submitter.submit_queued_ci_workflows()
+            await asyncio.gather(*self.submitter.background_tasks)
+            self.assertEqual(self.submitter.prepare_and_submit_workflow.await_count, 2)
+            self.assertEqual((first.workflow_phase, second.workflow_phase), ("EXECUTING", "EXECUTING"))
+            self.assertFalse(pending_report.done())
+        finally:
+            release_first.set()
+            await asyncio.gather(first_report, pending_report)
+        self.assertEqual(events, [(first.workflow_id, "start"), (first.workflow_id, "end"),
+                                  (second.workflow_id, "start"), (second.workflow_id, "end")])
+
+    async def test_cancelled_workflow_skips_report_after_waiting_for_lock(self):
+        workflow = await self.enqueue()
+        self.submitter.run_report_commands = AsyncMock()
+        async with self.submitter.report_command_lock:
+            report = asyncio.create_task(self.submitter.run_workflow_report_steps(
+                workflow, workflow.workflow_result_dir / "job_index.json",
+            ))
+            await asyncio.sleep(0)
+            self.assertFalse(report.done())
+            workflow.cancelled = True
+        await report
+        self.submitter.run_report_commands.assert_not_awaited()
 
     async def test_existing_result_directory_is_never_reused(self):
         previous, fresh = UUID(int=1), UUID(int=2)
@@ -255,17 +386,18 @@ class SubmitterLifecycleTest(unittest.IsolatedAsyncioTestCase):
         source = self.workflow.repository_source_dir
         source.mkdir(parents=True)
         (source / "sample.py").write_text("sample")
+        self.workflow.source_prepared = True
         workflow_id = self.workflow.workflow_id
 
-        async def transfer(node, action, argument, **streams):
+        async def transfer(node, action, *arguments, **streams):
             self.assertEqual(node, "node-a")
             if action == "receive-source":
-                self.assertEqual(argument, "repo")
+                self.assertEqual(arguments, ("repo", workflow_id))
                 with tarfile.open(fileobj=streams["stdin"], mode="r:*") as archive:
                     self.assertEqual(archive.getnames(), ["sample.py"])
                     self.assertEqual(archive.extractfile("sample.py").read(), b"sample")
             else:
-                self.assertEqual((action, argument), ("send-report", workflow_id))
+                self.assertEqual((action, arguments), ("send-report", (workflow_id,)))
                 with tarfile.open(fileobj=streams["stdout"], mode="w") as archive:
                     fixture = tarfile.TarInfo("42/report.txt")
                     fixture.size = len(b"result")
@@ -288,6 +420,57 @@ class SubmitterLifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.workflow.workflow_result_dir / "node-a/42/report.txt").read_text(), "result")
         self.assertTrue(self.ci_writer.messages[-1]["success"])
         self.assertEqual(self.ci_writer.messages[-1]["report_states"], {"node-a": "COLLECTED"})
+        self.assertFalse(source.exists())
+
+    async def test_duplicate_pending_source_request_uses_one_transfer(self):
+        source = self.workflow.repository_source_dir
+        source.mkdir(parents=True)
+        (source / "file").touch()
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def transfer(*_args, **_kwargs):
+            started.set()
+            await release.wait()
+
+        self.submitter.transfer_ssh = AsyncMock(side_effect=transfer)
+        message = {"type": "source_request", "workflow_id": self.workflow.workflow_id, "repository": "repo"}
+        await self.submitter.handle_executor_message("node-a", message)
+        await started.wait()
+        try:
+            await self.submitter.handle_executor_message("node-a", message)
+            self.assertEqual(self.workflow.source_transfers_in_flight, {"node-a"})
+        finally:
+            release.set()
+            await self.wait_for_background()
+        self.assertEqual(self.submitter.transfer_ssh.await_count, 1)
+        self.assertEqual(self.workflow.source_transfers_in_flight, set())
+
+    async def test_finalization_retains_snapshot_with_outstanding_transfer(self):
+        source = self.workflow.repository_source_dir
+        source.mkdir(parents=True)
+        self.workflow.source_prepared = True
+        self.workflow.source_transfers_in_flight.add("node-a")
+        self.workflow.cancelled = True
+        self.job.finished = True
+        self.job.execution_exit_code = 1
+        await self.submitter.finalize_workflow(self.workflow)
+        self.assertTrue(source.is_dir())
+        self.assertFalse(self.ci_writer.messages[-1]["success"])
+
+    async def test_report_collection_error_does_not_pull_incomplete_report(self):
+        await self.submitter.record_executor_job_done(self.job, 0)
+        self.submitter.transfer_ssh = AsyncMock()
+        await self.submitter.handle_executor_message("node-a", {
+            "type": "report_ready", "workflow_id": self.workflow.workflow_id, "error": "cannot collect report",
+        })
+        await self.wait_for_background()
+        self.submitter.transfer_ssh.assert_not_awaited()
+        self.assertEqual(self.executor_writer.messages[-1], {
+            "type": "report_received", "workflow_id": self.workflow.workflow_id, "error": "cannot collect report",
+        })
+        self.assertEqual(self.workflow.workflow_phase, "FINISHED")
+        self.assertFalse(self.ci_writer.messages[-1]["success"])
+        self.assertEqual(self.ci_writer.messages[-1]["report_states"], {"node-a": "FAILED"})
 
     async def test_report_ssh_error_returns_failure(self):
         await self.submitter.record_executor_job_done(self.job, 0)

@@ -121,7 +121,7 @@ def deploy_executor(args):
     copy_deployment_source(bundle_path, source_path)
     executor_dir.mkdir(parents=True, exist_ok=True)
     (executor_root / "ci_task").mkdir(exist_ok=True)
-    # Controller report installs retain their original lock. Each repository's
+    # Controller report installs retain their original lock. Each workflow's
     # test environment and lock are created on demand by executor.py.
     controller_pip_lock = executor_root / "pip.lock"
     if not controller_pip_lock.exists():
@@ -140,7 +140,7 @@ def main():
     nodes = sorted(path.stem for path in (Path(__file__).resolve().parent / "nodes").glob("*.toml"))
     parser.add_argument("--node", required=True, choices=nodes)
     parser.add_argument("--root", help="Runtime ci_runner root (defaults to node configuration)")
-    parser.add_argument("--python", help="Local Python used for the executor, workers, and repository venvs")
+    parser.add_argument("--python", help="Local Python used for the executor, workers, and workflow venvs")
     args = parser.parse_args()
     try:
         deploy_executor(args)

@@ -72,8 +72,10 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual((target / "submitter.toml").read_text(), "existing = true\n")
         self.assertTrue((root / "persistent/test_maps").is_dir())
         self.assertFalse((root / "slurm").exists())
-        for name in ("submitter.py", "test_map_store.py"):
+        for name in ("submitter.py", "test_map_store.py", "workflow_report.py", "ci_slurm_output.py"):
             self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/submitter" / name).read_bytes())
+        self.assertEqual((target / "ci_pytest_progress.py").read_bytes(),
+                         (REPO / "ci_runner_v3/executor/ci_pytest_progress.py").read_bytes())
 
     def test_core_assembly_contains_only_selected_configuration_and_fresh_vendor(self):
         vendor = self.root / "vendor"

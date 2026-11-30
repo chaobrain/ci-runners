@@ -22,7 +22,9 @@ from uuid import uuid4
 
 import tomllib
 
+from ci_slurm_output import SlurmOutput
 from test_map_store import write_selection
+from workflow_report import organize_report, validate_reporting
 
 JSON_LINE_LIMIT = 64 * 1024 * 1024
 ACTIVE_SLURM_STATES = {"PENDING", "CONFIGURING", "RUNNING"}
@@ -332,6 +334,7 @@ class Workflow:
     workflow_report_steps: list[dict]
     workflow_result_dir: Path
     ci_return_stream: asyncio.StreamWriter
+    reporting: dict | None = None
     slurm_job_ids: list[int] = field(default_factory=list)
     participating_executor_names: set[str] = field(default_factory=set)
     received_report_executor_names: set[str] = field(default_factory=set)
@@ -446,6 +449,7 @@ class Submitter:
         if not checkout.is_dir():
             raise ValueError("CI checkout is not a directory")
         repository_name = path_component(ci_workflow_context["repository_name"])
+        reporting = validate_reporting(ci_task_list, ci_workflow_context, checkout)
         result_root = self.config.workflow_result_root
         result_root.mkdir(parents=True, exist_ok=True)
         # Keep both completed reports and in-memory workflow IDs reserved.
@@ -471,6 +475,7 @@ class Submitter:
             workflow_report_steps=ci_workflow_context.get("workflow_report_steps", []),
             workflow_result_dir=result_dir,
             ci_return_stream=ci_return_stream,
+            reporting=reporting,
         )
         self.workflows_by_id[workflow_id] = workflow
         self.pending_workflow_queue.append(workflow_id)
@@ -886,15 +891,19 @@ class Submitter:
         for job_id in workflow.slurm_job_ids:
             job = self.slurm_jobs_by_id[job_id]
             node = job.slurm_allocation["executor_name"] if job.dispatched_to_executor else ""
-            index.append({
+            entry = {
                 **job.snapshot(),
                 "executor_name": node,
                 "result_dir": str(workflow.workflow_result_dir / node / str(job_id)),
-            })
+            }
+            if workflow.reporting is not None:
+                entry["group"] = job.ci_task["group"]
+            index.append(entry)
         return index
 
-    def write_job_index(self, workflow: Workflow) -> Path:
-        index = self.job_index(workflow)
+    def write_job_index(self, workflow: Workflow, index=None) -> Path:
+        if index is None:
+            index = self.job_index(workflow)
         index_path = workflow.workflow_result_dir / "job_index.json"
         index_path.write_text(json.dumps(index, ensure_ascii=False, indent=2) + "\n")
         return index_path
@@ -937,9 +946,20 @@ class Submitter:
                 await self.log(workflow, "Report command could not run", event="report_step", state="FAILED")
 
     async def finalize_workflow(self, workflow: Workflow) -> None:
+        index = self.job_index(workflow)
         try:
-            job_index_path = self.write_job_index(workflow)
-            if not workflow.cancelled:
+            job_index_path = self.write_job_index(workflow, index)
+            if workflow.reporting is not None:
+                await self.log(workflow, "Generating workflow reports", event="report_step", state="RUNNING")
+                summary = await asyncio.to_thread(
+                    organize_report, workflow.workflow_result_dir, workflow.ci_checkout_dir,
+                    workflow.ci_task_list, index, workflow.reporting, cancelled=workflow.cancelled,
+                )
+                for error in summary["errors"]:
+                    workflow.add_error("report", error)
+                await self.log(workflow, "Finished workflow reports", event="report_step", state="FINISHED",
+                               exit_code=int(bool(summary["errors"])))
+            elif not workflow.cancelled:
                 await self.run_workflow_report_steps(workflow, job_index_path)
         except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
             workflow.add_error("report", f"report processing failed: {exc}")
@@ -967,7 +987,7 @@ class Submitter:
             "job_count": len(workflow.slurm_job_ids),
             "errors": workflow.errors,
             "issues": workflow.issues,
-            "job_results": self.job_index(workflow),
+            "job_results": index,
             "report_states": workflow.report_states,
             "elapsed_seconds": round(time.monotonic() - workflow.started_at, 1),
             "cancelled": workflow.cancelled,
@@ -1065,7 +1085,41 @@ def connect_submitter(config: SubmitterConfig) -> socket.socket:
     return connection
 
 
-def submit_ci_task_list(config: SubmitterConfig, ci_task_list: list[dict], ci_workflow_context: dict) -> int:
+def checked_report_dir(config: SubmitterConfig, message: dict) -> Path:
+    report_dir = config.workflow_result_root / path_component(message["workflow_id"])
+    if not report_dir.is_dir() or report_dir.resolve() != Path(message["report_dir"]).resolve():
+        raise ValueError("unexpected workflow result directory")
+    return report_dir
+
+
+def write_actions_outputs(report_dir: Path) -> None:
+    if path := os.environ.get("GITHUB_OUTPUT"):
+        directory = str(report_dir)
+        if "\n" in directory or "\r" in directory:
+            raise ValueError("invalid workflow result directory")
+        with open(path, "a", encoding="utf-8") as outputs:
+            print(f"report_dir={directory}", file=outputs)
+            for key, name in (("summary_report", "summary.json"), ("item_durations", "item_durations.json"),
+                              ("artifacts_manifest", "artifacts.json"), ("coverage_report", "coverage.txt")):
+                file = report_dir / name
+                if file.is_file():
+                    print(f"{key}={file}", file=outputs)
+
+
+def submit_ci_task_list(config: SubmitterConfig, ci_task_list: list[dict], ci_workflow_context: dict,
+                        output_format="jsonl") -> int:
+    output = SlurmOutput(ci_task_list, ci_workflow_context) if output_format == "actions" else None
+
+    def display(render, *args, **kwargs):
+        try:
+            render(*args, **kwargs)
+        except (OSError, TypeError, ValueError, KeyError, AttributeError) as exc:
+            # Presentation failures must not close the live connection and
+            # accidentally cancel healthy compute jobs.
+            print(f"submitter: output failed: {output.redact(exc)}", file=sys.stderr, flush=True)
+
+    if output is not None:
+        display(output.prepare)
     with connect_submitter(config) as connection:
         connection.sendall(encode_message({
             "type": "submit", "ci_task_list": ci_task_list, "ci_workflow_context": ci_workflow_context,
@@ -1078,16 +1132,52 @@ def submit_ci_task_list(config: SubmitterConfig, ci_task_list: list[dict], ci_wo
                 # controller; the socket protocol and daemon state need no change.
                 if message.get("type") == "submitted" and "selection" in ci_workflow_context:
                     try:
-                        report_dir = config.workflow_result_root / path_component(message["workflow_id"])
-                        if not report_dir.is_dir() or report_dir.resolve() != Path(message["report_dir"]).resolve():
-                            raise ValueError("unexpected workflow result directory")
+                        report_dir = checked_report_dir(config, message)
                         write_selection(report_dir, ci_workflow_context["selection"])
                     except (OSError, ValueError, TypeError, KeyError) as error:
                         print(f"submitter: could not save selection.json: {error}", file=sys.stderr)
-                sys.stdout.buffer.write(line)
-                sys.stdout.buffer.flush()
                 if message.get("type") == "result":
+                    if type(message.get("success")) is not bool:
+                        raise ValueError("invalid workflow result status")
+                    summary = {}
+                    generic = "reporting" in ci_workflow_context
+                    if output is not None or generic:
+                        report_dir = None
+                        if message.get("report_dir"):
+                            report_dir = checked_report_dir(config, message)
+                            try:
+                                value = json.loads((report_dir / "summary.json").read_text(encoding="utf-8"))
+                                if isinstance(value, dict):
+                                    summary = value
+                            except (OSError, ValueError):
+                                pass
+                        # An old daemon may accept the new request but not
+                        # implement reporting. Verify this boundary without
+                        # reprocessing any of the underlying reports.
+                        if message["success"] and generic and (
+                            report_dir is None or not isinstance(summary.get("tasks"), dict)
+                            or summary.get("errors") != []
+                            or not (report_dir / "item_durations.json").is_file()
+                            or not (report_dir / "artifacts.json").is_file()
+                        ):
+                            message["success"] = False
+                            message.setdefault("errors", []).append("3.1 workflow reports were not produced successfully")
+                            line = encode_message(message)
+                        elif message["success"] and report_dir is None:
+                            raise ValueError("successful workflow result has no report directory")
+                        if output is not None and report_dir is not None:
+                            write_actions_outputs(report_dir)
+                    if output is not None:
+                        display(output.finish, message, summary=summary)
+                    else:
+                        sys.stdout.buffer.write(line)
+                        sys.stdout.buffer.flush()
                     return 0 if message["success"] else 1
+                if output is None:
+                    sys.stdout.buffer.write(line)
+                    sys.stdout.buffer.flush()
+                else:
+                    display(output.handle, message)
     print("submitter connection closed without a result", file=sys.stderr)
     return 1
 
@@ -1108,7 +1198,8 @@ def main() -> int:
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("submitter.toml"))
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("serve")
-    commands.add_parser("submit")
+    submit = commands.add_parser("submit")
+    submit.add_argument("--output-format", choices=("jsonl", "actions"), default="jsonl")
     args = parser.parse_args()
     try:
         config = load_submitter_config(args.config)
@@ -1116,7 +1207,7 @@ def main() -> int:
             asyncio.run(run_submitter(config))
         else:
             request = json.load(sys.stdin)
-            return submit_ci_task_list(config, request["ci_task_list"], request["ci_workflow_context"])
+            return submit_ci_task_list(config, request["ci_task_list"], request["ci_workflow_context"], args.output_format)
     except KeyboardInterrupt:
         return 130
     except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:

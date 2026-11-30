@@ -39,7 +39,9 @@ def copy_local_config(source: Path, target: Path) -> None:
 
 
 def prepare_core(bundle: Path, config: Path, vendor: Path, map_only: bool) -> None:
-    copy_files(SUBMITTER, bundle, ("submitter.py", "test_map_store.py", "submitter_test.py", "test_map_store_test.py"))
+    copy_files(SUBMITTER, bundle, ("submitter.py", "test_map_store.py", "workflow_report.py", "ci_slurm_output.py",
+                                  "submitter_test.py", "test_map_store_test.py", "workflow_report_test.py"))
+    copy_files(EXECUTOR, bundle, ("ci_pytest_progress.py",))
     shutil.copy2(REPO / "deployment/core.py", bundle / "deploy.py")
     if map_only:
         return

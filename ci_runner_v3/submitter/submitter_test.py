@@ -1,12 +1,14 @@
 import asyncio
 import io
 import json
+import os
 import shlex
 import tarfile
 import tempfile
 import time
 import unittest
 from dataclasses import replace
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -106,6 +108,48 @@ class SubmitterClientTest(unittest.TestCase):
             self.assertEqual(json.loads((report / "selection.json").read_text()), selection)
             self.assertEqual(output.getvalue(), response)
 
+    def test_actions_output_formats_once_and_returns_declared_reports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = config(root)
+            workflow_id = "workflow-one"
+            report = settings.workflow_result_root / workflow_id
+            report.mkdir(parents=True)
+            summary = {"tasks": {"check": {"pytest": {"passed": 1}, "failures": []}},
+                       "reports": {"junit": {"status": "COLLECTED"}}, "errors": []}
+            (report / "summary.json").write_text(json.dumps(summary))
+            (report / "item_durations.json").write_text("{}")
+            (report / "artifacts.json").write_text("{}")
+            messages = [{"type": "submitted", "workflow_id": workflow_id, "report_dir": str(report)},
+                        {"type": "result", "workflow_id": workflow_id, "success": True, "report_dir": str(report),
+                         "job_results": [{"task_id": "check", "state": "PASSED"}]}]
+            response = b"".join((json.dumps(message) + "\n").encode() for message in messages)
+            tasks = [{"task_id": "check", "resources": {"cpus": 1}}]
+            context = {"repository_name": "repo", "workflow_name": "CI", "reporting": {"version": 1}}
+            output = io.StringIO()
+            with patch("submitter.connect_submitter") as connect, redirect_stdout(output), \
+                    patch.dict(os.environ, {"GITHUB_OUTPUT": str(root / "outputs"),
+                                            "GITHUB_STEP_SUMMARY": str(root / "summary")}):
+                connection = connect.return_value.__enter__.return_value
+                connection.makefile.return_value = io.BytesIO(response)
+                self.assertEqual(submit_ci_task_list(settings, tasks, context, "actions"), 0)
+            self.assertIn("Slurm CI: Passed", output.getvalue())
+            self.assertNotIn('"type": "result"', output.getvalue())
+            self.assertIn("1 passed", (root / "summary").read_text())
+            outputs = dict(line.split("=", 1) for line in (root / "outputs").read_text().splitlines())
+            self.assertEqual(outputs, {"report_dir": str(report), "summary_report": str(report / "summary.json"),
+                                       "item_durations": str(report / "item_durations.json"),
+                                       "artifacts_manifest": str(report / "artifacts.json")})
+            # A newer CLI must not accept success from an older daemon which
+            # ignored the 3.1 reporting declarations.
+            (report / "item_durations.json").unlink()
+            with patch("submitter.connect_submitter") as connect, redirect_stdout(io.StringIO()), \
+                    patch.dict(os.environ, {"GITHUB_OUTPUT": str(root / "outputs"),
+                                            "GITHUB_STEP_SUMMARY": str(root / "summary")}):
+                connection = connect.return_value.__enter__.return_value
+                connection.makefile.return_value = io.BytesIO(response)
+                self.assertEqual(submit_ci_task_list(settings, tasks, context, "actions"), 1)
+
 
 class WorkflowSourceTest(unittest.TestCase):
     def test_snapshot_is_prepared_once_without_replacing_it(self):
@@ -158,6 +202,34 @@ class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):
 
     async def enqueue(self, writer=None):
         return await self.submitter.enqueue_ci_task_list(self.tasks, self.context, writer or MemoryWriter())
+
+    async def test_generic_reports_participate_in_the_final_verdict(self):
+        task = {**self.tasks[0], "group": "reference", "reports": {"artifacts": {"database": "temp/db"}}}
+        for present in (True, False):
+            writer = MemoryWriter()
+            workflow = await self.submitter.enqueue_ci_task_list(
+                [task], {**self.context, "reporting": {"version": 1}}, writer,
+            )
+            job_id = 101 + int(present)
+            workflow.slurm_job_ids.append(job_id)
+            job = SlurmJob(job_id, workflow.workflow_id, task,
+                           {"executor_name": "node-a", "cpu_ids": [0], "gpu_ids": [], "memory": 1024})
+            job.dispatched_to_executor = job.finished = True
+            job.execution_exit_code = 0
+            job.conclusion = "PASSED"
+            self.submitter.slurm_jobs_by_id[job_id] = job
+            directory = workflow.workflow_result_dir / "node-a" / str(job_id) / "temp"
+            directory.mkdir(parents=True)
+            if present:
+                (directory / "db").write_bytes(b"opaque")
+            await self.submitter.finalize_workflow(workflow)
+            result = writer.messages[-1]
+            self.assertEqual(result["success"], present)
+            self.assertEqual(result["job_results"][0]["group"], "reference")
+            summary = json.loads((workflow.workflow_result_dir / "summary.json").read_text())
+            self.assertEqual(bool(summary["errors"]), not present)
+            self.assertEqual(json.loads((workflow.workflow_result_dir / "artifacts.json").read_text()),
+                             {"test": {"database": f"node-a/{job_id}/temp/db"}} if present else {})
 
     async def test_same_second_submissions_reserve_different_results(self):
         writers = [MemoryWriter(), MemoryWriter()]

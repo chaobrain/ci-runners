@@ -32,9 +32,11 @@ python3 deployment/deploy.py executor --node node-a --root /path/to/ci_runner --
 
 ## 本地验证
 
+仓库自身的 GitHub Actions `test` 工作流在 GitHub 托管的 Linux Runner 上使用 Python 3.13 和 3.14 并行运行提交器和执行器的离线单元测试，不需要真实 Slurm、GPU 或设备配置。为兼容 `main` 的现有必需检查，汇总 Job 暂时保留 `unit (3.12)` 名称；只有两种 Python 版本的提交器和执行器测试全部通过，该检查才通过。
+
 ```bash
-(cd ci_runner_v3/submitter && python3 -m unittest submitter_test test_map_store_test)
-(cd ci_runner_v3/executor && python3 -m unittest executor_test)
+(cd ci_runner_v3/submitter && python3 -m unittest discover -p '*_test.py' -v)
+(cd ci_runner_v3/executor && python3 -m unittest discover -p '*_test.py' -v)
 python3 -m unittest discover -s deployment -p '*_test.py'
 ```
 

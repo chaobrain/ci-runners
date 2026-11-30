@@ -1,0 +1,69 @@
+name: test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  submitter:
+    name: submitter (${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.13', '3.14']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Submitter and test-map unit tests
+        working-directory: ci_runner_v3/submitter
+        run: python -m unittest discover -p '*_test.py' -v
+
+  executor:
+    name: executor (${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.13', '3.14']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Executor and job worker unit tests
+        working-directory: ci_runner_v3/executor
+        run: python -m unittest discover -p '*_test.py' -v
+
+  unit:
+    # Retain the existing required check name until the main ruleset is updated.
+    # This aggregates V3 tests on Python 3.13 and 3.14, not Python 3.12.
+    name: unit (3.12)
+    needs: [submitter, executor]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all V3 tests to pass
+        env:
+          SUBMITTER: ${{ needs.submitter.result }}
+          EXECUTOR: ${{ needs.executor.result }}
+        run: |
+          echo "submitter: $SUBMITTER, executor: $EXECUTOR"
+          [ "$SUBMITTER" = success ] && [ "$EXECUTOR" = success ]

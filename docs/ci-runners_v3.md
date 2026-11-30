@@ -26,6 +26,16 @@ Slurm 控制服务运行在提交器设备上，计算设备以 `State=EXTERNAL`
 
 ## 2. CI 提交与调度
 
+### 3.1 通用报告接口（向后兼容）
+
+3.1 仍一次提交 `ci_task_list` 和必要的 workflow 身份上下文。新消费者在 `ci_workflow_context.reporting` 声明 `{"version": 1}`，启用通用报告处理，不再同时声明 `workflow_report_steps`。旧消费者未声明 `reporting` 时保持原有报告回调及 JSONL 接口。
+
+每个新任务除了原有 `task_id/command/resources/env/task_inputs` 之外，声明非空 `group`（测试环境、阶段归属）及 `reports`：可选的 `junit`（任务结果目录内 XML 路径或 glob 列表）、`pytest_events`（事件 JSONL 相对路径）、`coverage`（覆盖率数据文件相对路径）、`artifacts`（产物名到相对文件路径的映射）。Runner 由任务声明确定预期任务及报告，不依赖仓库的 stage 名称。可选 `reporting.coverage` 包含 `version`（coverage 工具版本）、`config`（checkout 内配置文件相对路径）与 `minimum`（覆盖率阈值）。
+
+所有计算任务完成并回传结果后，通用报告处理校验实际任务及声明的报告，整理 JUnit，按 `group` 与 pytest nodeid 汇总耗时，按需合并 Coverage，生成 `summary.json`、`item_durations.json`（group → nodeid → 秒）、`artifacts.json`（task_id → 产物名 → 相对于 workflow 报告目录的路径）及可选 `coverage.txt`。原始产物不作框架专有内容合并。`submit --output-format actions` 统一显示日志、进度、失败和 Summary，并提供 `report_dir`、`summary_report`、`item_durations`、`artifacts_manifest` 及可选 `coverage_report` 的 GitHub 输出；默认 `jsonl` 保持兼容。任务失败或所声明的必要报告处理失败均不能返回成功。
+
+历史基准存储额外提供 `publish-bundle` / `fetch-bundle`，保存原始 ZIP 包（根 `manifest.json` 声明正整数 `version` 与完整 `sha`），按仓库、分支、格式版本和祖先 commit 查找。ZIP 内容由仓库生成、校验和解释；现有 JSON map 存储不变。仓库在提交调用返回后处理专有基准内容并发布，Runner 不依赖具体测试框架的数据库格式。
+
 CI 继续决定测试范围和分片。将现有 `TaskBuilder` 中的测试计划生成逻辑与旧调度器解耦，CI 生成完整任务列表后，由 `submit_slurm.py` 接入提交器的队列。每个任务包含阶段命令、环境变量（含测试列表/分片参数）、选测输入、资源请求。例如：
 
 ```json

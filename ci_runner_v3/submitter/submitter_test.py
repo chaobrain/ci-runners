@@ -167,6 +167,33 @@ class WorkflowSourceTest(unittest.TestCase):
                 prepare_repository_source(checkout, destination)
             self.assertEqual((destination / "version").read_text(), "first")
 
+    def test_snapshot_excludes_controller_python_caches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkout = root / "checkout"
+            excluded = (".venv/bin/python", ".pytest_cache/v/cache/nodeids",
+                        "package/__pycache__/module.cpython-313.pyc",
+                        "package/__pycache__/test_module.cpython-313-pytest-9.1.1.pyc",
+                        "package/.pytest_cache/README.md", "package/legacy.pyc", "legacy.pyo")
+            retained = ("pyproject.toml", "package/module.py", "package/test_module.py",
+                        "package/data/expected.json", "package/data/example.pyc.txt")
+            for relative in (*excluded, *retained):
+                path = checkout / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(relative)
+            destination = root / "source" / "one"
+            prepare_repository_source(checkout, destination)
+            for relative in (".venv", ".pytest_cache", "package/__pycache__", "package/.pytest_cache"):
+                with self.subTest(excluded_directory=relative):
+                    self.assertFalse((destination / relative).exists())
+            for relative in excluded:
+                with self.subTest(excluded=relative):
+                    self.assertFalse((destination / relative).exists())
+                    self.assertEqual((checkout / relative).read_text(), relative)
+            for relative in retained:
+                with self.subTest(retained=relative):
+                    self.assertEqual((destination / relative).read_text(), relative)
+
     def test_failed_snapshot_copy_is_not_published(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

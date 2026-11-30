@@ -1067,7 +1067,11 @@ def prepare_repository_source(ci_checkout_dir: Path, repository_source_dir: Path
     repository_source_dir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=repository_source_dir.parent) as staging_dir:
         checkout = Path(staging_dir) / "checkout"
-        shutil.copytree(ci_checkout_dir, checkout, symlinks=True, ignore=shutil.ignore_patterns(".venv"))
+        # Collection on the controller can generate pytest-rewritten bytecode
+        # retaining the controller's absolute source paths. Rebuild all Python
+        # caches on the executor rather than transferring controller artifacts.
+        shutil.copytree(ci_checkout_dir, checkout, symlinks=True,
+                        ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache", "*.pyc", "*.pyo"))
         # The submitter starts preparation once for each reserved workflow ID.
         # Never remove an existing snapshot, even if a copy was interrupted.
         if os.path.lexists(repository_source_dir):

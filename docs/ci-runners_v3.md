@@ -36,6 +36,37 @@ Slurm 控制服务运行在提交器设备上，计算设备以 `State=EXTERNAL`
 
 历史基准存储额外提供 `publish-bundle` / `fetch-bundle`，保存原始 ZIP 包（根 `manifest.json` 声明正整数 `version` 与完整 `sha`），按仓库、分支、格式版本和祖先 commit 查找。ZIP 内容由仓库生成、校验和解释；现有 JSON map 存储不变。仓库在提交调用返回后处理专有基准内容并发布，Runner 不依赖具体测试框架的数据库格式。
 
+#### 设备定向与 Workflow 准入筛选
+
+任务资源可选字段 `resources.device` 为单个稳定的 Slurm 节点 Feature；
+未声明时，任务为普通任务，提交器默认要求保留的 `ci_general` Feature。
+声明设备时，要求该设备 Feature。两种情况均与任务原有的
+`resources.constraint` 取交集，不改变分区、CPU、GPU 或内存资源请求。
+CI 不需要提供节点名称。实际设备 Feature 仍来自本地 inventory，
+新节点自动添加 `ci_general`，该名称仅供提交器管理。
+
+Workflow 上下文可选字段 `ci_workflow_context.device_filter` 为 Feature 名称
+列表（默认空列表），与任务设备声明独立。提交器在首个任务提交之前，
+根据 Slurm 当前 AvailableFeatures 将筛选范围解析为实际节点集合，每个
+节点持有申请筛选的 workflow ID 集合。首个令牌取得时移除该节点
+`ci_general`，最后一个令牌释放时恢复。其它硬件 Feature 不变，
+所有 workflow 的带匹配设备 Feature 的任务仍可调度；普通 workflow
+不取得或释放令牌。筛选不抢占已经分配的任务，由 Slurm 为新任务及 Pending
+任务应用当前 Feature。无匹配测试不影响筛选，不生成空任务或补充任务。
+
+取得、释放及对应 Feature 更新由提交器串行管理；成功、失败、取消等
+收尾流程在返回结果前释放本 workflow 的令牌。Feature 更新失败计为
+基础设施错误，按已取得的令牌清理；失败的恢复操作单独重试，不扫描
+其它 workflow。完整 Runner 停机后不恢复旧 workflow，
+新提交器启动并开放 socket 前同步普通 Feature；单独的 Slurm 节点
+bootstrap 不重置已存在节点的运行时筛选状态。首次升级需在无旧任务的
+维护窗口先升级 Runner：旧任务没有普通 Feature 约束，不受新规则约束。
+
+以上是通用设备准入能力，与仓库的 CPU 独占及 benchmark 策略无关。
+固定拓扑的 CPU 独占任务可在本地配置无 CPU 上限的分区，并通过既有
+`cpus`、`gpus` 和 `partition` 字段申请节点的全部可调度 CPU，
+无需额外任务接口或 Slurm 整机独占参数。
+
 CI 继续决定测试范围和分片。将现有 `TaskBuilder` 中的测试计划生成逻辑与旧调度器解耦，CI 生成完整任务列表后，由 `submit_slurm.py` 接入提交器的队列。每个任务包含阶段命令、环境变量（含测试列表/分片参数）、选测输入、资源请求。例如：
 
 ```json

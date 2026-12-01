@@ -28,12 +28,28 @@ from workflow_report import organize_report, validate_reporting
 
 JSON_LINE_LIMIT = 64 * 1024 * 1024
 ACTIVE_SLURM_STATES = {"PENDING", "CONFIGURING", "RUNNING"}
+GENERAL_FEATURE = "ci_general"
 
 
 def path_component(value: str) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", value) or value in {".", ".."}:
         raise ValueError(f"invalid path component: {value!r}")
     return value
+
+
+def device_feature(value: str) -> str:
+    """A device selector names one stable feature, not a constraint expression."""
+    feature = path_component(value)
+    if feature == GENERAL_FEATURE:
+        raise ValueError(f"{GENERAL_FEATURE} is reserved for ordinary CI admission")
+    return feature
+
+
+def device_filter_features(context: dict) -> frozenset[str]:
+    labels = context.get("device_filter", [])
+    if not isinstance(labels, list):
+        raise ValueError("device_filter must be a list of device features")
+    return frozenset(device_feature(label) for label in labels)
 
 
 def workflow_identifier(context: dict) -> str:
@@ -224,13 +240,40 @@ def slurm_resource_args(config: SubmitterConfig, resources: dict) -> list[str]:
     node = resources.get("node")
     if node and node != "auto":
         args.append(f"--nodelist={node}")
-    for key in ("constraint", "account", "qos"):
+    feature = device_feature(resources["device"]) if "device" in resources else GENERAL_FEATURE
+    # Our static Slurm node features are parsed left-to-right. Appending an
+    # AND applies admission to the entire existing expression, including ORs,
+    # without introducing unsupported nested parentheses.
+    constraint = resources.get("constraint")
+    args.append(f"--constraint={constraint}&{feature}" if constraint else f"--constraint={feature}")
+    for key in ("account", "qos"):
         if resources.get(key):
             args.append(f"--{key}={resources[key]}")
     if gpus:
         gres_type = resources.get("gpu_group") or resources.get("gpu_type")
         args.append(f"--gres=gpu:{gres_type}:{gpus}" if gres_type else f"--gres=gpu:{gpus}")
     return args
+
+
+@dataclass(frozen=True)
+class NodeFeatures:
+    available: frozenset[str]
+    active: frozenset[str]
+
+
+def parse_slurm_node_features(output: str) -> dict[str, NodeFeatures]:
+    """Preserve available and active hardware features independently."""
+    def labels(value: str) -> frozenset[str]:
+        return frozenset() if value in ("", "(null)") else frozenset(value.split(","))
+
+    result = {}
+    for line in output.splitlines():
+        fields = dict(part.split("=", 1) for part in line.split() if "=" in part)
+        if "NodeName" not in fields:
+            continue
+        node = path_component(fields["NodeName"])
+        result[node] = NodeFeatures(labels(fields["AvailableFeatures"]), labels(fields["ActiveFeatures"]))
+    return result
 
 
 class Slurm:
@@ -288,6 +331,31 @@ class Slurm:
     async def release_slurm_job(self, slurm_job_id: int) -> None:
         await self.run("scancel", str(slurm_job_id))
 
+    async def read_node_features(self, node: str | None = None) -> dict[str, NodeFeatures]:
+        names = self.config.executor_names if node is None else frozenset({node})
+        args = () if node is None else (node,)
+        output = await self.run("scontrol", "show", "nodes", *args, "-o")
+        try:
+            nodes = parse_slurm_node_features(output)
+        except (KeyError, ValueError) as exc:
+            raise RuntimeError(f"invalid Slurm node feature report: {exc}") from exc
+        missing = names - nodes.keys()
+        if missing:
+            raise RuntimeError("Slurm has not registered CI nodes: " + ", ".join(sorted(missing)))
+        return {name: nodes[name] for name in sorted(names)}
+
+    async def set_node_general(self, node: str, enabled: bool, current: NodeFeatures | None = None) -> None:
+        """Toggle admission without changing any hardware features."""
+        if current is None:
+            current = (await self.read_node_features(node))[node]
+        # Slurm requires ActiveFeatures to be a subset of AvailableFeatures.
+        # Remove in active/available order and restore in the reverse order.
+        fields = [("AvailableFeatures", current.available), ("ActiveFeatures", current.active)]
+        for key, old in fields if enabled else reversed(fields):
+            wanted = old | {GENERAL_FEATURE} if enabled else old - {GENERAL_FEATURE}
+            if wanted != old:
+                await self.run("scontrol", "update", f"NodeName={node}", f"{key}={','.join(sorted(wanted))}")
+
 
 @dataclass
 class SlurmJob:
@@ -335,6 +403,8 @@ class Workflow:
     workflow_result_dir: Path
     ci_return_stream: asyncio.StreamWriter
     reporting: dict | None = None
+    device_filter: frozenset[str] = field(default_factory=frozenset)
+    device_filter_nodes: set[str] = field(default_factory=set)
     slurm_job_ids: list[int] = field(default_factory=list)
     participating_executor_names: set[str] = field(default_factory=set)
     received_report_executor_names: set[str] = field(default_factory=set)
@@ -369,6 +439,10 @@ class Submitter:
         self.connecting_executor_names: set[str] = set()
         self.background_tasks: set[asyncio.Task] = set()
         self.report_command_lock = asyncio.Lock()
+        self.device_filter_lock = asyncio.Lock()
+        self.device_filter_tokens: dict[str, set[str]] = {}
+        # A failed restoration is kept for a subsequent cleanup attempt.
+        self.device_filter_restore_pending: set[str] = set()
 
     def start_background(self, coroutine) -> None:
         task = asyncio.create_task(coroutine)
@@ -445,6 +519,7 @@ class Submitter:
             slurm_resource_args(self.config, task["resources"])
         if len(set(task_ids)) != len(task_ids):
             raise ValueError("CI task IDs must be distinct")
+        device_filter = device_filter_features(ci_workflow_context)
         checkout = Path(ci_workflow_context["ci_checkout_dir"]).resolve(strict=True)
         if not checkout.is_dir():
             raise ValueError("CI checkout is not a directory")
@@ -476,6 +551,7 @@ class Submitter:
             workflow_result_dir=result_dir,
             ci_return_stream=ci_return_stream,
             reporting=reporting,
+            device_filter=device_filter,
         )
         self.workflows_by_id[workflow_id] = workflow
         self.pending_workflow_queue.append(workflow_id)
@@ -500,6 +576,8 @@ class Submitter:
                 prepare_repository_source, workflow.ci_checkout_dir, workflow.repository_source_dir,
             )
             workflow.source_prepared = True
+            if not workflow.cancelled:
+                await self.acquire_device_filter(workflow)
             for task in workflow.ci_task_list:
                 if workflow.cancelled:
                     break
@@ -518,6 +596,106 @@ class Submitter:
         finally:
             workflow.submission_complete = True
             await self.request_workflow_reports(workflow)
+
+    async def initialize_device_admission(self) -> None:
+        # There are no recovered workflow tokens at submitter startup. A
+        # drained restart also repairs features left by an interrupted serve.
+        nodes = await self.slurm.read_node_features()
+        for node, current in nodes.items():
+            await self.slurm.set_node_general(node, True, current)
+
+    async def restore_device_admission(self, node: str) -> None:
+        self.device_filter_restore_pending.add(node)
+        # Retry from actual state: the first scontrol may have only updated
+        # one of the two feature fields before returning an error.
+        for attempt in range(2):
+            try:
+                await self.slurm.set_node_general(node, True)
+            except (OSError, RuntimeError, TimeoutError):
+                if attempt:
+                    raise
+            else:
+                self.device_filter_restore_pending.discard(node)
+                return
+
+    async def acquire_device_filter(self, workflow: Workflow) -> None:
+        if not workflow.device_filter:
+            return
+        async with self.device_filter_lock:
+            if workflow.cancelled:
+                return
+            nodes = await self.slurm.read_node_features()
+            try:
+                for node, current in nodes.items():
+                    if not workflow.device_filter & current.available:
+                        continue
+                    if not self.device_filter_tokens.get(node):
+                        # Track the transition until it succeeds so a failure
+                        # halfway through the feature updates is rolled back.
+                        self.device_filter_restore_pending.add(node)
+                        try:
+                            await self.slurm.set_node_general(node, False, current)
+                        except (OSError, RuntimeError, TimeoutError):
+                            try:
+                                await self.restore_device_admission(node)
+                            except (OSError, RuntimeError, TimeoutError) as exc:
+                                workflow.add_error("infrastructure", f"could not restore device admission for {node}: {exc}")
+                            raise
+                        self.device_filter_restore_pending.discard(node)
+                    self.device_filter_tokens.setdefault(node, set()).add(workflow.workflow_id)
+                    workflow.device_filter_nodes.add(node)
+            except (OSError, RuntimeError, TimeoutError):
+                # Roll back this workflow's already-acquired nodes before any
+                # other workflow can use the token state.
+                await self._release_device_filter(workflow)
+                raise
+        await self.log(workflow, "Device filter acquired: " + ", ".join(sorted(workflow.device_filter_nodes)))
+
+    async def _release_device_filter(self, workflow: Workflow) -> None:
+        """Release while holding device_filter_lock, including on partial acquisition failure."""
+        for node in sorted(workflow.device_filter_nodes):
+            workflow.device_filter_nodes.remove(node)
+            holders = self.device_filter_tokens[node]
+            holders.discard(workflow.workflow_id)
+            if not holders:
+                del self.device_filter_tokens[node]
+                try:
+                    await self.restore_device_admission(node)
+                except (OSError, RuntimeError, TimeoutError) as exc:
+                    workflow.add_error("infrastructure", f"could not restore device admission for {node}: {exc}")
+
+    async def release_device_filter(self, workflow: Workflow) -> None:
+        if not workflow.device_filter_nodes:
+            return
+        async with self.device_filter_lock:
+            nodes = sorted(workflow.device_filter_nodes)
+            await self._release_device_filter(workflow)
+        await self.log(workflow, "Device filter released: " + ", ".join(nodes))
+
+    async def cleanup_device_admission(self) -> None:
+        # Called after the server stops accepting requests and its background
+        # tasks have been cancelled. An interrupted transition may not have
+        # reached token registration; its pending restoration still exists.
+        async with self.device_filter_lock:
+            for node in sorted(set(self.device_filter_tokens) | self.device_filter_restore_pending):
+                try:
+                    await self.restore_device_admission(node)
+                except (OSError, RuntimeError, TimeoutError) as exc:
+                    print(f"Could not restore device admission for {node} during shutdown: {exc}", file=sys.stderr)
+            self.device_filter_tokens.clear()
+            for workflow in self.workflows_by_id.values():
+                workflow.device_filter_nodes.clear()
+
+    async def retry_device_admission_restorations(self) -> None:
+        # Infrastructure failures may outlive the originating workflow. Only
+        # retry these specific failed updates, never scan ordinary workflows or
+        # reapply features on nodes with live tokens.
+        async with self.device_filter_lock:
+            for node in sorted(self.device_filter_restore_pending - self.device_filter_tokens.keys()):
+                try:
+                    await self.restore_device_admission(node)
+                except (OSError, RuntimeError, TimeoutError) as exc:
+                    print(f"Could not retry device admission for {node}: {exc}", file=sys.stderr)
 
     async def poll_slurm_allocations(self) -> None:
         pending = {
@@ -946,7 +1124,35 @@ class Submitter:
                 await self.log(workflow, "Report command could not run", event="report_step", state="FAILED")
 
     async def finalize_workflow(self, workflow: Workflow) -> None:
-        index = self.job_index(workflow)
+        # Admission is held through report collection, including failures and
+        # cancellation. It must be restored before computing the CI verdict.
+        try:
+            index = self.job_index(workflow)
+            await self.finalize_workflow_reports(workflow, index)
+        finally:
+            await self.release_device_filter(workflow)
+        success = (
+            not workflow.cancelled and not workflow.errors
+            and len(workflow.slurm_job_ids) == len(workflow.ci_task_list)
+            and all(self.slurm_jobs_by_id[job_id].execution_exit_code == 0 for job_id in workflow.slurm_job_ids)
+        )
+        workflow.workflow_phase = "FINISHED"
+        await self.send_ci_message(workflow, {
+            "type": "result",
+            "workflow_id": workflow.workflow_id,
+            "success": success,
+            "report_dir": str(workflow.workflow_result_dir),
+            "job_count": len(workflow.slurm_job_ids),
+            "errors": workflow.errors,
+            "issues": workflow.issues,
+            "job_results": index,
+            "report_states": workflow.report_states,
+            "elapsed_seconds": round(time.monotonic() - workflow.started_at, 1),
+            "cancelled": workflow.cancelled,
+        })
+        workflow.ci_return_stream.close()
+
+    async def finalize_workflow_reports(self, workflow: Workflow, index: list[dict]) -> None:
         try:
             job_index_path = self.write_job_index(workflow, index)
             if workflow.reporting is not None:
@@ -973,26 +1179,6 @@ class Submitter:
                     await asyncio.to_thread(shutil.rmtree, workflow.repository_source_dir)
                 except OSError as exc:
                     workflow.add_error("infrastructure", f"source cleanup failed: {exc}")
-        success = (
-            not workflow.cancelled and not workflow.errors
-            and len(workflow.slurm_job_ids) == len(workflow.ci_task_list)
-            and all(self.slurm_jobs_by_id[job_id].execution_exit_code == 0 for job_id in workflow.slurm_job_ids)
-        )
-        workflow.workflow_phase = "FINISHED"
-        await self.send_ci_message(workflow, {
-            "type": "result",
-            "workflow_id": workflow.workflow_id,
-            "success": success,
-            "report_dir": str(workflow.workflow_result_dir),
-            "job_count": len(workflow.slurm_job_ids),
-            "errors": workflow.errors,
-            "issues": workflow.issues,
-            "job_results": index,
-            "report_states": workflow.report_states,
-            "elapsed_seconds": round(time.monotonic() - workflow.started_at, 1),
-            "cancelled": workflow.cancelled,
-        })
-        workflow.ci_return_stream.close()
 
     async def report_workflow_status(self) -> None:
         now = time.monotonic()
@@ -1032,11 +1218,15 @@ class Submitter:
             key_dir.chmod(0o700)
         if config.submitter_socket_path.exists():
             raise RuntimeError(f"submitter socket already exists: {config.submitter_socket_path}")
+        # The controller is already ready; only this daemon owns workflow
+        # tokens. Restore defaults before accepting either old or new clients.
+        await self.initialize_device_admission()
         server = await asyncio.start_unix_server(
             self.handle_submitter_connection, path=config.submitter_socket_path, limit=JSON_LINE_LIMIT,
         )
         config.submitter_socket_path.chmod(0o600)
         next_cleanup = 0.0
+        next_device_restore = 0.0
         try:
             async with server:
                 self.start_executor_channels()
@@ -1044,6 +1234,9 @@ class Submitter:
                     await self.submit_queued_ci_workflows()
                     await self.poll_slurm_allocations()
                     await self.report_workflow_status()
+                    if self.device_filter_restore_pending and time.monotonic() >= next_device_restore:
+                        await self.retry_device_admission_restorations()
+                        next_device_restore = time.monotonic() + 60
                     if time.monotonic() >= next_cleanup:
                         try:
                             await asyncio.to_thread(self.remove_expired_workflow_results)
@@ -1056,7 +1249,10 @@ class Submitter:
                 task.cancel()
             if self.background_tasks:
                 await asyncio.gather(*self.background_tasks, return_exceptions=True)
-            config.submitter_socket_path.unlink(missing_ok=True)
+            try:
+                await self.cleanup_device_admission()
+            finally:
+                config.submitter_socket_path.unlink(missing_ok=True)
 
 
 def prepare_repository_source(ci_checkout_dir: Path, repository_source_dir: Path) -> None:

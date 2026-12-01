@@ -7,6 +7,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from unittest.mock import Mock
 
 from deploy import REPO, prepare_core, prepare_executor
 
@@ -115,6 +116,26 @@ class DeploymentTest(unittest.TestCase):
         config.write_text(config.read_text().replace("runner_count = 2", "runner_count = 0"))
         with self.assertRaisesRegex(ValueError, "runner_count"):
             module.load_settings(config)
+
+    def test_slurm_bootstrap_initializes_only_new_nodes_with_general_feature(self):
+        spec = importlib.util.spec_from_file_location("slurm_deploy", REPO / "SLURM/deploy.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        node = {"sockets": 1, "cores_per_socket": 8, "threads_per_core": 2, "memory_mb": 4096}
+        self.assertIn("Features=ci_general", module.node_arguments("new-device", node))
+        self.assertIn("Features=alpha,ci_general", module.node_arguments(
+            "new-device", {**node, "features": ["alpha", "ci_general"]}))
+        inventory = {"nodes": {"node-a": node, "node-b": {**node, "features": ["alpha"]}},
+                     "partitions": {}, "default_time": "04:00:00", "max_time": "1-00:00:00"}
+        deployment = module.SlurmDeployment(self.root / "slurm", 16817, inventory)
+        # Existing node-a has an active filter; bootstrap must not reset it
+        # while the submitter still owns the workflow token.
+        deployment.scontrol = Mock(side_effect=["NodeName=node-a AvailableFeatures=alpha ActiveFeatures=alpha\n",
+                                               "", ""])
+        deployment.bootstrap_nodes_and_partitions()
+        self.assertEqual([call.args[:2] for call in deployment.scontrol.call_args_list],
+                         [("show", "nodes"), ("create", "NodeName=node-b"), ("show", "partitions")])
+        self.assertIn("Features=alpha,ci_general", deployment.scontrol.call_args_list[1].args)
 
 
 if __name__ == "__main__":

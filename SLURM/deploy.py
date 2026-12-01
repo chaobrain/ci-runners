@@ -48,8 +48,10 @@ def node_arguments(name, node) -> list[str]:
     ]
     if node.get("address"):
         args.append(f"NodeAddr={node['address']}")
-    if node.get("features"):
-        args.append("Features=" + ",".join(node["features"]))
+    # Only creation uses this default; bootstrap must not reset a live node's
+    # workflow admission filter when the controller is refreshed.
+    features = list(dict.fromkeys([*node.get("features", []), "ci_general"]))
+    args.append("Features=" + ",".join(features))
     if node.get("cpu_spec_list"):
         args.append(f"CpuSpecList={node['cpu_spec_list']}")
     if node.get("mem_spec_limit_mb"):

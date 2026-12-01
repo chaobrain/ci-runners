@@ -15,12 +15,15 @@ from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
 from submitter import (
+    GENERAL_FEATURE,
+    NodeFeatures,
     Slurm,
     SlurmJob,
     Submitter,
     SubmitterConfig,
     executor_ssh_command,
     parse_slurm_job_allocation,
+    parse_slurm_node_features,
     prepare_repository_source,
     slurm_resource_args,
     submit_ci_task_list,
@@ -54,6 +57,23 @@ class SlurmAllocationTest(unittest.IsolatedAsyncioTestCase):
             slurm_resource_args(settings, resources)
         self.assertIn("--partition=chosen", slurm_resource_args(settings, {**resources, "partition": "chosen"}))
 
+    def test_admission_constraints_are_applied_to_every_task(self):
+        settings = config(Path("/tmp"))
+        resources = {"cpus": 16, "gpus": 0, "memory": "54G", "minutes": 720, "partition": "whole-cpu"}
+        self.assertIn("--constraint=ci_general", slurm_resource_args(settings, resources))
+        self.assertIn("--constraint=fast|large&ci_general", slurm_resource_args(
+            settings, {**resources, "constraint": "fast|large"}))
+        args = slurm_resource_args(settings, {**resources, "constraint": "fast&(large|remote)", "device": "example-gpu"})
+        self.assertEqual([arg for arg in args if arg.startswith("--constraint=")],
+                         ["--constraint=fast&(large|remote)&example-gpu"])
+        self.assertIn("--cpus-per-task=16", args)
+        self.assertIn("--partition=whole-cpu", args)
+        self.assertNotIn("--exclusive", args)
+        self.assertFalse(any(arg.startswith("--gres=") for arg in args))
+        for label in ("", None, "fast|remote", "ci_general"):
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                slurm_resource_args(settings, {**resources, "device": label})
+
     def test_parse_concrete_cpu_gpu_and_memory_allocations(self):
         resources = {"cpus": 4, "gpus": 2}
         self.assertEqual(parse_slurm_job_allocation(
@@ -71,7 +91,7 @@ class SlurmAllocationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await slurm.submit_slurm_external_job(resources, "wf", "task"), 42)
         command = slurm.run.await_args.args
         for arg in ("sbatch", "--external", "--parsable", "--nodes=1", "--cpus-per-task=2",
-                    "--gres=gpu:2", "--nodelist=node-a", "--partition=gpu"):
+                    "--gres=gpu:2", "--nodelist=node-a", "--partition=gpu", "--constraint=ci_general"):
             self.assertIn(arg, command)
         slurm.run.return_value = "42|RUNNING\n43|PENDING\n"
         self.assertEqual(await slurm.query_slurm_jobs({42}), {42: "RUNNING"})
@@ -86,6 +106,54 @@ class SlurmAllocationTest(unittest.IsolatedAsyncioTestCase):
             "-o", "BatchMode=yes", "runner@node",
         ])
         self.assertEqual(shlex.split(command[-1]), ["/tmp/executor space/executor/run.sh", "receive-source", "repo", "workflow-one"])
+
+
+class SlurmFeatureTest(unittest.IsolatedAsyncioTestCase):
+    def test_parse_features_keeps_active_and_available_distinct(self):
+        self.assertEqual(parse_slurm_node_features(
+            "NodeName=node-a CPUTot=16 AvailableFeatures=cpu,example-gpu ActiveFeatures=cpu State=IDLE\n"
+            "NodeName=node-b AvailableFeatures=(null) ActiveFeatures=(null) State=IDLE\n"
+        ), {"node-a": NodeFeatures(frozenset({"cpu", "example-gpu"}), frozenset({"cpu"})),
+            "node-b": NodeFeatures(frozenset(), frozenset())})
+
+    async def test_feature_updates_preserve_hardware_and_use_required_order(self):
+        slurm = Slurm(config(Path("/tmp")))
+        slurm.run = AsyncMock(return_value="")
+        current = NodeFeatures(frozenset({"cpu", "example-gpu", GENERAL_FEATURE}),
+                               frozenset({"cpu", GENERAL_FEATURE}))
+        await slurm.set_node_general("node-a", False, current)
+        self.assertEqual([call.args for call in slurm.run.await_args_list], [
+            ("scontrol", "update", "NodeName=node-a", "ActiveFeatures=cpu"),
+            ("scontrol", "update", "NodeName=node-a", "AvailableFeatures=cpu,example-gpu"),
+        ])
+        slurm.run.reset_mock()
+        closed = NodeFeatures(current.available - {GENERAL_FEATURE}, current.active - {GENERAL_FEATURE})
+        await slurm.set_node_general("node-a", True, closed)
+        self.assertEqual([call.args for call in slurm.run.await_args_list], [
+            ("scontrol", "update", "NodeName=node-a", "AvailableFeatures=ci_general,cpu,example-gpu"),
+            ("scontrol", "update", "NodeName=node-a", "ActiveFeatures=ci_general,cpu"),
+        ])
+        slurm.run.reset_mock()
+        await slurm.set_node_general("node-a", True, current)
+        self.assertEqual(slurm.run.await_count, 0)
+
+    async def test_node_features_require_a_report_for_each_managed_node(self):
+        slurm = Slurm(config(Path("/tmp")))
+        slurm.run = AsyncMock(return_value="NodeName=node-a AvailableFeatures=cpu\n")
+        with self.assertRaisesRegex(RuntimeError, "invalid Slurm node feature report"):
+            await slurm.read_node_features()
+        slurm.run.return_value = ""
+        with self.assertRaisesRegex(RuntimeError, "not registered CI nodes"):
+            await slurm.read_node_features()
+
+    async def test_restore_reads_only_the_target_node(self):
+        slurm = Slurm(replace(config(Path("/tmp")), executor_names=frozenset({"node-a", "node-b"})))
+        slurm.run = AsyncMock(side_effect=[
+            "NodeName=node-a AvailableFeatures=cpu ActiveFeatures=cpu\n", "", "",
+        ])
+        # An unrelated missing node should not prevent release of this node.
+        await slurm.set_node_general("node-a", True)
+        self.assertEqual(slurm.run.await_args_list[0].args, ("scontrol", "show", "nodes", "node-a", "-o"))
 
 
 class SubmitterClientTest(unittest.TestCase):
@@ -211,6 +279,232 @@ class WorkflowSourceTest(unittest.TestCase):
                     prepare_repository_source(checkout, destination)
             self.assertFalse(destination.exists())
             self.assertEqual(list(destination.parent.iterdir()), [])
+
+
+class DeviceFilterSlurm:
+    """Fake static node features, recording admission and sbatch transitions."""
+    def __init__(self):
+        self.nodes = {
+            "node-a": NodeFeatures(frozenset({"example-gpu", "alpha", GENERAL_FEATURE}),
+                                   frozenset({"example-gpu", "alpha", GENERAL_FEATURE})),
+            "node-b": NodeFeatures(frozenset({"example-gpu", "beta", GENERAL_FEATURE}),
+                                   frozenset({"example-gpu", "beta", GENERAL_FEATURE})),
+            "node-c": NodeFeatures(frozenset({"other-gpu", GENERAL_FEATURE}),
+                                   frozenset({"other-gpu", GENERAL_FEATURE})),
+        }
+        self.reads = 0
+        self.events = []
+        self.fail_remove = None
+        self.fail_restore = None
+        self.submit_failure = False
+        self.next_job_id = 1
+
+    async def read_node_features(self):
+        self.reads += 1
+        return self.nodes.copy()
+
+    async def set_node_general(self, node, enabled, current=None):
+        self.events.append((node, enabled))
+        # Yield to expose concurrent first/last-token races in the tests.
+        await asyncio.sleep(0)
+        existing = self.nodes[node]
+        if enabled and self.fail_restore == node:
+            raise RuntimeError("feature restore failure")
+        if not enabled and self.fail_remove == node:
+            self.nodes[node] = NodeFeatures(existing.available, existing.active - {GENERAL_FEATURE})
+            raise RuntimeError("feature removal failure after active update")
+        self.nodes[node] = NodeFeatures(existing.available | {GENERAL_FEATURE} if enabled else existing.available - {GENERAL_FEATURE},
+                                        existing.active | {GENERAL_FEATURE} if enabled else existing.active - {GENERAL_FEATURE})
+
+    async def submit_slurm_external_job(self, resources, workflow_id, task_id):
+        self.events.append(("sbatch", workflow_id, task_id))
+        if self.submit_failure:
+            raise RuntimeError("submission interrupted")
+        job_id = self.next_job_id
+        self.next_job_id += 1
+        return job_id
+
+    async def release_slurm_job(self, job_id):
+        self.events.append(("scancel", job_id))
+
+
+class WorkflowDeviceFilterTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        checkout = root / "checkout"
+        checkout.mkdir()
+        (checkout / "file").touch()
+        self.slurm = DeviceFilterSlurm()
+        self.submitter = Submitter(replace(config(root), executor_names=frozenset(self.slurm.nodes)), self.slurm)
+        self.tasks = [{"task_id": "test", "command": ["true"],
+                       "resources": {"cpus": 1, "gpus": 0, "memory": "1G", "minutes": 5}}]
+        self.context = {"repository_name": "repo", "workflow_name": "CI",
+                        "workflow_started_at": "20261127-120000", "ci_checkout_dir": str(checkout)}
+
+    async def enqueue(self, labels=None):
+        context = dict(self.context)
+        if labels is not None:
+            context["device_filter"] = labels
+        return await self.submitter.enqueue_ci_task_list(self.tasks, context, MemoryWriter())
+
+    async def wait_background(self):
+        while self.submitter.background_tasks:
+            await asyncio.gather(*self.submitter.background_tasks)
+
+    def is_general(self, node):
+        features = self.slurm.nodes[node]
+        return GENERAL_FEATURE in features.available and GENERAL_FEATURE in features.active
+
+    async def test_overlapping_filters_release_only_the_last_concrete_node_token(self):
+        first = await self.enqueue(["example-gpu"])
+        second = await self.enqueue(["beta", "beta"])
+        third = await self.enqueue(["other-gpu"])
+        ordinary = await self.enqueue()
+        await self.submitter.acquire_device_filter(first)
+        await self.submitter.acquire_device_filter(second)
+        await self.submitter.acquire_device_filter(third)
+        reads = self.slurm.reads
+        await self.submitter.acquire_device_filter(ordinary)
+        await self.submitter.release_device_filter(ordinary)
+        self.assertEqual(self.slurm.reads, reads)
+        self.assertEqual(self.slurm.events, [("node-a", False), ("node-b", False), ("node-c", False)])
+        self.assertEqual(self.submitter.device_filter_tokens, {
+            "node-a": {first.workflow_id}, "node-b": {first.workflow_id, second.workflow_id},
+            "node-c": {third.workflow_id},
+        })
+        await self.submitter.release_device_filter(first)
+        self.assertTrue(self.is_general("node-a"))
+        self.assertFalse(self.is_general("node-b"))
+        self.assertFalse(self.is_general("node-c"))
+        await self.submitter.release_device_filter(second)
+        self.assertTrue(self.is_general("node-b"))
+        self.assertFalse(self.is_general("node-c"))
+        await self.submitter.release_device_filter(third)
+        self.assertTrue(all(self.is_general(node) for node in self.slurm.nodes))
+        self.assertEqual(self.submitter.device_filter_tokens, {})
+        self.assertEqual(self.slurm.events[-3:], [("node-a", True), ("node-b", True), ("node-c", True)])
+
+    async def test_concurrent_workflows_toggle_each_feature_once(self):
+        first, second = await self.enqueue(["alpha"]), await self.enqueue(["alpha"])
+        await asyncio.gather(self.submitter.acquire_device_filter(first), self.submitter.acquire_device_filter(second))
+        self.assertEqual(self.slurm.events, [("node-a", False)])
+        self.assertEqual(self.submitter.device_filter_tokens["node-a"], {first.workflow_id, second.workflow_id})
+        await asyncio.gather(self.submitter.release_device_filter(first), self.submitter.release_device_filter(second))
+        self.assertEqual(self.slurm.events[-1], ("node-a", True))
+        self.assertEqual(len(self.slurm.events), 2)
+
+    async def test_filter_does_not_require_matching_task_labels(self):
+        # The ordinary task list deliberately contains no device selectors.
+        workflow = await self.enqueue(["alpha"])
+        self.assertNotIn("device", workflow.ci_task_list[0]["resources"])
+        await self.submitter.acquire_device_filter(workflow)
+        self.assertFalse(self.is_general("node-a"))
+        await self.submitter.release_device_filter(workflow)
+        self.assertTrue(self.is_general("node-a"))
+        unmatched = await self.enqueue(["unconfigured-feature"])
+        self.slurm.events.clear()
+        await self.submitter.acquire_device_filter(unmatched)
+        await self.submitter.release_device_filter(unmatched)
+        self.assertFalse(self.slurm.events)
+        for invalid in ("alpha", [1], ["alpha|beta"], ["ci_general"]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                await self.enqueue(invalid)
+
+    async def test_partial_acquire_rolls_back_without_releasing_another_workflow(self):
+        holder = await self.enqueue(["alpha"])
+        await self.submitter.acquire_device_filter(holder)
+        self.slurm.fail_remove = "node-c"
+        failing = await self.enqueue(["example-gpu", "other-gpu"])
+        with self.assertRaisesRegex(RuntimeError, "feature removal failure"):
+            await self.submitter.acquire_device_filter(failing)
+        self.assertFalse(self.is_general("node-a"))
+        self.assertTrue(self.is_general("node-b"))
+        self.assertTrue(self.is_general("node-c"))
+        self.assertEqual(self.submitter.device_filter_tokens, {"node-a": {holder.workflow_id}})
+        self.assertFalse(failing.device_filter_nodes)
+        self.assertFalse(self.submitter.device_filter_restore_pending)
+
+    async def test_acquire_precedes_sbatch_and_finalize_restores_before_result(self):
+        workflow = await self.enqueue(["alpha"])
+        workflow.workflow_phase = "EXECUTING"
+        await self.submitter.prepare_and_submit_workflow(workflow)
+        self.assertEqual(self.slurm.events[:2], [("node-a", False), ("sbatch", workflow.workflow_id, "test")])
+        self.assertFalse(self.is_general("node-a"))
+        job = self.submitter.slurm_jobs_by_id[workflow.slurm_job_ids[0]]
+        await self.submitter.record_executor_job_done(job, 0)
+        await self.wait_background()
+        self.assertEqual(self.slurm.events[-1], ("node-a", True))
+        self.assertTrue(self.is_general("node-a"))
+        self.assertEqual(workflow.ci_return_stream.messages[-1]["type"], "result")
+        self.assertTrue(workflow.ci_return_stream.messages[-1]["success"])
+
+    async def test_cancellation_and_submission_failure_release_tokens(self):
+        queued = await self.enqueue(["alpha"])
+        await self.submitter.cancel_ci_workflow(queued, "cancel before execution", kind="cancelled")
+        await self.wait_background()
+        self.assertFalse(self.slurm.events)
+
+        workflow = await self.enqueue(["alpha"])
+        workflow.workflow_phase = "EXECUTING"
+        await self.submitter.prepare_and_submit_workflow(workflow)
+        await self.submitter.cancel_ci_workflow(workflow, "cancel after submission", kind="cancelled")
+        await self.wait_background()
+        self.assertTrue(self.is_general("node-a"))
+        self.assertFalse(workflow.ci_return_stream.messages[-1]["success"])
+        self.assertEqual(self.submitter.device_filter_tokens, {})
+
+        failed = await self.enqueue(["alpha"])
+        failed.workflow_phase = "EXECUTING"
+        self.slurm.submit_failure = True
+        await self.submitter.prepare_and_submit_workflow(failed)
+        await self.wait_background()
+        self.assertTrue(self.is_general("node-a"))
+        self.assertFalse(failed.ci_return_stream.messages[-1]["success"])
+        self.assertEqual(self.submitter.device_filter_tokens, {})
+
+    async def test_restoration_failure_marks_result_failed_and_is_retried(self):
+        workflow = await self.enqueue(["alpha"])
+        workflow.workflow_phase = "EXECUTING"
+        await self.submitter.prepare_and_submit_workflow(workflow)
+        self.slurm.fail_restore = "node-a"
+        job = self.submitter.slurm_jobs_by_id[workflow.slurm_job_ids[0]]
+        await self.submitter.record_executor_job_done(job, 0)
+        await self.wait_background()
+        result = workflow.ci_return_stream.messages[-1]
+        self.assertFalse(result["success"])
+        self.assertIn("could not restore device admission", result["errors"][0])
+        self.assertEqual(self.slurm.events[-2:], [("node-a", True), ("node-a", True)])
+        self.assertEqual(self.submitter.device_filter_restore_pending, {"node-a"})
+        self.slurm.fail_restore = None
+        other = await self.enqueue(["beta"])
+        await self.submitter.acquire_device_filter(other)
+        await self.submitter.retry_device_admission_restorations()
+        self.assertTrue(self.is_general("node-a"))
+        self.assertFalse(self.is_general("node-b"))
+        self.assertFalse(self.submitter.device_filter_restore_pending)
+        # Shutdown restores active tokens even when the originating workflow
+        # cannot finish, and cleans up interrupted transitions.
+        await self.slurm.set_node_general("node-c", False)
+        self.submitter.device_filter_restore_pending.add("node-c")
+        await self.submitter.cleanup_device_admission()
+        self.assertTrue(all(self.is_general(node) for node in self.slurm.nodes))
+        self.assertFalse(self.submitter.device_filter_restore_pending)
+        self.assertFalse(self.submitter.device_filter_tokens)
+        self.assertFalse(other.device_filter_nodes)
+
+    async def test_startup_restores_features_before_opening_the_socket(self):
+        await self.slurm.set_node_general("node-a", False)
+
+        async def listen(*args, **kwargs):
+            self.assertTrue(all(self.is_general(node) for node in self.slurm.nodes))
+            raise RuntimeError("stop before listening")
+
+        with patch("submitter.asyncio.start_unix_server", side_effect=listen):
+            with self.assertRaisesRegex(RuntimeError, "stop before listening"):
+                await self.submitter.serve_submitter()
+        self.assertEqual(self.submitter.device_filter_tokens, {})
 
 
 class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):

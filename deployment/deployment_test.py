@@ -1,5 +1,6 @@
 """Exercise the unified deployment entry without connecting to a cluster."""
 import importlib.util
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -23,9 +24,9 @@ class DeploymentTest(unittest.TestCase):
             shutil.copy2(REPO / f"templates/{name}.toml.example", self.config / f"{name}.toml")
         shutil.copy2(REPO / "templates/executor.toml.example", self.config / "nodes/node-a.toml")
 
-    def run_deploy(self, *args):
+    def run_deploy(self, *args, env=None, check=True):
         return subprocess.run([sys.executable, str(REPO / "deployment/deploy.py"), *map(str, args)],
-                              check=True, capture_output=True, text=True)
+                              check=check, capture_output=True, text=True, env=env)
 
     def test_executor_accepts_new_node_name_and_preserves_runtime_state(self):
         node = "new-device"
@@ -62,6 +63,62 @@ class DeploymentTest(unittest.TestCase):
             self.assertTrue((environment / ".venv").is_dir())
             self.assertTrue((environment / "pip.lock").is_file())
             self.assertTrue((environment / ".venv-ready").is_file())
+
+    def test_gpu_occupancy_monitor_deployment_overrides_and_persists_per_node(self):
+        root = self.root / "executor"
+        args = ("executor", "--node", "node-a", "--root", root, "--python", sys.executable,
+                "--config-dir", self.config)
+        config_path = root / "executor/executor.toml"
+        env = {key: value for key, value in os.environ.items() if key != "CI_GPU_OCCUPANCY_MONITOR"}
+
+        def assert_monitor_setting(enabled):
+            with config_path.open("rb") as stream:
+                self.assertIs(tomllib.load(stream)["gpu_occupancy_monitor"], enabled)
+
+        self.run_deploy(*args, env=env)
+        assert_monitor_setting(True)
+        self.run_deploy(*args, env={**env, "CI_GPU_OCCUPANCY_MONITOR": "0"})
+        assert_monitor_setting(False)
+        self.run_deploy(*args, env=env)
+        assert_monitor_setting(False)
+
+        # An opt-out on one node must not become the default on a new node.
+        other_root = self.root / "other-executor"
+        node_template = (self.config / "nodes/node-a.toml").read_text()
+        (self.config / "nodes/node-b.toml").write_text(node_template.replace('"node-a"', '"node-b"'))
+        self.run_deploy("executor", "--node", "node-b", "--root", other_root, "--python", sys.executable,
+                        "--config-dir", self.config, env=env)
+        with (other_root / "executor/executor.toml").open("rb") as stream:
+            self.assertIs(tomllib.load(stream)["gpu_occupancy_monitor"], True)
+        assert_monitor_setting(False)
+        self.run_deploy(*args, env={**env, "CI_GPU_OCCUPANCY_MONITOR": "1"})
+        assert_monitor_setting(True)
+
+    def test_gpu_occupancy_monitor_invalid_override_is_rejected_before_installation(self):
+        root = self.root / "executor"
+        args = ("executor", "--node", "node-a", "--root", root, "--python", sys.executable,
+                "--config-dir", self.config)
+        for value in ("", "false", "true", "2", " 0"):
+            with self.subTest(value=value):
+                result = self.run_deploy(*args, env={**os.environ, "CI_GPU_OCCUPANCY_MONITOR": value}, check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("CI_GPU_OCCUPANCY_MONITOR must be 0 or 1", result.stderr)
+                self.assertFalse(root.exists())
+
+    def test_gpu_occupancy_monitor_invalid_saved_setting_is_rejected_before_installation(self):
+        root = self.root / "executor"
+        config_path = root / "executor/executor.toml"
+        config_path.parent.mkdir(parents=True)
+        config_path.write_text('executor_name = "node-a"\ngpu_occupancy_monitor = 0\n')
+        original_config = config_path.read_bytes()
+        env = {key: value for key, value in os.environ.items() if key != "CI_GPU_OCCUPANCY_MONITOR"}
+        result = self.run_deploy("executor", "--node", "node-a", "--root", root, "--python", sys.executable,
+                                 "--config-dir", self.config, env=env, check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("gpu_occupancy_monitor must be a boolean", result.stderr)
+        self.assertEqual(config_path.read_bytes(), original_config)
+        self.assertFalse((root / "source").exists())
+        self.assertFalse((root / "ci_task").exists())
 
     def test_executor_rejects_missing_gpu_monitor_before_installation(self):
         bundle = self.root / "bundle"

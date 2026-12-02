@@ -157,6 +157,24 @@ class ExecutorTests(unittest.TestCase):
             {"cpu_ids": [0, 1], "gpu_ids": [0], "memory": 64}, config,
         ), {"os_cpu_ids": [0, 8, 2], "cuda_device_ids": [1], "memory_limit": 64})
 
+    def test_gpu_monitor_config_defaults_enabled_and_validates_boolean(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "executor.toml"
+            runtime = (f'executor_name="node"\nexecutor_root_dir={json.dumps(directory)}\n'
+                       f'base_python_path={json.dumps(sys.executable)}\n')
+            tables = "[slurm_cpu_to_os_cpu]\n[slurm_gpu_to_cuda_device]\n0 = 1\n"
+            self.assertIs(self.config(Path(directory)).gpu_occupancy_monitor, True)
+            for setting, expected in (("", True), ("gpu_occupancy_monitor = true\n", True),
+                                      ("gpu_occupancy_monitor = false\n", False)):
+                with self.subTest(setting=setting):
+                    path.write_text(runtime + setting + tables)
+                    self.assertIs(executor.load_executor_config(path).gpu_occupancy_monitor, expected)
+            for value in ('"false"', "0", "1"):
+                with self.subTest(value=value):
+                    path.write_text(runtime + f"gpu_occupancy_monitor = {value}\n" + tables)
+                    with self.assertRaisesRegex(ValueError, "gpu_occupancy_monitor must be a boolean"):
+                        executor.load_executor_config(path)
+
     def test_gpu_monitor_reports_immediately_then_every_three_seconds(self):
         async def exercise():
             device = executor.Executor(self.config(Path("/tmp/ci")))
@@ -187,32 +205,58 @@ class ExecutorTests(unittest.TestCase):
             self.assertEqual([call.args[0] for call in sleep.await_args_list], [2.75, 2.75])
         asyncio.run(exercise())
 
+    def test_disabled_gpu_monitor_reports_without_probing_or_classifying_processes(self):
+        async def exercise():
+            config = replace(self.config(Path("/tmp/ci")), gpu_occupancy_monitor=False)
+            device = executor.Executor(config)
+            message = assigned_job(1, "workflow", "repo")
+            message["allocation"]["gpu_ids"] = [0]
+            device.accept_assigned_job(message)
+            device.executor_jobs_by_slurm_id[1].job_worker_process = SimpleNamespace(pid=101)
+            device.send_to_submitter = AsyncMock()
+            with patch.object(executor, "check_gpu_occupancy") as probe, \
+                    patch.object(executor, "job_scope_name") as scope, \
+                    patch.object(executor, "monotonic", side_effect=[0.0, 0.0, 3.0, 3.0]), \
+                    patch.object(executor.asyncio, "sleep", new=AsyncMock(
+                        side_effect=[None, asyncio.CancelledError()])) as sleep:
+                with self.assertRaises(asyncio.CancelledError):
+                    await device.report_gpu_occupancy()
+            probe.assert_not_called()
+            scope.assert_not_called()
+            self.assertEqual([call.args[0] for call in device.send_to_submitter.await_args_list], [
+                {"type": "gpu_status", "gpus": {"0": "disabled", "1": "disabled"}},
+                {"type": "gpu_status", "gpus": {"0": "disabled", "1": "disabled"}},
+            ])
+            self.assertEqual([call.args[0] for call in sleep.await_args_list], [3.0, 3.0])
+        asyncio.run(exercise())
+
     def test_gpu_monitor_startup_keeps_ready_message_and_skips_cpu_nodes(self):
         async def idle():
             await asyncio.Future()
 
-        async def exercise(root, gpu_enabled):
-            config = self.config(root)
-            if not gpu_enabled:
+        async def exercise(root, has_gpu, monitor_enabled):
+            config = replace(self.config(root), gpu_occupancy_monitor=monitor_enabled)
+            if not has_gpu:
                 config = replace(config, slurm_gpu_to_cuda_device={})
             device = executor.Executor(config)
             device.controller_input_transport = Mock()
             device.open_controller_channel = AsyncMock()
             device.send_to_submitter = AsyncMock()
-            device.receive_submitter_messages = AsyncMock(side_effect=idle if gpu_enabled else None)
+            device.receive_submitter_messages = AsyncMock(side_effect=idle if has_gpu else None)
             device.prepare_queued_jobs = AsyncMock(side_effect=idle)
             device.report_executor_progress = AsyncMock(side_effect=idle)
             device.finish_queued_workflows = AsyncMock(side_effect=idle)
             device.report_gpu_occupancy = AsyncMock()
             await asyncio.wait_for(device.run_executor(), 2)
             device.send_to_submitter.assert_awaited_once_with({"type": "ready", "executor_name": "node"})
-            self.assertEqual(device.report_gpu_occupancy.await_count, int(gpu_enabled))
+            self.assertEqual(device.report_gpu_occupancy.await_count, int(has_gpu))
             device.controller_input_transport.close.assert_called_once()
 
         with tempfile.TemporaryDirectory() as directory:
-            for gpu_enabled in (False, True):
-                with self.subTest(gpu_enabled=gpu_enabled):
-                    asyncio.run(exercise(Path(directory), gpu_enabled))
+            for has_gpu in (False, True):
+                for monitor_enabled in (False, True):
+                    with self.subTest(has_gpu=has_gpu, monitor_enabled=monitor_enabled):
+                        asyncio.run(exercise(Path(directory), has_gpu, monitor_enabled))
 
     def test_workflow_environment_paths(self):
         with tempfile.TemporaryDirectory() as directory:

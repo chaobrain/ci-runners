@@ -33,6 +33,7 @@ class ExecutorConfig:
     slurm_cpu_to_os_cpu: dict
     slurm_gpu_to_cuda_device: dict
     local_resource_groups: dict | list
+    gpu_occupancy_monitor: bool = True
 
 
 @dataclass(frozen=True)
@@ -120,6 +121,9 @@ class DeviceWorkflow:
 def load_executor_config(path):
     with Path(path).open("rb") as stream:
         settings = tomllib.load(stream)
+    gpu_occupancy_monitor = settings.get("gpu_occupancy_monitor", True)
+    if not isinstance(gpu_occupancy_monitor, bool):
+        raise ValueError("gpu_occupancy_monitor must be a boolean")
     return ExecutorConfig(
         executor_name=settings["executor_name"],
         executor_root_dir=Path(settings["executor_root_dir"]).expanduser().absolute(),
@@ -127,6 +131,7 @@ def load_executor_config(path):
         slurm_cpu_to_os_cpu={int(key): value for key, value in settings["slurm_cpu_to_os_cpu"].items()},
         slurm_gpu_to_cuda_device={int(key): value for key, value in settings["slurm_gpu_to_cuda_device"].items()},
         local_resource_groups=settings.get("local_resource_groups", {}),
+        gpu_occupancy_monitor=gpu_occupancy_monitor,
     )
 
 
@@ -504,18 +509,22 @@ class Executor:
         mapping = self.config.slurm_gpu_to_cuda_device
         while True:
             started = monotonic()
-            # Snapshot live allocations before probing off the event loop.
-            active_scopes = {
-                job_scope_name(job.slurm_job_id, job.job_worker_process.pid):
-                    frozenset(job.slurm_allocation["gpu_ids"])
-                for job in self.executor_jobs_by_slurm_id.values()
-                if job.execution_exit_code is None and job.job_worker_process is not None
-            }
-            try:
-                states = await asyncio.to_thread(check_gpu_occupancy, mapping, active_scopes)
-            except Exception:
-                # An unexpected local probe failure must not stop CI execution.
-                states = {str(index): "unknown" for index in mapping}
+            if not self.config.gpu_occupancy_monitor:
+                # Keep the heartbeat without querying this node's devices.
+                states = {str(index): "disabled" for index in mapping}
+            else:
+                # Snapshot live allocations before probing off the event loop.
+                active_scopes = {
+                    job_scope_name(job.slurm_job_id, job.job_worker_process.pid):
+                        frozenset(job.slurm_allocation["gpu_ids"])
+                    for job in self.executor_jobs_by_slurm_id.values()
+                    if job.execution_exit_code is None and job.job_worker_process is not None
+                }
+                try:
+                    states = await asyncio.to_thread(check_gpu_occupancy, mapping, active_scopes)
+                except Exception:
+                    # An unexpected local probe failure must not stop CI execution.
+                    states = {str(index): "unknown" for index in mapping}
             await self.send_to_submitter({"type": "gpu_status", "gpus": states})
             await asyncio.sleep(max(0.0, GPU_STATUS_INTERVAL - (monotonic() - started)))
 

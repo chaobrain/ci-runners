@@ -790,7 +790,9 @@ class Submitter:
         states = {}
         for index in indices:
             state = raw.get(str(index))
-            states[index] = state if isinstance(state, str) and state in ("free", "busy", "unknown") else "unknown"
+            states[index] = state if isinstance(state, str) and state in (
+                "free", "busy", "unknown", "disabled",
+            ) else "unknown"
         now = time.monotonic()
         previous = self.gpu_status.get(node)
         self.gpu_status[node] = (now, states)
@@ -802,12 +804,14 @@ class Submitter:
         if self.gpu_indices.get(node):
             self.gpu_status_changed.set()
 
-    def gpu_is_free(self, node: str, index: int) -> bool:
+    def gpu_is_unblocked(self, node: str, index: int) -> bool:
+        # An opted-out executor still needs to report a fresh heartbeat. Its
+        # disabled state releases only our occupancy drain, not native drains.
         record = self.gpu_status.get(node)
         return bool(
             node in self.executor_channels_by_name and record is not None
             and time.monotonic() - record[0] < GPU_STATUS_TTL
-            and record[1].get(index) == "free"
+            and record[1].get(index) in ("free", "disabled")
         )
 
     async def reconcile_gpu_occupancy(self, *, strict: bool = False) -> None:
@@ -819,7 +823,7 @@ class Submitter:
         for node, indices in self.gpu_indices.items():
             for index in sorted(indices):
                 key = (node, index)
-                wanted = not self.gpu_is_free(node, index)
+                wanted = not self.gpu_is_unblocked(node, index)
                 if (wanted and key not in drained) or (not wanted and drained.get(key) == GPU_DRAIN_REASON):
                     try:
                         await self.slurm.set_gpu_drained(node, index, wanted)

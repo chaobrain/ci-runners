@@ -326,31 +326,59 @@ class SubmitterGpuOccupancyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.slurm.updates, [("node-a", 0, True)])
         self.assertEqual(self.submitter.gpu_status["node-a"][1], dict.fromkeys(range(4), "unknown"))
 
+    async def test_disabled_report_releases_only_owned_drains_and_does_not_fake_free(self):
+        self.slurm.drained[("node-a", 2)] = "hardware"
+        await self.submitter.initialize_gpu_occupancy()
+        self.slurm.updates.clear()
+        disabled = dict.fromkeys(map(str, range(4)), "disabled")
+        await self.report(disabled)
+        self.assertEqual(self.submitter.gpu_status["node-a"][1], dict.fromkeys(range(4), "disabled"))
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.slurm.updates, [("node-a", 0, False), ("node-a", 3, False)])
+        self.assertEqual(self.slurm.drained, {("node-a", 1): "manual", ("node-a", 2): "hardware"})
+        self.slurm.updates.clear()
+        await self.report(disabled)
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.slurm.updates, [])
+        # An opt-out must be explicit for each index; omitted resources still
+        # fail closed and a later enabled monitor can drain busy GPUs again.
+        await self.report({"0": "disabled"})
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.slurm.updates, [("node-a", 3, True)])
+        self.slurm.updates.clear()
+        await self.report({"0": "busy", "1": "free", "2": "free", "3": "free"})
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.slurm.updates, [("node-a", 0, True), ("node-a", 3, False)])
+        self.assertEqual(self.slurm.drained[("node-a", 1)], "manual")
+        self.assertEqual(self.slurm.drained[("node-a", 2)], "hardware")
+
     async def test_stale_report_and_disconnection_drain_again_until_fresh_state(self):
         self.assertEqual(GPU_STATUS_TTL, 9.0)
         await self.submitter.initialize_gpu_occupancy()
-        free = dict.fromkeys(map(str, range(4)), "free")
-        await self.report(free)
-        await self.submitter.reconcile_gpu_occupancy()
-        self.slurm.updates.clear()
-        timestamp, states = self.submitter.gpu_status["node-a"]
-        self.submitter.gpu_status["node-a"] = (timestamp - GPU_STATUS_TTL, states)
-        await self.submitter.reconcile_gpu_occupancy()
-        self.assertEqual(self.slurm.updates, [
-            ("node-a", 0, True), ("node-a", 2, True), ("node-a", 3, True),
-        ])
-        await self.report(free)
-        await self.submitter.reconcile_gpu_occupancy()
-        self.slurm.updates.clear()
-        reader = asyncio.StreamReader()
-        reader.feed_eof()
-        self.submitter.executor_channels_by_name.clear()
-        await self.submitter.accept_executor_channel("node-a", reader, MemoryWriter())
-        self.assertNotIn("node-a", self.submitter.gpu_status)
-        await self.submitter.reconcile_gpu_occupancy()
-        self.assertEqual(self.slurm.updates, [
-            ("node-a", 0, True), ("node-a", 2, True), ("node-a", 3, True),
-        ])
+        for state in ("free", "disabled"):
+            with self.subTest(state=state):
+                report = dict.fromkeys(map(str, range(4)), state)
+                await self.report(report)
+                await self.submitter.reconcile_gpu_occupancy()
+                self.slurm.updates.clear()
+                timestamp, states = self.submitter.gpu_status["node-a"]
+                self.submitter.gpu_status["node-a"] = (timestamp - GPU_STATUS_TTL, states)
+                await self.submitter.reconcile_gpu_occupancy()
+                self.assertEqual(self.slurm.updates, [
+                    ("node-a", 0, True), ("node-a", 2, True), ("node-a", 3, True),
+                ])
+                await self.report(report)
+                await self.submitter.reconcile_gpu_occupancy()
+                self.slurm.updates.clear()
+                reader = asyncio.StreamReader()
+                reader.feed_eof()
+                self.submitter.executor_channels_by_name.clear()
+                await self.submitter.accept_executor_channel("node-a", reader, MemoryWriter())
+                self.assertNotIn("node-a", self.submitter.gpu_status)
+                await self.submitter.reconcile_gpu_occupancy()
+                self.assertEqual(self.slurm.updates, [
+                    ("node-a", 0, True), ("node-a", 2, True), ("node-a", 3, True),
+                ])
 
     async def test_failed_updates_are_retried_from_actual_native_state(self):
         await self.submitter.initialize_gpu_occupancy()

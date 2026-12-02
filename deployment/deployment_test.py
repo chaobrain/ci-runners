@@ -208,6 +208,25 @@ class DeploymentTest(unittest.TestCase):
                          [("show", "nodes"), ("create", "NodeName=node-b"), ("show", "partitions")])
         self.assertIn("Features=alpha,ci_general", deployment.scontrol.call_args_list[1].args)
 
+    def test_slurm_partition_priority_and_exclusivity(self):
+        spec = importlib.util.spec_from_file_location("slurm_deploy", REPO / "SLURM/deploy.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        inventory = module.load_inventory(self.config / "inventory.toml")
+        pool = module.partition_arguments("pool", inventory["partitions"]["pool"], inventory)
+        self.assertIn("PriorityTier=2", pool)
+        self.assertIn("Exclusive=NODE", pool)
+        ordinary = module.partition_arguments("cpu", inventory["partitions"]["cpu"], inventory)
+        self.assertNotIn("PriorityTier=2", ordinary)
+        self.assertNotIn("Exclusive=NODE", ordinary)
+        path = self.config / "inventory.toml"
+        original = path.read_text()
+        for old, invalid, message in (("priority_tier = 2", "priority_tier = true", "priority_tier"),
+                                      ('exclusive = "NODE"', 'exclusive = "anything"', "exclusive")):
+            path.write_text(original.replace(old, invalid))
+            with self.assertRaisesRegex(ValueError, message):
+                module.load_inventory(path)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -28,3 +28,11 @@ python3 deploy.py --prefix /path/to/slurm run
 `run` 前台管理认证服务及控制器。启动后动态登记 External 节点与分区，按 Ctrl-C 或 SIGTERM 停止。提交器运行前可加载 `deploy.py --prefix /path/to/slurm env` 输出的 `SLURM_CONF` 与私有 sack socket 环境。认证密钥位于运行前缀，由控制器本地生成且不纳入 Git。
 
 默认分区由提交器配置决定；Slurm 只负责资源分配，各节点实际 CPU/GPU 映射和 worker 执行由执行器负责。
+
+## 专用独占分区
+
+使用 inventory 的可选 `priority_tier`（默认 1）和 `exclusive = "NODE"`
+配置高优先级整节点分区。分区可以与普通分区引用相同物理节点，仍按
+同一个 Slurm 资源池分配，不另开调度器。高优先级只影响等待任务顺序，
+不启用抢占。整节点独占任务可使用 `memory = "0"` 申请节点全部可调度内存。
+实际节点名单、CPU/GPU 和内存数保持在本地 inventory 中。

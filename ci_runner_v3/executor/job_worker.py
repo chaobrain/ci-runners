@@ -16,6 +16,10 @@ from ci_pytest_progress import PytestProgress, read_job_pytest_events
 PROGRESS_INTERVAL = 5
 
 
+class ScopeCleanupError(RuntimeError):
+    """The executor must not release an exclusive allocation without confirmation."""
+
+
 def read_job_spec_from_parent():
     return json.load(sys.stdin)
 
@@ -94,15 +98,20 @@ def start_job_test_process(job_spec, command, environment, console_log):
     )
 
 
-def stop_job_test_process(process, scope_name):
+def stop_job_test_process(process, scope_name, *, exclusive=False):
     # The real test descendants run inside this user scope, not just in the
     # worker's process. Stop both the scope and the launching process group.
     try:
         subprocess.run(["systemctl", "--user", "stop", scope_name], stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, check=False, timeout=10)
     except subprocess.TimeoutExpired:
+        kill_kwargs = {"timeout": 5} if exclusive else {}
         subprocess.run(["systemctl", "--user", "kill", "--signal=KILL", scope_name],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, **kill_kwargs)
+    if exclusive and process.poll() is not None:
+        # The scope stop already reaped the launcher. Do not signal a now
+        # unowned process-group number; the scope is verified separately.
+        return
     try:
         os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -114,7 +123,41 @@ def stop_job_test_process(process, scope_name):
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        process.wait()
+        if exclusive:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired as error:
+                raise ScopeCleanupError(f"Launcher for {scope_name} did not stop") from error
+        else:
+            process.wait()
+
+
+def confirm_scope_stopped(scope_name):
+    """Stop an exclusive unit, including background descendants, and verify it is dead.
+
+    An already exited/garbage-collected unit is fine, but an inaccessible user
+    systemd instance (or any other ambiguous state) is not proof of cleanup.
+    """
+    try:
+        stop = ["systemctl", "--user", "stop", scope_name]
+        try:
+            subprocess.run(stop, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=10)
+        except subprocess.TimeoutExpired:
+            subprocess.run(["systemctl", "--user", "kill", "--signal=KILL", scope_name],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=5)
+            subprocess.run(stop, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=5)
+        result = subprocess.run(["systemctl", "--user", "show", scope_name,
+                                 "--property=LoadState", "--property=ActiveState", "--property=SubState"],
+                                capture_output=True, check=False, text=True, timeout=5)
+        properties = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        if properties.get("ActiveState") == "inactive" and properties.get("SubState") == "dead" and (
+            result.returncode == 0 and properties.get("LoadState") == "loaded"
+            or properties.get("LoadState") == "not-found"
+        ):
+            return
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ScopeCleanupError(f"Could not confirm stopped scope {scope_name}: {error}") from error
+    raise ScopeCleanupError(f"Could not confirm stopped scope {scope_name}: {result.stdout.strip()}")
 
 
 def send_job_progress_to_parent(progress):
@@ -132,15 +175,20 @@ def normalize_exit_code(exit_code):
     return 128 - exit_code if exit_code < 0 else exit_code
 
 
-def monitor_job_test_process(process, scope_name, event_file, cancelled):
+def monitor_job_test_process(process, scope_name, event_file, cancelled, deadline_epoch=None):
     progress = PytestProgress()
     offset = 0
     started = time.monotonic()
     next_report = started + PROGRESS_INTERVAL
+    timed_out = False
     send_job_progress_to_parent(progress.summary(0.0))
     while process.poll() is None:
         if cancelled.is_set():
-            stop_job_test_process(process, scope_name)
+            stop_job_test_process(process, scope_name, exclusive=deadline_epoch is not None)
+            break
+        if deadline_epoch is not None and time.time() >= deadline_epoch:
+            timed_out = True
+            stop_job_test_process(process, scope_name, exclusive=True)
             break
         now = time.monotonic()
         if now >= next_report:
@@ -150,7 +198,7 @@ def monitor_job_test_process(process, scope_name, event_file, cancelled):
         cancelled.wait(min(0.2, max(0, next_report - now)))
     read_job_pytest_events(event_file, offset, progress)
     send_job_progress_to_parent(progress.summary(time.monotonic() - started))
-    return 143 if cancelled.is_set() else normalize_exit_code(process.wait())
+    return 143 if cancelled.is_set() else 124 if timed_out else normalize_exit_code(process.wait())
 
 
 def run_job_worker(job_spec, cancelled):
@@ -164,14 +212,29 @@ def run_job_worker(job_spec, cancelled):
             command = build_resource_limited_command(job_spec, scope_name)
             if cancelled.is_set():
                 return 143
+            deadline = job_spec.get("deadline_epoch") if job_spec.get("exclusive") else None
+            if job_spec.get("exclusive") and (type(deadline) not in (int, float)
+                                              or not 0 < deadline < float("inf")):
+                raise ValueError("Exclusive job requires a finite positive deadline_epoch")
+            if deadline is not None and time.time() >= deadline:
+                return 124
             process = start_job_test_process(job_spec, command, environment, console_log)
             try:
                 return monitor_job_test_process(
-                    process, scope_name, Path(environment["CI_PYTEST_EVENT_FILE"]), cancelled,
+                    process, scope_name, Path(environment["CI_PYTEST_EVENT_FILE"]), cancelled, deadline,
                 )
             finally:
-                if process.poll() is None:
-                    stop_job_test_process(process, scope_name)
+                exclusive = job_spec.get("exclusive", False)
+                try:
+                    if process.poll() is None:
+                        stop_job_test_process(process, scope_name, exclusive=exclusive)
+                except Exception as error:
+                    if exclusive:
+                        raise ScopeCleanupError(f"Could not stop launcher for {scope_name}: {error}") from error
+                    raise
+                finally:
+                    if exclusive:
+                        confirm_scope_stopped(scope_name)
         except Exception as error:
             print(f"Job worker: {error}", file=console_log, flush=True)
             raise
@@ -188,6 +251,11 @@ def main():
     failure_kind = None
     try:
         exit_code = run_job_worker(read_job_spec_from_parent(), cancelled)
+    except ScopeCleanupError as error:
+        # The executor will retry and independently confirm the scope state.
+        # No completion event may claim safe release when systemd is uncertain.
+        print(f"Job worker: {error}", file=sys.stderr)
+        return 1
     except Exception as error:
         print(f"Job worker: {error}", file=sys.stderr)
         exit_code = 1

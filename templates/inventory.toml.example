@@ -22,3 +22,10 @@ max_cpus_per_node = 2
 
 [partitions.gpu]
 nodes = ["node-a"]
+
+# Optional manual workload partition: higher scheduling priority, without
+# preempting an existing job, and whole-node allocations.
+[partitions.pool]
+nodes = ["node-a"]
+priority_tier = 2
+exclusive = "NODE"

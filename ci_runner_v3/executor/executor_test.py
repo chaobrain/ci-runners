@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 from dataclasses import replace
@@ -546,6 +547,247 @@ class ExecutorTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "already finished"):
                 device.accept_assigned_job(assigned_job(2, "one", "repo"))
 
+    def test_exclusive_owner_waits_for_active_report_and_precedes_deferred_work(self):
+        async def exercise(root):
+            device = executor.Executor(self.config(root))
+            self.workflow_fixture(device, "inflight", 1)
+            self.workflow_fixture(device, "deferred", 2)
+            report_started = asyncio.Event()
+            pool_done = asyncio.Event()
+            cleanup_done = asyncio.Event()
+            launched = []
+            reports = []
+
+            async def send(message):
+                if message["type"] == "report_ready":
+                    workflow = message["workflow_id"]
+                    reports.append(workflow)
+                    if workflow == "inflight":
+                        report_started.set()
+                    else:
+                        device.report_requests[workflow].set_result(None)
+                elif message["type"] == "done" and message["job_id"] == 4:
+                    pool_done.set()
+                elif message["type"] == "workflow_cleanup_done":
+                    self.assertEqual(message, {"type": "workflow_cleanup_done", "workflow_id": "pool"})
+                    self.assert_workflow_resources(device, "pool", present=False)
+                    cleanup_done.set()
+
+            async def source(job):
+                job.repository_source_dir = device.paths.workflow_source(job.workflow_id)
+                job.repository_source_dir.mkdir(parents=True, exist_ok=True)
+
+            async def launch(job, spec):
+                launched.append(job.workflow_id)
+                if job.workflow_id == "pool":
+                    self.assertTrue(spec["exclusive"])
+                    self.assertEqual(spec["deadline_epoch"], pool["deadline_epoch"])
+                else:
+                    self.assertNotIn("exclusive", spec)
+                await device.record_job_completion(job, 0)
+
+            device.send_to_submitter = send
+            device.ensure_local_repository_source = source
+            device.launch_job_worker = launch
+            device.queue_workflow_report("inflight")
+            report_loop = asyncio.create_task(device.finish_queued_workflows())
+            prepare_loop = None
+            try:
+                await asyncio.wait_for(report_started.wait(), 2)
+                device.queue_workflow_report("deferred")
+                device.accept_assigned_job(assigned_job(3, "ordinary", "repo"))
+                pool = {**assigned_job(4, "pool", "repo"), "exclusive": True,
+                        "deadline_epoch": time.time() + 60}
+                device.accept_assigned_job(pool)
+                with self.assertRaisesRegex(ValueError, "Unexpected exclusive release"):
+                    device.release_exclusive_workflow("pool")
+                with patch.object(executor, "ensure_shared_venv"):
+                    prepare_loop = asyncio.create_task(device.prepare_queued_jobs())
+                    await asyncio.sleep(0)
+                    self.assertEqual(launched, [])  # active ordinary report blocks the pool startup
+                    self.assertFalse(device.prepare_allowed(4))
+                    device.report_requests["inflight"].set_result(None)
+                    await asyncio.wait_for(pool_done.wait(), 2)
+                    self.assertEqual(launched, ["pool"])
+                    self.assertEqual(reports, ["inflight"])
+                    self.assertEqual(device.pending_job_queue.qsize(), 1)
+                    # The pool report jumps the unrelated queued report and runs
+                    # before releasing its node owner, so there is no deadlock.
+                    device.queue_workflow_report("pool")
+                    await asyncio.wait_for(cleanup_done.wait(), 2)
+                    self.assertEqual(reports, ["inflight", "pool"])
+                    self.assertEqual(launched, ["pool"])
+                    self.assertEqual(device.exclusive_workflow_id, "pool")
+                    self.assertTrue(device.exclusive_cleanup_done)
+                    device.release_exclusive_workflow("pool")
+                    await asyncio.wait_for(device.pending_job_queue.join(), 2)
+                    await asyncio.wait_for(device.pending_workflow_report_queue.join(), 2)
+                    self.assertEqual(launched, ["pool", "ordinary"])
+                    self.assertEqual(reports, ["inflight", "pool", "deferred"])
+            finally:
+                tasks = [task for task in (report_loop, prepare_loop) if task is not None]
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory)))
+
+    def test_exclusive_report_failure_retains_data_and_requires_release_ack(self):
+        async def exercise(root):
+            device = executor.Executor(self.config(root))
+            workflow = self.workflow_fixture(device, "pool", 1)
+            device.exclusive_workflow_id = "pool"
+            messages = []
+
+            async def send(message):
+                messages.append(message)
+                if message["type"] == "report_ready":
+                    device.report_requests["pool"].set_result("copy failed")
+
+            device.send_to_submitter = send
+            await device.finish_device_workflow("pool")
+            self.assertEqual(messages[-1], {"type": "workflow_cleanup_done", "workflow_id": "pool",
+                                            "error": "copy failed"})
+            self.assertFalse(workflow.device_report_uploaded)
+            self.assert_workflow_resources(device, "pool", present=True)
+            self.assertFalse(device.report_allowed("ordinary"))
+            device.release_exclusive_workflow("pool")
+            self.assertTrue(device.report_allowed("ordinary"))
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory)))
+
+    def test_exclusive_owner_waits_for_already_started_ordinary_preparation_and_worker(self):
+        async def exercise(root):
+            device = executor.Executor(self.config(root))
+            device.send_to_submitter = AsyncMock()
+            preparing = asyncio.Event()
+            resume = asyncio.Event()
+            ordinary_launched = asyncio.Event()
+            pool_launched = asyncio.Event()
+
+            async def source(job):
+                if job.workflow_id == "ordinary":
+                    preparing.set()
+                    await resume.wait()
+                job.repository_source_dir = device.paths.workflow_source(job.workflow_id)
+
+            async def launch(job, _spec):
+                if job.workflow_id == "ordinary":
+                    job.job_worker_process = SimpleNamespace(pid=123)
+                    ordinary_launched.set()
+                else:
+                    pool_launched.set()
+
+            device.ensure_local_repository_source = source
+            device.launch_job_worker = launch
+            device.accept_assigned_job(assigned_job(1, "ordinary", "repo"))
+            with patch.object(executor, "ensure_shared_venv"):
+                task = asyncio.create_task(device.prepare_queued_jobs())
+                try:
+                    await asyncio.wait_for(preparing.wait(), 2)
+                    device.accept_assigned_job({**assigned_job(2, "pool", "repo"), "exclusive": True,
+                                                "deadline_epoch": time.time() + 60})
+                    self.assertFalse(pool_launched.is_set())
+                    resume.set()
+                    await asyncio.wait_for(ordinary_launched.wait(), 2)
+                    self.assertFalse(pool_launched.is_set())
+                    self.assertFalse(device.prepare_allowed(2))
+                    await device.record_job_completion(device.executor_jobs_by_slurm_id[1], 0)
+                    await asyncio.wait_for(pool_launched.wait(), 2)
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory)))
+
+    def test_exclusive_expired_before_launch_never_prepares_source(self):
+        async def exercise(root):
+            device = executor.Executor(self.config(root))
+            device.send_to_submitter = AsyncMock()
+            device.ensure_local_repository_source = AsyncMock()
+            device.launch_job_worker = AsyncMock()
+            device.accept_assigned_job({**assigned_job(1, "pool", "repo"), "exclusive": True,
+                                        "deadline_epoch": time.time() - 1})
+            task = asyncio.create_task(device.prepare_queued_jobs())
+            try:
+                await asyncio.wait_for(device.pending_job_queue.join(), 2)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            device.ensure_local_repository_source.assert_not_awaited()
+            device.launch_job_worker.assert_not_awaited()
+            device.send_to_submitter.assert_awaited_once_with({"type": "done", "job_id": 1, "exit_code": 124})
+            self.assertEqual(device.exclusive_workflow_id, "pool")
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory)))
+
+    def test_exclusive_unconfirmed_scope_or_worker_crash_never_acknowledges_done(self):
+        async def exercise(root, scope_error, worker_done):
+            device = executor.Executor(self.config(root))
+            device.send_to_submitter = AsyncMock()
+            device.fatal_failure = asyncio.get_running_loop().create_future()
+            device.accept_assigned_job({**assigned_job(1, "pool", "repo"), "exclusive": True,
+                                        "deadline_epoch": time.time() + 60})
+            job = device.executor_jobs_by_slurm_id[1]
+            stream = asyncio.StreamReader()
+            if worker_done:
+                stream.feed_data(b'{"type":"done","exit_code":0}\n')
+            stream.feed_eof()
+            job.job_worker_process = SimpleNamespace(stdout=stream, wait=AsyncMock(return_value=0), pid=123)
+            with patch.object(executor, "confirm_scope_stopped", side_effect=scope_error):
+                with self.assertRaises(job_worker.ScopeCleanupError):
+                    await device.receive_job_worker_messages(job)
+            device.send_to_submitter.assert_not_awaited()
+            self.assertIsNone(job.execution_exit_code)
+            self.assertEqual(device.exclusive_workflow_id, "pool")
+            self.assertIsInstance(device.fatal_failure.result(), job_worker.ScopeCleanupError)
+
+        with tempfile.TemporaryDirectory() as directory:
+            for error, done in ((job_worker.ScopeCleanupError("unknown"), True), (None, False)):
+                asyncio.run(exercise(Path(directory), error, done))
+
+    def test_exclusive_worker_monitor_failures_signal_service_shutdown(self):
+        async def exercise(root, exclusive, failure):
+            device = executor.Executor(self.config(root))
+            device.fatal_failure = asyncio.get_running_loop().create_future()
+            assignment = assigned_job(1, "pool", "repo")
+            if exclusive:
+                assignment.update(exclusive=True, deadline_epoch=time.time() + 60)
+            device.accept_assigned_job(assignment)
+            job = device.executor_jobs_by_slurm_id[1]
+            stream = asyncio.StreamReader()
+            error = TimeoutError("worker refused to stop") if failure == "stop" else OSError(failure)
+            if failure == "stop":
+                stream.feed_data(b'{invalid worker JSON}\n')
+                device.stop_job_worker = AsyncMock(side_effect=error)
+            else:
+                stream.feed_data(b'{"type":"done","exit_code":0}\n')
+            stream.feed_eof()
+            job.job_worker_process = SimpleNamespace(
+                stdout=stream, wait=AsyncMock(side_effect=error if failure == "wait" else None, return_value=0), pid=123,
+            )
+            device.send_to_submitter = AsyncMock(side_effect=error if failure == "send" else None)
+            with patch.object(executor, "confirm_scope_stopped"):
+                with self.assertRaises(type(error)) as raised:
+                    await device.receive_job_worker_messages(job)
+            self.assertIs(raised.exception, error)
+            self.assertEqual(device.fatal_failure.done(), exclusive)
+            if exclusive:
+                self.assertIs(device.fatal_failure.result(), error)
+                self.assertEqual(device.exclusive_workflow_id, "pool")
+            else:
+                device.fatal_failure.cancel()
+
+        with tempfile.TemporaryDirectory() as directory:
+            for exclusive in (False, True):
+                for failure in ("stop", "wait", "send"):
+                    with self.subTest(exclusive=exclusive, failure=failure):
+                        asyncio.run(exercise(Path(directory), exclusive, failure))
+
     def test_cancellation_is_limited_to_the_selected_workflow(self):
         with tempfile.TemporaryDirectory() as directory:
             device = executor.Executor(self.config(Path(directory)))
@@ -936,7 +1178,8 @@ class WorkerTests(unittest.TestCase):
         systemd_run.write_text('#!/bin/sh\nwhile [ "$1" != taskset ]; do shift; done\nexec "$@"\n')
         systemd_run.chmod(0o755)
         systemctl = fake_bin / "systemctl"
-        systemctl.write_text('#!/bin/sh\nexit 0\n')
+        systemctl.write_text('#!/bin/sh\nif [ "$2" = show ]; then\n'
+                             'printf "LoadState=not-found\\nActiveState=inactive\\nSubState=dead\\n"\nfi\nexit 0\n')
         systemctl.chmod(0o755)
         return {**os.environ, "PATH": str(fake_bin) + os.pathsep + os.environ["PATH"]}
 
@@ -1000,6 +1243,50 @@ print('job output')
                 self.assertEqual(messages[-1], {"type": "done", "exit_code": 143})
                 with self.assertRaises(ProcessLookupError):
                     os.kill(int((root / "test.pid").read_text()), 0)
+
+    def test_exclusive_scope_confirmation_rejects_unknown_or_active_state(self):
+        scope = "ci-job-1-123.scope"
+        for output, successful in (
+            ("LoadState=loaded\nActiveState=inactive\nSubState=dead\n", True),
+            ("LoadState=not-found\nActiveState=inactive\nSubState=dead\n", True),
+            ("LoadState=loaded\nActiveState=active\nSubState=running\n", False), ("", False),
+        ):
+            with self.subTest(output=output), patch.object(job_worker.subprocess, "run", side_effect=[
+                subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 0, stdout=output),
+            ]) as run:
+                if successful:
+                    job_worker.confirm_scope_stopped(scope)
+                else:
+                    with self.assertRaises(job_worker.ScopeCleanupError):
+                        job_worker.confirm_scope_stopped(scope)
+                self.assertEqual(run.call_args_list[0].args[0], ["systemctl", "--user", "stop", scope])
+                self.assertEqual(run.call_args_list[1].args[0][:4], ["systemctl", "--user", "show", scope])
+
+    def test_exclusive_normal_exit_verifies_scope_even_when_launcher_already_exited(self):
+        with tempfile.TemporaryDirectory() as directory:
+            spec = {**self.job_spec(Path(directory), ["true"]), "exclusive": True,
+                    "deadline_epoch": time.time() + 60}
+            process = Mock()
+            process.poll.return_value = 0
+            with patch.object(job_worker, "start_job_test_process", return_value=process), \
+                    patch.object(job_worker, "monitor_job_test_process", return_value=0), \
+                    patch.object(job_worker, "confirm_scope_stopped") as confirm:
+                self.assertEqual(job_worker.run_job_worker(spec, threading.Event()), 0)
+                confirm.assert_called_once_with(job_worker.job_scope_name(1, os.getpid()))
+
+    def test_exclusive_soft_deadline_stops_work_and_preserves_timeout_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            command = [sys.executable, "-c", "import os,pathlib,time; pathlib.Path('test.pid').write_text(str(os.getpid())); time.sleep(30)"]
+            spec = {**self.job_spec(root, command), "exclusive": True,
+                    "deadline_epoch": time.time() + 2}
+            process = subprocess.run([sys.executable, job_worker.__file__], input=json.dumps(spec),
+                                     text=True, capture_output=True, env=self.worker_environment(root), timeout=10)
+            self.assertEqual(process.returncode, 124, process.stderr)
+            self.assertEqual(json.loads(process.stdout.splitlines()[-1]), {"type": "done", "exit_code": 124})
+            self.assertTrue((root / "test.pid").is_file())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int((root / "test.pid").read_text()), 0)
 
 
 if __name__ == "__main__":

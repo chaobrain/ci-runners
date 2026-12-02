@@ -67,6 +67,16 @@ bootstrap 不重置已存在节点的运行时筛选状态。首次升级需在�
 `cpus`、`gpus` 和 `partition` 字段申请节点的全部可调度 CPU，
 无需额外任务接口或 Slurm 整机独占参数。
 
+#### 单 Job 整节点独占
+
+资源请求可通过 `resources.exclusive: true` 声明整节点、全生命周期独占；仅接受一个 task 的 workflow，仍使用单节点 External Job。CPU/GPU 数量按实际部署拓扑申请，独占任务可用 `memory: "0"` 申请节点全部可调度内存。它不同于仅申请满额 CPU 的普通任务。inventory 分区可选 `priority_tier` 和 `exclusive = "NODE"`，前者提高等待队列的调度优先级，后者要求整节点分配。保持非抢占，正在执行的普通任务不被取消。
+
+独占分配从实际分配开始，持续到任务进程、设备报告和清理全部完成。Executor 等待本机已开始的其他准备或报告完成，再运行独占任务；其间延迟其他 workflow 的准备和报告，独占任务自己的报告优先处理。`done` 只表示命令结束，独占任务继续持有分配。报告成功或失败均须等待 `workflow_cleanup_done`，Controller 确认释放后发送 `exclusive_released`；实际进程或清理未确认结束时不下发其它节点任务。正常任务继续采用既有释放与报告流程。
+
+独占任务下发前写入本地 `<core-root>/persistent/exclusive_owners/<node>.json`（含 workflow/job ID），仅在确认清理及资源释放后删除。若 Submitter 或 Executor 失联、重启导致旧任务状态无法确认，保留标记并拒绝该节点的新任务下发；管理员须停止提交器、核实旧 Slurm allocation 与 Executor systemd scope 均已结束，再删除该节点对应标记并重启提交器。其他节点和普通任务不依赖此标记。
+
+独占任务以 Slurm 实际 StartTime 计算请求时长的命令截止时间，额外申请 2 分钟用于停止进程和清理；若硬截止仍缺少清理确认，提交器终止该节点的控制/传输通道并返回失败，保留节点独占标记。调度优先级只作用于 Slurm，不能改变 GitHub Actions 控制 Job 本身的排队顺序。设备名称、专用分区成员及资源容量由本地部署配置提供；提交器不包含仓库专用 Benchmark 或 Pool 策略。
+
 CI 继续决定测试范围和分片。将现有 `TaskBuilder` 中的测试计划生成逻辑与旧调度器解耦，CI 生成完整任务列表后，由 `submit_slurm.py` 接入提交器的队列。每个任务包含阶段命令、环境变量（含测试列表/分片参数）、选测输入、资源请求。例如：
 
 ```json

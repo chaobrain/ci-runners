@@ -9,12 +9,14 @@ import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID
 
 from submitter import (
+    EXCLUSIVE_CLEANUP_GRACE_MINUTES,
     GENERAL_FEATURE,
     GPU_DRAIN_REASON,
     GPU_STATUS_TTL,
@@ -54,6 +56,36 @@ def config(root):
 
 
 class SlurmAllocationTest(unittest.IsolatedAsyncioTestCase):
+    def test_exclusive_resources_allow_all_memory_and_add_cleanup_time(self):
+        settings = config(Path("/tmp"))
+        resources = {"cpus": 16, "gpus": 2, "memory": "0", "minutes": 1, "partition": "pool"}
+        with self.assertRaisesRegex(ValueError, "memory"):
+            slurm_resource_args(settings, resources)
+        args = slurm_resource_args(settings, {**resources, "exclusive": True})
+        for arg in ("--exclusive", "--mem=0", "--gres=gpu:2", "--partition=pool",
+                    f"--time={1 + EXCLUSIVE_CLEANUP_GRACE_MINUTES}"):
+            self.assertIn(arg, args)
+        ordinary = slurm_resource_args(settings, {**resources, "memory": "4G"})
+        self.assertNotIn("--exclusive", ordinary)
+        self.assertIn("--time=1", ordinary)
+        for bad in (1, "true", None):
+            with self.assertRaisesRegex(ValueError, "exclusive must be a boolean"):
+                slurm_resource_args(settings, {**resources, "exclusive": bad})
+
+    def test_exclusive_allocation_keeps_actual_resources_and_execution_deadline(self):
+        output = ("   StartTime=2026-12-02T12:00:00 EndTime=2026-12-02T12:03:00\n"
+                  "   Nodes=node-a CPU_IDs=0-15 Mem=65536 GRES=gpu:example:2(IDX:0-1)\n")
+        request = {"cpus": 16, "gpus": 2, "memory": "0", "minutes": 1, "exclusive": True}
+        allocation = parse_slurm_job_allocation(output, request)
+        self.assertEqual(allocation, {"executor_name": "node-a", "cpu_ids": list(range(16)),
+                                     "gpu_ids": [0, 1], "memory": 65536,
+                                     "deadline_epoch": datetime(2026, 12, 2, 12, 1).timestamp()})
+        self.assertEqual(parse_slurm_job_allocation(output, {**request, "gpus": 0})["gpu_ids"], [0, 1])
+        with self.assertRaisesRegex(ValueError, "unexpected GPU allocation"):
+            parse_slurm_job_allocation(output, {**request, "gpus": 0, "exclusive": False})
+        with self.assertRaisesRegex(ValueError, "insufficient execution/cleanup time"):
+            parse_slurm_job_allocation(output.replace("12:03:00", "12:02:00"), request)
+
     def test_partition_comes_from_configuration_or_explicit_request(self):
         settings = replace(config(Path("/tmp")), cpu_partitions="", gpu_partitions="")
         resources = {"cpus": 2, "gpus": 0, "memory": "1G", "minutes": 5}
@@ -1162,6 +1194,331 @@ class SubmitterLifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.workflow.workflow_phase, "FINISHED")
         self.assertFalse(self.ci_writer.messages[-1]["success"])
         self.assertEqual(self.ci_writer.messages[-1]["report_states"], {"node-a": "FAILED"})
+
+
+class ExclusiveWorkflowTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.checkout = self.root / "checkout"
+        self.checkout.mkdir()
+        self.slurm = Slurm(config(self.root))
+        self.slurm.release_slurm_job = AsyncMock()
+        self.slurm.query_slurm_jobs = AsyncMock(return_value={})
+        self.submitter = Submitter(config(self.root), self.slurm)
+        self.executor_writer = MemoryWriter()
+        self.submitter.executor_channels_by_name["node-a"] = self.executor_writer
+        self.context = {"repository_name": "repo", "workflow_name": "Pool",
+                        "workflow_started_at": "20261202-120000", "ci_checkout_dir": str(self.checkout)}
+
+    def task(self, exclusive=True):
+        resources = {"cpus": 16 if exclusive else 2, "gpus": 2 if exclusive else 0,
+                     "memory": "0" if exclusive else "16G", "minutes": 30}
+        if exclusive:
+            resources.update(exclusive=True, partition="pool")
+        return {"task_id": "task", "command": ["python", "script.py"], "resources": resources}
+
+    async def new_workflow(self, job_id, exclusive=True):
+        task = self.task(exclusive)
+        writer = MemoryWriter()
+        workflow = await self.submitter.enqueue_ci_task_list([task], self.context, writer)
+        workflow.workflow_phase = "EXECUTING"
+        workflow.submission_complete = True
+        workflow.slurm_job_ids.append(job_id)
+        allocation = {"executor_name": "node-a", "cpu_ids": list(range(16 if exclusive else 2)),
+                      "gpu_ids": [0, 1] if exclusive else [], "memory": 65536}
+        if exclusive:
+            allocation["deadline_epoch"] = time.time() + 1800
+        job = SlurmJob(job_id, workflow.workflow_id, task, allocation)
+        self.submitter.slurm_jobs_by_id[job_id] = job
+        return workflow, job, writer
+
+    async def wait_for_background(self):
+        while self.submitter.background_tasks:
+            await asyncio.gather(*self.submitter.background_tasks)
+
+    async def report(self, workflow, job, error=None):
+        await self.submitter.record_executor_job_done(job, 0)
+        async def transfer(_node, action, *_args, **streams):
+            self.assertEqual(action, "send-report")
+            with tarfile.open(fileobj=streams["stdout"], mode="w") as archive:
+                member = tarfile.TarInfo(f"{job.slurm_job_id}/console.log")
+                data = b"completed"
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+        self.submitter.transfer_ssh = transfer
+        message = {"type": "report_ready", "workflow_id": workflow.workflow_id}
+        if error:
+            message["error"] = error
+        await self.submitter.handle_executor_message("node-a", message)
+        await self.wait_for_background()
+
+    async def cleanup(self, workflow, error=None):
+        message = {"type": "workflow_cleanup_done", "workflow_id": workflow.workflow_id}
+        if error:
+            message["error"] = error
+        await self.submitter.handle_executor_message("node-a", message)
+        await self.wait_for_background()
+
+    async def wait_finished(self, workflow):
+        async def wait():
+            while workflow.workflow_phase != "FINISHED":
+                await asyncio.sleep(0.001)
+        await asyncio.wait_for(wait(), timeout=2)
+
+    async def test_hard_deadline_fails_without_waiting_for_source_transfer_or_eof(self):
+        workflow, job, result = await self.new_workflow(42)
+        await self.submitter.send_job_to_executor(workflow, job)
+        workflow.repository_source_dir.mkdir(parents=True)
+        workflow.source_prepared = True
+        started, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def hanging_transfer(*_args, **_kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+                # Simulate an SSH teardown still in progress. The Pool's
+                # failure result must not wait for it or for an EOF.
+                await release.wait()
+
+        self.submitter.transfer_ssh = hanging_transfer
+        self.executor_writer.close = Mock()
+        await self.submitter.handle_executor_message("node-a", {
+            "type": "source_request", "workflow_id": workflow.workflow_id, "repository": "repo",
+        })
+        await asyncio.wait_for(started.wait(), timeout=2)
+        try:
+            self.submitter.arm_exclusive_deadline(job, 0)
+            await asyncio.wait_for(cancelled.wait(), timeout=2)
+            await self.wait_finished(workflow)
+            self.assertFalse(result.messages[-1]["success"])
+            self.assertIn("cleanup deadline exceeded", " ".join(result.messages[-1]["errors"]))
+            self.assertNotIn("node-a", self.submitter.executor_channels_by_name)
+            self.executor_writer.close.assert_called_once()
+            self.assertTrue(self.submitter.exclusive_owner_path("node-a").exists())
+            self.assertEqual(self.submitter.exclusive_node_owners, {"node-a": 42})
+            self.slurm.release_slurm_job.assert_not_awaited()
+        finally:
+            release.set()
+            await asyncio.gather(*self.submitter.background_tasks, return_exceptions=True)
+
+    async def test_pool_deadline_aborts_preceding_hung_report_on_same_node_only(self):
+        old, old_job, old_result = await self.new_workflow(41, exclusive=False)
+        await self.submitter.send_job_to_executor(old, old_job)
+        await self.submitter.record_executor_job_done(old_job, 0)
+        started, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def hanging_report(*_args, **_kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+                await release.wait()
+
+        self.submitter.transfer_ssh = hanging_report
+        await self.submitter.handle_executor_message("node-a", {"type": "report_ready", "workflow_id": old.workflow_id})
+        await asyncio.wait_for(started.wait(), timeout=2)
+        workflow, job, result = await self.new_workflow(42)
+        await self.submitter.send_job_to_executor(workflow, job)
+        self.submitter.executor_channels_by_name["node-b"] = MemoryWriter()
+        try:
+            self.submitter.arm_exclusive_deadline(job, 0)
+            await asyncio.wait_for(cancelled.wait(), timeout=2)
+            await self.wait_finished(workflow)
+            await self.wait_finished(old)
+            self.assertFalse(result.messages[-1]["success"])
+            self.assertFalse(old_result.messages[-1]["success"])
+            self.assertIn("node-b", self.submitter.executor_channels_by_name)
+            self.assertTrue(self.submitter.exclusive_owner_path("node-a").exists())
+            self.slurm.release_slurm_job.assert_awaited_once_with(41)
+        finally:
+            release.set()
+            await asyncio.gather(*self.submitter.background_tasks, return_exceptions=True)
+
+    async def test_earlier_slurm_termination_bounds_cleanup_wait(self):
+        workflow, job, result = await self.new_workflow(42)
+        await self.submitter.send_job_to_executor(workflow, job)
+        self.slurm.query_slurm_jobs.return_value = {42: "TIMEOUT"}
+        with patch("submitter.EXCLUSIVE_CLEANUP_GRACE_MINUTES", 0.001):
+            await self.submitter.poll_slurm_allocations()
+        self.assertTrue(workflow.cancelled)
+        await self.wait_finished(workflow)
+        self.assertFalse(result.messages[-1]["success"])
+        self.assertIn("cleanup deadline exceeded", " ".join(result.messages[-1]["errors"]))
+        self.assertTrue(self.submitter.exclusive_owner_path("node-a").exists())
+        self.slurm.release_slurm_job.assert_not_awaited()
+
+    async def test_cancelling_transfer_stops_ssh_child(self):
+        started = asyncio.Event()
+
+        async def communicate():
+            started.set()
+            await asyncio.Event().wait()
+
+        process = SimpleNamespace(returncode=None, communicate=communicate,
+                                  terminate=Mock(), wait=AsyncMock(return_value=-15))
+        with patch("submitter.executor_ssh_command", return_value=["ssh"]), patch(
+            "submitter.asyncio.create_subprocess_exec", new=AsyncMock(return_value=process),
+        ):
+            transfer = asyncio.create_task(self.submitter.transfer_ssh("node-a", "send-report", "old"))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            transfer.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await transfer
+        process.terminate.assert_called_once()
+        process.wait.assert_awaited_once()
+
+    async def test_exclusive_workflow_cannot_be_split(self):
+        first, second = self.task(), self.task(False)
+        second["task_id"] = "another"
+        with self.assertRaisesRegex(ValueError, "exactly one task"):
+            await self.submitter.enqueue_ci_task_list([first, second], self.context, MemoryWriter())
+
+    async def test_exclusive_gate_holds_for_report_and_cleanup(self):
+        workflow, job, result = await self.new_workflow(42)
+        other, other_job, _ = await self.new_workflow(43, exclusive=False)
+        await self.submitter.send_job_to_executor(workflow, job)
+        self.assertEqual(self.executor_writer.messages[-1]["exclusive"], True)
+        self.assertEqual(self.executor_writer.messages[-1]["deadline_epoch"], job.slurm_allocation["deadline_epoch"])
+        marker = self.submitter.exclusive_owner_path("node-a")
+        self.assertEqual(json.loads(marker.read_text())["job_id"], 42)
+        await self.submitter.send_job_to_executor(other, other_job)
+        self.assertFalse(other_job.dispatched_to_executor)
+        with self.assertRaisesRegex(ValueError, "cleanup acknowledgement"):
+            # Even a collecting workflow cannot be released without a report.
+            await self.submitter.record_executor_job_done(job, 0)
+            await self.cleanup(workflow)
+        await self.report(workflow, job)
+        self.assertEqual(self.executor_writer.messages[-1]["type"], "report_received")
+        self.assertTrue(job.finished)
+        self.assertFalse(job.allocation_released)
+        self.slurm.release_slurm_job.assert_not_awaited()
+        self.assertEqual(workflow.workflow_phase, "COLLECTING_REPORTS")
+        self.assertTrue(marker.is_file())
+        await self.submitter.send_job_to_executor(other, other_job)
+        self.assertFalse(other_job.dispatched_to_executor)
+        await self.cleanup(workflow)
+        self.slurm.release_slurm_job.assert_awaited_once_with(42)
+        self.assertEqual(self.executor_writer.messages[-1], {"type": "exclusive_released", "workflow_id": workflow.workflow_id})
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.submitter.exclusive_node_owners, {})
+        self.assertTrue(result.messages[-1]["success"])
+        await self.submitter.send_job_to_executor(other, other_job)
+        self.assertTrue(other_job.dispatched_to_executor)
+        self.assertNotIn("exclusive", self.executor_writer.messages[-1])
+
+    async def test_timeout_during_report_still_blocks_other_jobs(self):
+        workflow, job, result = await self.new_workflow(42)
+        await self.submitter.send_job_to_executor(workflow, job)
+        await self.report(workflow, job)
+        self.slurm.query_slurm_jobs.return_value = {42: "TIMEOUT"}
+        await self.submitter.poll_slurm_allocations()
+        self.assertTrue(workflow.cancelled)
+        self.assertTrue(job.allocation_released)
+        self.assertEqual(self.submitter.exclusive_node_owners, {"node-a": 42})
+        other, other_job, _ = await self.new_workflow(43, exclusive=False)
+        await self.submitter.send_job_to_executor(other, other_job)
+        self.assertFalse(other_job.dispatched_to_executor)
+        await self.cleanup(workflow)
+        self.slurm.release_slurm_job.assert_not_awaited()
+        self.assertFalse(result.messages[-1]["success"])
+        self.assertEqual(self.submitter.exclusive_node_owners, {})
+
+    async def test_failed_release_is_retried_without_opening_gate(self):
+        workflow, job, result = await self.new_workflow(42)
+        await self.submitter.send_job_to_executor(workflow, job)
+        await self.report(workflow, job, error="report collection failed")
+        self.slurm.release_slurm_job.side_effect = [RuntimeError("cancel failed"), None]
+        self.slurm.query_slurm_jobs.return_value = {42: "RUNNING"}
+        await self.cleanup(workflow, error="cleanup failed")
+        self.assertEqual(self.submitter.exclusive_node_owners, {"node-a": 42})
+        self.assertTrue(self.submitter.exclusive_owner_path("node-a").exists())
+        self.assertFalse(job.allocation_released)
+        self.slurm.query_slurm_jobs.return_value = {}
+        await self.submitter.poll_slurm_allocations()
+        await self.wait_for_background()
+        self.assertEqual(self.submitter.exclusive_node_owners, {})
+        self.assertFalse(result.messages[-1]["success"])
+        self.assertEqual(result.messages[-1]["report_states"], {"node-a": "FAILED"})
+        self.assertIn("cleanup failed", " ".join(result.messages[-1]["errors"]))
+
+    async def test_accepted_cancel_must_be_confirmed_before_reopening_gate(self):
+        workflow, job, result = await self.new_workflow(42)
+        await self.submitter.send_job_to_executor(workflow, job)
+        await self.report(workflow, job)
+        self.slurm.query_slurm_jobs.return_value = {42: "COMPLETING"}
+        await self.cleanup(workflow)
+        self.slurm.release_slurm_job.assert_awaited_once_with(42)
+        self.assertFalse(job.allocation_released)
+        self.assertTrue(self.submitter.exclusive_owner_path("node-a").exists())
+        self.assertEqual(self.submitter.exclusive_node_owners, {"node-a": 42})
+        self.slurm.query_slurm_jobs.return_value = {}
+        await self.submitter.poll_slurm_allocations()
+        await self.wait_for_background()
+        self.slurm.release_slurm_job.assert_awaited_once_with(42)
+        self.assertTrue(result.messages[-1]["success"])
+        self.assertEqual(self.submitter.exclusive_node_owners, {})
+
+    async def disconnect(self):
+        self.submitter.executor_channels_by_name.pop("node-a")
+        reader = asyncio.StreamReader()
+        reader.feed_eof()
+        await self.submitter.accept_executor_channel("node-a", reader, self.executor_writer)
+        await self.wait_for_background()
+
+    async def test_disconnect_without_cleanup_proof_survives_restart(self):
+        workflow, job, result = await self.new_workflow(42)
+        await self.submitter.send_job_to_executor(workflow, job)
+        await self.report(workflow, job)
+        await self.disconnect()
+        self.assertFalse(result.messages[-1]["success"])
+        self.slurm.release_slurm_job.assert_not_awaited()
+        self.assertEqual(self.submitter.exclusive_node_owners, {"node-a": 42})
+        marker = self.submitter.exclusive_owner_path("node-a")
+        self.assertTrue(marker.is_file())
+        restarted = Submitter(config(self.root), self.slurm)
+        with redirect_stderr(io.StringIO()) as stderr:
+            restarted.initialize_exclusive_owners()
+        self.assertIn(str(marker), stderr.getvalue())
+        self.assertEqual(restarted.stale_exclusive_nodes, {"node-a"})
+        other, other_job, _ = await self.new_workflow(43, exclusive=False)
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed exclusive owner"):
+            await restarted.send_job_to_executor(other, other_job)
+        self.assertFalse(other_job.dispatched_to_executor)
+
+    async def test_disconnect_after_cleanup_proof_allows_safe_release_retry(self):
+        workflow, job, result = await self.new_workflow(42)
+        await self.submitter.send_job_to_executor(workflow, job)
+        await self.report(workflow, job)
+        self.slurm.release_slurm_job.side_effect = [RuntimeError("cancel failed"), None]
+        self.slurm.query_slurm_jobs.return_value = {42: "RUNNING"}
+        await self.cleanup(workflow)
+        await self.disconnect()
+        self.assertFalse(result.messages[-1]["success"])
+        self.assertTrue(job.exclusive_channel_lost)
+        self.slurm.query_slurm_jobs.return_value = {}
+        await self.submitter.poll_slurm_allocations()
+        self.assertTrue(job.allocation_released)
+        self.assertEqual(self.submitter.exclusive_node_owners, {})
+        self.assertFalse(self.submitter.exclusive_owner_path("node-a").exists())
+
+    async def test_undispatched_exclusive_cancellation_releases_owner(self):
+        workflow, job, result = await self.new_workflow(42)
+        self.submitter.executor_channels_by_name.pop("node-a")
+        self.submitter.connecting_executor_names.add("node-a")
+        await self.submitter.send_job_to_executor(workflow, job)
+        self.assertEqual(self.submitter.exclusive_node_owners, {"node-a": 42})
+        self.assertFalse(job.dispatched_to_executor)
+        await self.submitter.cancel_ci_workflow(workflow, "cancelled", kind="cancelled")
+        await self.wait_for_background()
+        self.slurm.release_slurm_job.assert_awaited_once_with(42)
+        self.assertEqual(self.submitter.exclusive_node_owners, {})
+        self.assertFalse(self.submitter.exclusive_owner_path("node-a").exists())
+        self.assertFalse(result.messages[-1]["success"])
 
 
 if __name__ == "__main__":

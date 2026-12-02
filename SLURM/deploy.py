@@ -36,6 +36,12 @@ def load_inventory(path: Path) -> dict:
     for name, partition in inventory["partitions"].items():
         if not set(partition["nodes"]) <= inventory["nodes"].keys():
             raise ValueError(f"unknown node in partition {name}")
+        if "priority_tier" in partition and (
+            type(partition["priority_tier"]) is not int or not 0 <= partition["priority_tier"] <= 65533
+        ):
+            raise ValueError(f"invalid priority_tier in partition {name}")
+        if "exclusive" in partition and partition["exclusive"] not in ("NO", "NODE"):
+            raise ValueError(f"invalid exclusive mode in partition {name}")
     return inventory
 
 
@@ -71,6 +77,10 @@ def partition_arguments(name, partition, inventory) -> list[str]:
         args.append(f"JobDefaults=DefCpuPerGPU={partition['def_cpu_per_gpu']}")
     if "max_cpus_per_node" in partition:
         args.append(f"MaxCPUsPerNode={partition['max_cpus_per_node']}")
+    if "priority_tier" in partition:
+        args.append(f"PriorityTier={partition['priority_tier']}")
+    if "exclusive" in partition:
+        args.append(f"Exclusive={partition['exclusive']}")
     return args
 
 
@@ -142,6 +152,7 @@ class SlurmDeployment:
             "SelectType=select/cons_tres", "SelectTypeParameters=CR_Core_Memory",
             "GresTypes=gpu", "DefMemPerCPU=2048", "EnforcePartLimits=ANY",
             "PriorityType=priority/multifactor", "PriorityWeightAge=1000",
+            "PreemptType=preempt/none",
             "SchedulerType=sched/backfill", "SchedulerParameters=bf_continue,bf_window=4320,bf_resolution=300",
             "AccountingStorageType=accounting_storage/none", "",
         ]), encoding="utf-8")

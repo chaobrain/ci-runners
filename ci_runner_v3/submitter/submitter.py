@@ -17,6 +17,7 @@ import tempfile
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -32,6 +33,11 @@ GENERAL_FEATURE = "ci_general"
 GPU_MONITOR_INTERVAL = 3.0
 GPU_STATUS_TTL = 9.0
 GPU_DRAIN_REASON = "ci_gpu_occupancy"
+EXCLUSIVE_CLEANUP_GRACE_MINUTES = 2
+TERMINAL_SLURM_STATES = {
+    "BOOT_FAIL", "CANCELLED", "COMPLETED", "DEADLINE", "FAILED", "NODE_FAIL",
+    "OUT_OF_MEMORY", "PREEMPTED", "REVOKED", "TIMEOUT",
+}
 
 
 def path_component(value: str) -> str:
@@ -90,6 +96,10 @@ class SubmitterConfig:
     @property
     def ssh_root(self) -> Path:
         return self.core_root / "ssh"
+
+    @property
+    def exclusive_owner_root(self) -> Path:
+        return self.core_root / "persistent" / "exclusive_owners"
 
 
 def load_submitter_config(config_path: Path) -> SubmitterConfig:
@@ -214,16 +224,37 @@ def parse_slurm_job_allocation(output: str, requested_resources: dict) -> dict:
         if len(ids) != count:
             raise ValueError(f"GPU allocation count does not match indices: {gres!r}")
         gpus.extend(ids)
-    if len(gpus) != len(set(gpus)) or len(gpus) != int(requested_resources.get("gpus", 0)):
+    requested_gpus = int(requested_resources.get("gpus", 0))
+    exclusive = requested_resources.get("exclusive") is True
+    if len(gpus) != len(set(gpus)) or (len(gpus) < requested_gpus if exclusive else len(gpus) != requested_gpus):
         raise ValueError(f"unexpected GPU allocation: {gres!r}")
     if len(cpus) < int(requested_resources["cpus"]):
         raise ValueError("allocated CPUs are fewer than requested")
-    return {
+    allocation = {
         "executor_name": executor_name,
         "cpu_ids": cpus,
         "gpu_ids": gpus,
         "memory": int(memory),
     }
+    if exclusive:
+        if int(memory) <= 0:
+            raise ValueError("exclusive allocation has no allocated memory")
+        # The requested minutes are the execution budget, including setup.
+        # Slurm receives additional cleanup time. Use its actual start time,
+        # not the time the executor eventually receives the task.
+        start_time = re.search(r"(?<!\S)StartTime=(\S+)", output)
+        end_time = re.search(r"(?<!\S)EndTime=(\S+)", output)
+        if start_time is None or end_time is None:
+            raise ValueError("exclusive allocation has no Slurm StartTime/EndTime")
+        try:
+            deadline = datetime.fromisoformat(start_time[1]).timestamp() + requested_resources["minutes"] * 60
+            hard_deadline = datetime.fromisoformat(end_time[1]).timestamp()
+        except (ValueError, OverflowError, OSError) as exc:
+            raise ValueError("invalid exclusive allocation StartTime/EndTime") from exc
+        if hard_deadline < deadline + EXCLUSIVE_CLEANUP_GRACE_MINUTES * 60:
+            raise ValueError("exclusive allocation has insufficient execution/cleanup time")
+        allocation["deadline_epoch"] = deadline
+    return allocation
 
 
 def slurm_resource_args(config: SubmitterConfig, resources: dict) -> list[str]:
@@ -231,15 +262,22 @@ def slurm_resource_args(config: SubmitterConfig, resources: dict) -> list[str]:
     if any(type(value) is not int for value in (cpus, gpus, minutes)) or cpus < 1 or gpus < 0 or minutes < 1:
         raise ValueError("invalid Slurm CPU/GPU/time request")
     memory = resources["memory"]
-    if not isinstance(memory, str) or not re.fullmatch(r"[1-9]\d*[KMGTP]?", memory, re.I):
+    exclusive = resources.get("exclusive", False)
+    if type(exclusive) is not bool:
+        raise ValueError("exclusive must be a boolean")
+    if not isinstance(memory, str) or not (
+        exclusive and memory == "0" or re.fullmatch(r"[1-9]\d*[KMGTP]?", memory, re.I)
+    ):
         raise ValueError("invalid Slurm memory request")
     partition = resources.get("partition") or (config.gpu_partitions if gpus else config.cpu_partitions)
     if not partition:
         raise ValueError("no Slurm partition specified or configured for this resource request")
     args = [
         "--nodes=1", "--ntasks=1", f"--cpus-per-task={cpus}", f"--mem={memory}",
-        f"--time={minutes}", f"--partition={partition}",
+        f"--time={minutes + EXCLUSIVE_CLEANUP_GRACE_MINUTES if exclusive else minutes}", f"--partition={partition}",
     ]
+    if exclusive:
+        args.append("--exclusive")
     node = resources.get("node")
     if node and node != "auto":
         args.append(f"--nodelist={node}")
@@ -337,7 +375,8 @@ class Slurm:
         self.config = config
 
     async def run(self, command: str, *args: str) -> str:
-        env = {**os.environ, "SLURM_CONF": str(self.config.slurm_conf_path), "LC_ALL": "C"}
+        env = {**os.environ, "SLURM_CONF": str(self.config.slurm_conf_path), "LC_ALL": "C",
+               "SLURM_TIME_FORMAT": "standard"}
         # Do not allow inherited sbatch/squeue options to replace CI options.
         env = {key: value for key, value in env.items() if not key.startswith(("SBATCH_", "SQUEUE_"))}
         process = await asyncio.create_subprocess_exec(
@@ -450,6 +489,16 @@ class SlurmJob:
     allocated_at: float | None = None
     latest_progress: dict = field(default_factory=dict)
     conclusion: str = ""
+    exclusive_release_in_flight: bool = False
+    exclusive_release_requested: bool = False
+    exclusive_release_error_recorded: bool = False
+    exclusive_owner_error_recorded: bool = False
+    exclusive_channel_lost: bool = False
+    exclusive_deadline_expired: bool = False
+
+    @property
+    def exclusive(self) -> bool:
+        return self.ci_task["resources"].get("exclusive") is True
 
     def snapshot(self) -> dict:
         allocation = self.slurm_allocation or {}
@@ -460,7 +509,7 @@ class SlurmJob:
         return {
             "task_id": self.ci_task["task_id"], "job_id": self.slurm_job_id,
             "executor_name": allocation.get("executor_name", ""), "state": state,
-            "requested_resources": {key: requested[key] for key in ("cpus", "memory", "gpus", "minutes") if key in requested},
+            "requested_resources": {key: requested[key] for key in ("cpus", "memory", "gpus", "minutes", "exclusive") if key in requested},
             "allocation": {
                 "cpus": len(allocation["cpu_ids"]), "gpus": len(allocation["gpu_ids"]),
                 "memory_mib": allocation["memory"],
@@ -498,6 +547,13 @@ class Workflow:
     report_states: dict[str, str] = field(default_factory=dict)
     started_at: float = field(default_factory=time.monotonic)
     last_heartbeat: float = field(default_factory=time.monotonic)
+    exclusive: bool = False
+    exclusive_report_started: bool = False
+    exclusive_report_received: bool = False
+    exclusive_report_error: str | None = None
+    exclusive_cleanup_confirmed: bool = False
+    exclusive_cleanup_error: str | None = None
+    exclusive_completion_in_flight: bool = False
 
     def add_error(self, kind: str, message: str, **details) -> None:
         # Keep the original error list and success predicate for old clients.
@@ -525,11 +581,139 @@ class Submitter:
         self.gpu_indices: dict[str, frozenset[int]] = {}
         self.gpu_status: dict[str, tuple[float, dict[int, str]]] = {}
         self.gpu_status_changed = asyncio.Event()
+        # Once an exclusive allocation is assigned, keep this device closed
+        # to other dispatches until that executor proves its cleanup is done
+        # and the allocation is released, even if Slurm times it out earlier.
+        self.exclusive_node_owners: dict[str, int] = {}
+        self.stale_exclusive_nodes: set[str] = set()
+        self.exclusive_deadline_handles: dict[int, asyncio.TimerHandle] = {}
+        self.executor_connection_tasks: dict[str, asyncio.Task] = {}
+        self.executor_transfer_tasks: dict[str, set[asyncio.Task]] = {}
 
-    def start_background(self, coroutine) -> None:
+    def exclusive_owner_path(self, node: str) -> Path:
+        return self.config.exclusive_owner_root / f"{path_component(node)}.json"
+
+    def initialize_exclusive_owners(self) -> None:
+        # A previous submitter may have lost its executor before it received
+        # cleanup confirmation. Old workflows are not recovered on restart;
+        # the durable markers instead keep these nodes closed to dispatch.
+        for node in self.config.executor_names:
+            marker = self.exclusive_owner_path(node)
+            try:
+                marker.lstat()
+            except FileNotFoundError:
+                continue
+            self.stale_exclusive_nodes.add(node)
+            print(f"exclusive owner for {node} needs recovery: {marker}; "
+                  "verify the old allocation and scope have stopped before clearing it", file=sys.stderr)
+
+    @staticmethod
+    def sync_directory(path: Path) -> None:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def reserve_exclusive_owner(self, job: SlurmJob, node: str) -> None:
+        if self.exclusive_node_owners.get(node) == job.slurm_job_id:
+            return
+        marker = self.exclusive_owner_path(node)
+        marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            with marker.open("x", encoding="utf-8") as stream:
+                # Even a truncated marker is fail-closed after a crash.
+                self.exclusive_node_owners[node] = job.slurm_job_id
+                json.dump({"workflow_id": job.workflow_id, "job_id": job.slurm_job_id}, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            self.sync_directory(marker.parent)
+            self.sync_directory(marker.parent.parent)
+            self.sync_directory(self.config.core_root)
+        except FileExistsError as exc:
+            self.stale_exclusive_nodes.add(node)
+            raise RuntimeError(f"unconfirmed exclusive owner for {node}: {marker}") from exc
+
+    def remove_exclusive_owner_marker(self, workflow: Workflow, job: SlurmJob, node: str) -> bool:
+        try:
+            marker = self.exclusive_owner_path(node)
+            marker.unlink(missing_ok=True)
+            self.sync_directory(marker.parent)
+        except OSError as exc:
+            if not job.exclusive_owner_error_recorded:
+                job.exclusive_owner_error_recorded = True
+                workflow.add_error("infrastructure", f"could not clear exclusive owner for {node}: {exc}")
+            return False
+        return True
+
+    def start_background(self, coroutine) -> asyncio.Task:
         task = asyncio.create_task(coroutine)
         self.background_tasks.add(task)
         task.add_done_callback(self.background_tasks.discard)
+        return task
+
+    def start_executor_transfer(self, executor_name: str, coroutine) -> None:
+        # Ordinary transfers still have their original lifetime. Track them
+        # so an exclusive deadline can abort any transfer obstructing the
+        # exclusive executor, including a previous workflow's report.
+        task = self.start_background(coroutine)
+        transfers = self.executor_transfer_tasks.setdefault(executor_name, set())
+        transfers.add(task)
+        task.add_done_callback(transfers.discard)
+
+    def cancel_exclusive_deadline(self, job: SlurmJob) -> None:
+        handle = self.exclusive_deadline_handles.pop(job.slurm_job_id, None)
+        if handle is not None:
+            handle.cancel()
+
+    def arm_exclusive_deadline(self, job: SlurmJob, delay: float) -> None:
+        if job.exclusive_channel_lost or job.exclusive_deadline_expired:
+            return
+        if self.workflows_by_id[job.workflow_id].exclusive_cleanup_confirmed:
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, delay)
+        existing = self.exclusive_deadline_handles.get(job.slurm_job_id)
+        if existing is not None and existing.when() <= deadline:
+            return
+        self.cancel_exclusive_deadline(job)
+        self.exclusive_deadline_handles[job.slurm_job_id] = loop.call_at(
+            deadline, self.exclusive_deadline_reached, job.slurm_job_id,
+        )
+
+    def exclusive_deadline_reached(self, job_id: int) -> None:
+        self.exclusive_deadline_handles.pop(job_id, None)
+        self.start_background(self.expire_exclusive_workflow(self.slurm_jobs_by_id[job_id]))
+
+    async def expire_exclusive_workflow(self, job: SlurmJob) -> None:
+        workflow = self.workflows_by_id[job.workflow_id]
+        if workflow.exclusive_cleanup_confirmed or job.exclusive_deadline_expired or job.exclusive_channel_lost:
+            return
+        node = job.slurm_allocation["executor_name"]
+        if self.exclusive_node_owners.get(node) != job.slurm_job_id:
+            return
+        job.exclusive_deadline_expired = True
+        reason = f"exclusive Job {job.slurm_job_id} cleanup deadline exceeded on {node}; node remains isolated"
+        if workflow.cancelled:
+            # Preserve the cleanup failure even if the soft timeout or an
+            # earlier Slurm termination had already cancelled the workflow.
+            workflow.add_error("infrastructure", reason)
+        job.conclusion = "INFRA_ERROR"
+        # Do not wait for a remote process's EOF or any stalled SSH transfer.
+        # Mark the workflow failed ourselves; the durable node owner remains
+        # until a human verifies the lost scope has stopped.
+        writer = self.executor_channels_by_name.get(node)
+        if writer is not None:
+            try:
+                writer.close()
+            except (OSError, RuntimeError):
+                pass
+        connection = self.executor_connection_tasks.get(node)
+        if connection is not None and not connection.done():
+            connection.cancel()
+        for transfer in tuple(self.executor_transfer_tasks.get(node, ())):
+            transfer.cancel()
+        await self.disconnect_executor_channel(node, writer, reason)
 
     async def send_ci_message(self, workflow: Workflow, message: dict) -> None:
         try:
@@ -599,6 +783,9 @@ class Submitter:
             if not isinstance(task["command"], list) or not task["command"]:
                 raise ValueError("CI task command is empty")
             slurm_resource_args(self.config, task["resources"])
+        exclusive = any(task["resources"].get("exclusive") is True for task in ci_task_list)
+        if exclusive and len(ci_task_list) != 1:
+            raise ValueError("exclusive workflow must contain exactly one task")
         if len(set(task_ids)) != len(task_ids):
             raise ValueError("CI task IDs must be distinct")
         device_filter = device_filter_features(ci_workflow_context)
@@ -634,6 +821,7 @@ class Submitter:
             ci_return_stream=ci_return_stream,
             reporting=reporting,
             device_filter=device_filter,
+            exclusive=exclusive,
         )
         self.workflows_by_id[workflow_id] = workflow
         self.pending_workflow_queue.append(workflow_id)
@@ -863,9 +1051,31 @@ class Submitter:
             print(f"GPU occupancy: could not synchronize shutdown drains: {exc}", file=sys.stderr)
 
     async def poll_slurm_allocations(self) -> None:
+        # A failed scancel must not reopen an exclusive device. Retry a
+        # confirmed cleanup (including pre-dispatch cancellation) until the
+        # reservation release can be established.
+        for job in tuple(self.slurm_jobs_by_id.values()):
+            if not job.exclusive:
+                continue
+            workflow = self.workflows_by_id[job.workflow_id]
+            if workflow.exclusive_cleanup_confirmed:
+                await self.complete_exclusive_cleanup(workflow, job)
+            elif job.finished and not job.dispatched_to_executor:
+                if await self.release_exclusive_allocation(workflow, job):
+                    self.forget_undispatched_exclusive_owner(job)
+
+        def pollable(job):
+            if job.allocation_released or job.exclusive_release_in_flight:
+                return False
+            if job.exclusive and job.dispatched_to_executor:
+                # Execution may be finished; report collection and cleanup
+                # still hold the allocation and are subject to its walltime.
+                return not self.workflows_by_id[job.workflow_id].exclusive_cleanup_confirmed
+            return not job.finished and job.execution_exit_code is None
+
         pending = {
             job_id for job_id, job in self.slurm_jobs_by_id.items()
-            if not job.finished and not job.allocation_released and job.execution_exit_code is None
+            if pollable(job)
         }
         if not pending:
             return
@@ -874,8 +1084,7 @@ class Submitter:
         except (OSError, RuntimeError, TimeoutError) as exc:
             for workflow_id in {
                 self.slurm_jobs_by_id[job_id].workflow_id for job_id in pending
-                if not self.slurm_jobs_by_id[job_id].allocation_released
-                and self.slurm_jobs_by_id[job_id].execution_exit_code is None
+                if pollable(self.slurm_jobs_by_id[job_id])
             }:
                 await self.cancel_ci_workflow(self.workflows_by_id[workflow_id], f"Slurm query failed: {exc}")
             return
@@ -883,17 +1092,25 @@ class Submitter:
             job = self.slurm_jobs_by_id[job_id]
             # A done message can arrive while squeue is running. Its scancel
             # is expected to remove the allocation, not cancel the workflow.
-            if job.finished or job.allocation_released or job.execution_exit_code is not None:
+            if not pollable(job):
                 continue
             workflow = self.workflows_by_id[job.workflow_id]
             state = states.get(job_id)
             # Check running allocations as well as pending ones: a timeout
             # or external release must also stop the real executor process.
             if state not in ACTIVE_SLURM_STATES:
-                job.allocation_released = True
+                if not job.exclusive or state is None or state in TERMINAL_SLURM_STATES:
+                    job.allocation_released = True
                 job.conclusion = "INFRA_ERROR"
-                if not job.dispatched_to_executor:
+                if job.exclusive and job.dispatched_to_executor:
+                    # An earlier Slurm termination also starts a bounded
+                    # cleanup window. It must not extend the existing hard
+                    # deadline for the exclusive job.
+                    self.arm_exclusive_deadline(job, EXCLUSIVE_CLEANUP_GRACE_MINUTES * 60)
+                if not job.dispatched_to_executor and job.allocation_released:
                     job.finished = True
+                    if job.exclusive:
+                        self.forget_undispatched_exclusive_owner(job)
                     await self.log_job(workflow, job, f"Slurm Job {job_id} ended: {state or 'not in queue'}")
                 await self.cancel_ci_workflow(workflow, f"Slurm Job {job_id} ended: {state or 'not in queue'}")
                 continue
@@ -915,6 +1132,16 @@ class Submitter:
         node = allocation["executor_name"]
         if node not in self.config.executor_names:
             raise ValueError(f"no executor configured for {node}")
+        if node in self.stale_exclusive_nodes:
+            raise RuntimeError(f"unconfirmed exclusive owner for {node}: {self.exclusive_owner_path(node)}")
+        owner = self.exclusive_node_owners.get(node)
+        if owner is not None and owner != job.slurm_job_id:
+            # Slurm may already have allocated another job if the previous
+            # exclusive allocation hit its time limit. Never start it while
+            # that executor's exclusive scope/cleanup remains unconfirmed.
+            return
+        if job.exclusive:
+            self.reserve_exclusive_owner(job, node)
         writer = self.executor_channels_by_name.get(node)
         if writer is None:
             if node in self.connecting_executor_names:
@@ -924,7 +1151,7 @@ class Submitter:
         job.dispatched_to_executor = True
         job.allocated_at = time.monotonic()
         workflow.participating_executor_names.add(node)
-        await send_message(writer, {
+        message = {
             "type": "task",
             "workflow_id": workflow.workflow_id,
             "repository": workflow.repository_name,
@@ -934,7 +1161,11 @@ class Submitter:
             "env": task.get("env", {}),
             "task_inputs": task.get("task_inputs", {}),
             "allocation": {key: allocation[key] for key in ("cpu_ids", "gpu_ids", "memory")},
-        })
+        }
+        if job.exclusive:
+            message.update(exclusive=True, deadline_epoch=allocation["deadline_epoch"])
+            self.arm_exclusive_deadline(job, allocation["deadline_epoch"] + EXCLUSIVE_CLEANUP_GRACE_MINUTES * 60 - time.time())
+        await send_message(writer, message)
         await self.log_job(workflow, job, f"{task['task_id']}: allocated on {node}")
 
     def start_executor_channels(self) -> None:
@@ -945,7 +1176,7 @@ class Submitter:
                 print(f"executor {name}: SSH target, path or private key is missing; not connecting", file=sys.stderr)
                 continue
             self.connecting_executor_names.add(name)
-            self.start_background(self.connect_executor_channel(name))
+            self.executor_connection_tasks[name] = self.start_background(self.connect_executor_channel(name))
 
     async def connect_executor_channel(self, executor_name: str) -> None:
         process = None
@@ -965,8 +1196,10 @@ class Submitter:
         finally:
             self.connecting_executor_names.discard(executor_name)
             if process is not None:
-                process.stdin.close()
-                await stop_ssh_process(process)
+                try:
+                    process.stdin.close()
+                finally:
+                    await stop_ssh_process(process)
 
     async def accept_executor_channel(
         self, executor_name: str, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
@@ -981,26 +1214,46 @@ class Submitter:
             while message := await read_message(reader):
                 await self.handle_executor_message(executor_name, message)
         finally:
-            self.executor_channels_by_name.pop(executor_name, None)
-            self.forget_gpu_status(executor_name)
-            # A lost device cannot confirm an executing process has stopped.
-            # Do not manually free that reservation for another process.
-            affected = []
-            for workflow in tuple(self.workflows_by_id.values()):
-                if workflow.workflow_phase == "FINISHED" or executor_name not in workflow.participating_executor_names:
-                    continue
-                if executor_name in workflow.received_report_executor_names:
-                    continue
-                workflow.received_report_executor_names.add(executor_name)
-                workflow.report_states[executor_name] = "FAILED"
-                for job_id in workflow.slurm_job_ids:
-                    job = self.slurm_jobs_by_id[job_id]
-                    if not job.finished and job.dispatched_to_executor and job.slurm_allocation["executor_name"] == executor_name:
-                        job.conclusion = "INFRA_ERROR"
-                        job.finished = True
-                affected.append(workflow)
-            for workflow in affected:
-                await self.cancel_ci_workflow(workflow, f"executor {executor_name} disconnected")
+            await self.disconnect_executor_channel(executor_name, writer, f"executor {executor_name} disconnected")
+
+    async def disconnect_executor_channel(self, executor_name: str, writer, reason: str) -> None:
+        # The exclusive watchdog may already have retired this channel and
+        # failed its workflows. The later SSH EOF must not repeat those
+        # transitions or disconnect a newer channel.
+        if self.executor_channels_by_name.get(executor_name) is not writer:
+            return
+        self.executor_channels_by_name.pop(executor_name, None)
+        self.forget_gpu_status(executor_name)
+        owner = self.exclusive_node_owners.get(executor_name)
+        owner_workflow_id = None
+        if owner is not None:
+            job = self.slurm_jobs_by_id[owner]
+            owner_workflow_id = job.workflow_id
+            if job.dispatched_to_executor:
+                job.exclusive_channel_lost = True
+                self.cancel_exclusive_deadline(job)
+        # A lost device cannot confirm an executing process has stopped.
+        # Do not manually free that reservation for another process.
+        affected = []
+        for workflow in tuple(self.workflows_by_id.values()):
+            if workflow.workflow_phase == "FINISHED" or executor_name not in workflow.participating_executor_names:
+                continue
+            if executor_name in workflow.received_report_executor_names:
+                continue
+            workflow.received_report_executor_names.add(executor_name)
+            workflow.report_states[executor_name] = "FAILED"
+            for job_id in workflow.slurm_job_ids:
+                job = self.slurm_jobs_by_id[job_id]
+                if not job.finished and job.dispatched_to_executor and job.slurm_allocation["executor_name"] == executor_name:
+                    job.conclusion = "INFRA_ERROR"
+                    job.finished = True
+            affected.append(workflow)
+        if owner_workflow_id is not None:
+            # Complete the exclusive failure before cancellation of an old
+            # multi-device workflow can await unrelated devices.
+            affected.sort(key=lambda workflow: workflow.workflow_id != owner_workflow_id)
+        for workflow in affected:
+            await self.cancel_ci_workflow(workflow, reason)
 
     def executor_job(self, executor_name: str, slurm_job_id: int) -> SlurmJob:
         job = self.slurm_jobs_by_id[slurm_job_id]
@@ -1022,10 +1275,32 @@ class Submitter:
                 raise ValueError("executor requested the wrong repository")
             if executor_name not in workflow.source_transfers_in_flight:
                 workflow.source_transfers_in_flight.add(executor_name)
-                self.start_background(self.send_repository_source(workflow, executor_name))
+                self.start_executor_transfer(executor_name, self.send_repository_source(workflow, executor_name))
         elif message["type"] == "report_ready":
             workflow = self.assigned_workflow(executor_name, message["workflow_id"], "COLLECTING_REPORTS")
-            self.start_background(self.receive_executor_report(workflow, executor_name, message.get("error")))
+            if workflow.exclusive:
+                if workflow.exclusive_report_started:
+                    raise ValueError("duplicate exclusive workflow report")
+                if message.get("error") is not None and not isinstance(message["error"], str):
+                    raise ValueError("invalid exclusive workflow report error")
+                workflow.exclusive_report_started = True
+            self.start_executor_transfer(executor_name, self.receive_executor_report(workflow, executor_name, message.get("error")))
+        elif message["type"] == "workflow_cleanup_done":
+            workflow = self.assigned_workflow(executor_name, message["workflow_id"], "COLLECTING_REPORTS")
+            if not workflow.exclusive or not workflow.exclusive_report_received or workflow.exclusive_cleanup_confirmed:
+                raise ValueError("unexpected exclusive workflow cleanup acknowledgement")
+            job = self.slurm_jobs_by_id[workflow.slurm_job_ids[0]]
+            if self.exclusive_node_owners.get(executor_name) != job.slurm_job_id:
+                raise ValueError("exclusive workflow does not own this executor")
+            if job.exclusive_deadline_expired or job.exclusive_channel_lost:
+                raise ValueError("exclusive cleanup acknowledgement arrived after channel failure")
+            error = message.get("error")
+            if error is not None and not isinstance(error, str):
+                raise ValueError("invalid workflow cleanup error")
+            workflow.exclusive_cleanup_error = error
+            workflow.exclusive_cleanup_confirmed = True
+            self.cancel_exclusive_deadline(job)
+            await self.complete_exclusive_cleanup(workflow, job)
         else:
             raise ValueError(f"unknown executor message: {message['type']!r}")
 
@@ -1052,17 +1327,26 @@ class Submitter:
     async def send_repository_source(self, workflow: Workflow, executor_name: str) -> None:
         writer = self.executor_channels_by_name.get(executor_name)
         error = None
+        archive_complete = False
+        archive_cancelled = False
         try:
             if writer is None:
                 raise ConnectionError("executor source channel closed")
             with tempfile.TemporaryFile() as stream:
                 await asyncio.to_thread(archive_repository, workflow.repository_source_dir, stream)
+                archive_complete = True
                 await self.transfer_ssh(executor_name, "receive-source", workflow.repository_name,
                                         workflow.workflow_id, stdin=stream)
+        except asyncio.CancelledError:
+            # Cancelling to_thread does not stop the producer. Preserve the
+            # private source snapshot if it might still be reading it.
+            archive_cancelled = not archive_complete
+            raise
         except (OSError, ValueError, RuntimeError, tarfile.TarError) as exc:
             error = str(exc)
         finally:
-            workflow.source_transfers_in_flight.discard(executor_name)
+            if not archive_cancelled:
+                workflow.source_transfers_in_flight.discard(executor_name)
         if writer is not None:
             try:
                 await send_message(writer, {
@@ -1088,6 +1372,11 @@ class Submitter:
                     await asyncio.to_thread(extract_executor_report, stream, workflow.workflow_result_dir / executor_name)
             except (OSError, ValueError, RuntimeError, tarfile.TarError) as exc:
                 error = str(exc)
+        if workflow.exclusive:
+            # Record before sending the acknowledgement: the executor can
+            # complete cleanup while the acknowledgement is draining.
+            workflow.exclusive_report_received = True
+            workflow.exclusive_report_error = error
         if writer is not None:
             try:
                 await send_message(writer, {
@@ -1096,6 +1385,11 @@ class Submitter:
             except (OSError, RuntimeError) as exc:
                 error = error or str(exc)
                 writer.close()
+        if workflow.exclusive:
+            # An uploaded report is not confirmation that the executor has
+            # finished deleting its workspace. The cleanup message completes
+            # this path; a lost connection leaves the node gate in place.
+            return
         # The SSH channel may have failed and already marked this report as
         # unavailable while an independent transfer was running.
         if workflow.workflow_phase == "FINISHED" or executor_name in workflow.received_report_executor_names:
@@ -1138,7 +1432,8 @@ class Submitter:
             )
         # The executor has confirmed the actual child process exited; only
         # now release the allocation, irrespective of its Slurm job state.
-        await self.release_slurm_job(workflow, job)
+        if not job.exclusive:
+            await self.release_slurm_job(workflow, job)
         job.finished = True
         if execution_exit_code:
             workflow.add_error("task", f"{job.ci_task['task_id']} exited with {execution_exit_code}",
@@ -1155,9 +1450,109 @@ class Submitter:
         except (OSError, RuntimeError, TimeoutError) as exc:
             workflow.add_error("infrastructure", f"could not release Job {job.slurm_job_id}: {exc}")
 
+    async def release_exclusive_allocation(self, workflow: Workflow, job: SlurmJob) -> bool:
+        """Release only after the exclusive scope/cleanup has been confirmed.
+
+        A timeout may already have released the allocation. A failed cancel
+        is not proof of release, and must not reopen the executor gate.
+        """
+        if job.allocation_released:
+            return True
+        if job.exclusive_release_in_flight:
+            return False
+        job.exclusive_release_in_flight = True
+        try:
+            error = None
+            if not job.exclusive_release_requested:
+                try:
+                    await self.slurm.release_slurm_job(job.slurm_job_id)
+                    job.exclusive_release_requested = True
+                except (OSError, RuntimeError, TimeoutError) as exc:
+                    error = exc
+            try:
+                state = (await self.slurm.query_slurm_jobs({job.slurm_job_id})).get(job.slurm_job_id)
+                # A successful scancel is only an accepted cancellation
+                # request. Confirm it has actually left the active or
+                # transitional states before opening the executor gate.
+                if state is None or state in TERMINAL_SLURM_STATES:
+                    job.allocation_released = True
+                    return True
+            except (OSError, RuntimeError, TimeoutError) as exc:
+                error = error or exc
+            if error is not None and not job.exclusive_release_error_recorded:
+                job.exclusive_release_error_recorded = True
+                workflow.add_error("infrastructure", f"could not release exclusive Job {job.slurm_job_id}: {error}")
+            return False
+        finally:
+            job.exclusive_release_in_flight = False
+
+    def forget_undispatched_exclusive_owner(self, job: SlurmJob) -> None:
+        # No task message was sent, so the local executor has no gate to
+        # clear. Still wait for confirmation that Slurm released the job.
+        if job.dispatched_to_executor or not job.allocation_released:
+            return
+        node = (job.slurm_allocation or {}).get("executor_name")
+        if self.exclusive_node_owners.get(node) == job.slurm_job_id:
+            if self.remove_exclusive_owner_marker(self.workflows_by_id[job.workflow_id], job, node):
+                self.exclusive_node_owners.pop(node)
+
+    async def complete_exclusive_cleanup(self, workflow: Workflow, job: SlurmJob) -> None:
+        if not workflow.exclusive_cleanup_confirmed or workflow.exclusive_completion_in_flight:
+            return
+        if workflow.workflow_phase not in {"COLLECTING_REPORTS", "FINISHED"}:
+            return
+        node = job.slurm_allocation["executor_name"]
+        if self.exclusive_node_owners.get(node) != job.slurm_job_id:
+            return
+        workflow.exclusive_completion_in_flight = True
+        try:
+            if not await self.release_exclusive_allocation(workflow, job):
+                return
+            if not self.remove_exclusive_owner_marker(workflow, job, node):
+                return
+            if not job.exclusive_channel_lost:
+                writer = self.executor_channels_by_name.get(node)
+                if writer is None:
+                    return
+                try:
+                    await send_message(writer, {"type": "exclusive_released", "workflow_id": workflow.workflow_id})
+                except (OSError, RuntimeError):
+                    writer.close()
+                    return
+            # Open controller dispatch only after the executor release was
+            # sent. Subsequent task messages on the same channel follow it.
+            self.exclusive_node_owners.pop(node)
+            if job.exclusive_channel_lost:
+                # The executor already confirmed cleanup before disconnecting.
+                # A new executor need not acknowledge release of the old
+                # workflow. The disconnected workflow is reported failed by
+                # the channel handler, even if it had already finalized.
+                return
+            error = workflow.exclusive_report_error
+            cleanup_error = workflow.exclusive_cleanup_error
+            if error is None and cleanup_error is None:
+                await self.register_executor_report(workflow.workflow_id, node)
+            else:
+                workflow.received_report_executor_names.add(node)
+                await self.log_report(workflow, node, "FAILED")
+                details = "; ".join(value for value in (error, cleanup_error) if value is not None)
+                if workflow.cancelled:
+                    # A prior timeout/cancellation must not hide failure of
+                    # the executor's report or cleanup.
+                    workflow.add_error("report", f"{node}: {details}")
+                else:
+                    await self.cancel_ci_workflow(workflow, f"{node}: {details}")
+                self.maybe_finalize_workflow(workflow)
+        finally:
+            workflow.exclusive_completion_in_flight = False
+
     async def finish_undispatched_job(self, workflow: Workflow, job: SlurmJob) -> None:
         if not job.finished and not job.dispatched_to_executor:
-            await self.release_slurm_job(workflow, job)
+            if job.exclusive:
+                if await self.release_exclusive_allocation(workflow, job):
+                    self.forget_undispatched_exclusive_owner(job)
+            else:
+                await self.release_slurm_job(workflow, job)
             job.finished = True
             job.conclusion = "CANCELLED"
             await self.log_job(workflow, job, f"{job.ci_task['task_id']}: cancelled before dispatch")
@@ -1388,6 +1783,7 @@ class Submitter:
             raise RuntimeError(f"submitter socket already exists: {config.submitter_socket_path}")
         # The controller is already ready; only this daemon owns workflow
         # tokens. Restore defaults before accepting either old or new clients.
+        self.initialize_exclusive_owners()
         await self.initialize_gpu_occupancy()
         await self.initialize_device_admission()
         server = await asyncio.start_unix_server(
@@ -1416,6 +1812,9 @@ class Submitter:
                         next_cleanup = time.monotonic() + 3600
                     await asyncio.sleep(config.poll_interval)
         finally:
+            for handle in self.exclusive_deadline_handles.values():
+                handle.cancel()
+            self.exclusive_deadline_handles.clear()
             for task in tuple(self.background_tasks):
                 task.cancel()
             if self.background_tasks:

@@ -12,10 +12,13 @@ import tarfile
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 import executor
+import gpu_occupancy
 import job_worker
 
 
@@ -46,6 +49,100 @@ def source_archive(files):
     return stream.getvalue()
 
 
+class GpuOccupancyTests(unittest.TestCase):
+    # Intentionally reverse PCI order: NVIDIA's enumeration is not the map's
+    # PCI_BUS_ID CUDA order. UUIDs are fictional GPU identities.
+    gpu_a = "GPU-11111111-1111-1111-1111-111111111111"
+    gpu_b = "GPU-22222222-2222-2222-2222-222222222222"
+    gpu_c = "GPU-33333333-3333-3333-3333-333333333333"
+    gpu_d = "GPU-44444444-4444-4444-4444-444444444444"
+    inventory = "\n".join(f"{identity}, 00000000:{bus}:00.0"
+                          for identity, bus in ((gpu_d, "40"), (gpu_c, "30"),
+                                                (gpu_b, "20"), (gpu_a, "10")))
+
+    def probe(self, mapping, processes, scopes, *, inventory=None, active=None):
+        with patch.object(gpu_occupancy.subprocess, "run", side_effect=[
+            subprocess.CompletedProcess([], 0, self.inventory if inventory is None else inventory),
+            subprocess.CompletedProcess([], 0, processes),
+        ]) as query, patch.object(gpu_occupancy, "_process_scopes", side_effect=scopes):
+            states = gpu_occupancy.check_gpu_occupancy(mapping, active or {})
+        if query.call_count == 2:
+            self.assertEqual([call.args[0] for call in query.call_args_list], [
+                ["nvidia-smi", "--query-gpu=uuid,pci.bus_id", "--format=csv,noheader,nounits"],
+                ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader,nounits"],
+            ])
+            for call in query.call_args_list:
+                self.assertTrue(call.kwargs["check"])
+                self.assertTrue(0 < call.kwargs["timeout"] <= gpu_occupancy.PROBE_TIMEOUT)
+        return states
+
+    def test_uuid_pci_mapping_and_scope_allocation(self):
+        own_scope = "ci-job-12-100.scope"
+        processes = "\n".join((
+            f"{self.gpu_a}, 1000", f"{self.gpu_b}, 1001", f"{self.gpu_c}, 1002",
+            f"{self.gpu_d}, 1003",
+        ))
+        scopes = {
+            1000: {own_scope},                 # CI job on its correct card.
+            1001: {own_scope},                 # Same CI job on an unassigned card.
+            1002: {own_scope + "-other"},      # Not the exact known scope.
+            1003: {"ordinary.scope"},          # External process.
+        }
+        self.assertEqual(self.probe(
+            {0: [1], 1: 0, 2: 2}, processes, scopes.__getitem__, active={own_scope: {1}},
+        ), {"0": "busy", "1": "free", "2": "busy"})
+
+    def test_unknown_process_scope_and_external_process_override(self):
+        def scopes(pid):
+            if pid in (1000, 1001):
+                raise PermissionError("proc cgroup unavailable")
+            return {"not-ci"}
+        processes = "\n".join((f"{self.gpu_a}, 1000", f"{self.gpu_b}, 1001", f"{self.gpu_b}, 1002"))
+        self.assertEqual(self.probe({0: 0, 1: 1, 2: 2}, processes, scopes),
+                         {"0": "unknown", "1": "busy", "2": "free"})
+        active = {"ci-job-1-2.scope": {1}, "ci-job-2-3.scope": {1}}
+        self.assertEqual(self.probe(
+            {0: 0, 1: 1, 2: 2}, f"{self.gpu_a}, N/A\n{self.gpu_b}, 1000",
+            lambda _pid: set(active), active=active,
+        ), {"0": "unknown", "1": "unknown", "2": "free"})
+
+    def test_failed_probe_does_not_report_free(self):
+        for error in (OSError("missing command"), subprocess.TimeoutExpired("nvidia-smi", 2),
+                      subprocess.CalledProcessError(1, "nvidia-smi")):
+            for inventory_ok in (False, True):
+                responses = [subprocess.CompletedProcess([], 0, self.inventory)] if inventory_ok else []
+                with self.subTest(error=type(error), inventory_ok=inventory_ok), patch.object(
+                    gpu_occupancy.subprocess, "run", side_effect=[*responses, error],
+                ):
+                    self.assertEqual(gpu_occupancy.check_gpu_occupancy({0: 0, 1: 1}, {}),
+                                     {"0": "unknown", "1": "unknown"})
+
+    def test_incomplete_or_ambiguous_queries_are_unknown(self):
+        for inventory, mapping, processes in (
+            ("", {0: 0, 1: 1}, ""),
+            (self.inventory, {0: 0, 1: 4}, ""),
+            (self.inventory, {0: 0, 1: 0}, ""),
+            (self.inventory, {0: [0, 1], 1: 2}, ""),
+            (self.inventory, {0: 0, 1: 1}, "malformed"),
+            (self.inventory, {0: 0, 1: 1}, "GPU-not-in-inventory, 2000"),
+            (f"{self.gpu_a}, 00000000:10:00.0\n{self.gpu_b}, 00000000:10:00.0", {0: 0, 1: 1}, ""),
+        ):
+            with self.subTest(inventory=inventory, mapping=mapping, processes=processes):
+                self.assertEqual(self.probe(mapping, processes, {}, inventory=inventory),
+                                 {"0": "unknown", "1": "unknown"})
+
+    def test_process_cgroup_path_component_is_exact(self):
+        with patch.object(Path, "read_text", return_value="0::/user.slice/ci-job-1-2.scope/child\n"):
+            self.assertIn("ci-job-1-2.scope", gpu_occupancy._process_scopes(1000))
+        with patch.object(Path, "read_text", return_value="0::/user.slice/ci-job-1-2.scope-extra\n"):
+            self.assertNotIn("ci-job-1-2.scope", gpu_occupancy._process_scopes(1000))
+
+    def test_no_configured_gpus_do_not_query(self):
+        with patch.object(gpu_occupancy.subprocess, "run") as query:
+            self.assertEqual(gpu_occupancy.check_gpu_occupancy({}, {}), {})
+            query.assert_not_called()
+
+
 class ExecutorTests(unittest.TestCase):
     def config(self, root):
         return executor.ExecutorConfig(
@@ -59,6 +156,63 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(executor.resolve_local_job_resources(
             {"cpu_ids": [0, 1], "gpu_ids": [0], "memory": 64}, config,
         ), {"os_cpu_ids": [0, 8, 2], "cuda_device_ids": [1], "memory_limit": 64})
+
+    def test_gpu_monitor_reports_immediately_then_every_three_seconds(self):
+        async def exercise():
+            device = executor.Executor(self.config(Path("/tmp/ci")))
+            for job_id in (1, 2):
+                message = assigned_job(job_id, "workflow", "repo")
+                message["allocation"]["gpu_ids"] = [0]
+                device.accept_assigned_job(message)
+                device.executor_jobs_by_slurm_id[job_id].job_worker_process = SimpleNamespace(pid=100 + job_id)
+            device.executor_jobs_by_slurm_id[2].execution_exit_code = 0
+            device.send_to_submitter = AsyncMock()
+            states = {"0": "free", "1": "busy"}
+            with patch.object(executor, "check_gpu_occupancy", side_effect=[states, RuntimeError()]) as probe, \
+                    patch.object(executor, "monotonic", side_effect=[0.0, 0.25, 3.0, 3.25]), \
+                    patch.object(executor.asyncio, "sleep", new=AsyncMock(
+                        side_effect=[None, asyncio.CancelledError()])) as sleep:
+                with self.assertRaises(asyncio.CancelledError):
+                    await device.report_gpu_occupancy()
+
+            self.assertEqual(executor.GPU_STATUS_INTERVAL, 3.0)
+            self.assertEqual(probe.call_count, 2)
+            for call in probe.call_args_list:
+                self.assertEqual(call.args, ({0: 1, 1: 0}, {"ci-job-1-101.scope": frozenset({0})}))
+            self.assertEqual([call.args[0] for call in device.send_to_submitter.await_args_list], [
+                {"type": "gpu_status", "gpus": states},
+                {"type": "gpu_status", "gpus": {"0": "unknown", "1": "unknown"}},
+            ])
+            self.assertEqual(sleep.await_count, 2)
+            self.assertEqual([call.args[0] for call in sleep.await_args_list], [2.75, 2.75])
+        asyncio.run(exercise())
+
+    def test_gpu_monitor_startup_keeps_ready_message_and_skips_cpu_nodes(self):
+        async def idle():
+            await asyncio.Future()
+
+        async def exercise(root, gpu_enabled):
+            config = self.config(root)
+            if not gpu_enabled:
+                config = replace(config, slurm_gpu_to_cuda_device={})
+            device = executor.Executor(config)
+            device.controller_input_transport = Mock()
+            device.open_controller_channel = AsyncMock()
+            device.send_to_submitter = AsyncMock()
+            device.receive_submitter_messages = AsyncMock(side_effect=idle if gpu_enabled else None)
+            device.prepare_queued_jobs = AsyncMock(side_effect=idle)
+            device.report_executor_progress = AsyncMock(side_effect=idle)
+            device.finish_queued_workflows = AsyncMock(side_effect=idle)
+            device.report_gpu_occupancy = AsyncMock()
+            await asyncio.wait_for(device.run_executor(), 2)
+            device.send_to_submitter.assert_awaited_once_with({"type": "ready", "executor_name": "node"})
+            self.assertEqual(device.report_gpu_occupancy.await_count, int(gpu_enabled))
+            device.controller_input_transport.close.assert_called_once()
+
+        with tempfile.TemporaryDirectory() as directory:
+            for gpu_enabled in (False, True):
+                with self.subTest(gpu_enabled=gpu_enabled):
+                    asyncio.run(exercise(Path(directory), gpu_enabled))
 
     def test_workflow_environment_paths(self):
         with tempfile.TemporaryDirectory() as directory:

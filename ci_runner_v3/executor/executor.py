@@ -15,6 +15,10 @@ import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic
+
+from gpu_occupancy import GPU_STATUS_INTERVAL, check_gpu_occupancy
+from job_worker import job_scope_name
 
 
 PROGRESS_INTERVAL = 5
@@ -496,6 +500,25 @@ class Executor:
             if jobs:
                 await self.send_to_submitter({"type": "progress", "jobs": jobs})
 
+    async def report_gpu_occupancy(self):
+        mapping = self.config.slurm_gpu_to_cuda_device
+        while True:
+            started = monotonic()
+            # Snapshot live allocations before probing off the event loop.
+            active_scopes = {
+                job_scope_name(job.slurm_job_id, job.job_worker_process.pid):
+                    frozenset(job.slurm_allocation["gpu_ids"])
+                for job in self.executor_jobs_by_slurm_id.values()
+                if job.execution_exit_code is None and job.job_worker_process is not None
+            }
+            try:
+                states = await asyncio.to_thread(check_gpu_occupancy, mapping, active_scopes)
+            except Exception:
+                # An unexpected local probe failure must not stop CI execution.
+                states = {str(index): "unknown" for index in mapping}
+            await self.send_to_submitter({"type": "gpu_status", "gpus": states})
+            await asyncio.sleep(max(0.0, GPU_STATUS_INTERVAL - (monotonic() - started)))
+
     def collect_device_workflow_report(self, workflow):
         jobs = [self.executor_jobs_by_slurm_id[job_id] for job_id in workflow.slurm_job_ids]
         for job in jobs:
@@ -576,6 +599,8 @@ class Executor:
             self.receive_submitter_messages, self.prepare_queued_jobs,
             self.report_executor_progress, self.finish_queued_workflows,
         )]
+        if self.config.slurm_gpu_to_cuda_device:
+            tasks.append(asyncio.create_task(self.report_gpu_occupancy()))
         try:
             completed, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in completed:

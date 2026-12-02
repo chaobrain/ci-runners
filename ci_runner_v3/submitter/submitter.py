@@ -29,6 +29,9 @@ from workflow_report import organize_report, validate_reporting
 JSON_LINE_LIMIT = 64 * 1024 * 1024
 ACTIVE_SLURM_STATES = {"PENDING", "CONFIGURING", "RUNNING"}
 GENERAL_FEATURE = "ci_general"
+GPU_MONITOR_INTERVAL = 3.0
+GPU_STATUS_TTL = 9.0
+GPU_DRAIN_REASON = "ci_gpu_occupancy"
 
 
 def path_component(value: str) -> str:
@@ -276,6 +279,57 @@ def parse_slurm_node_features(output: str) -> dict[str, NodeFeatures]:
     return result
 
 
+def parse_slurm_gpu_indices(output: str) -> dict[str, frozenset[int]]:
+    """Enumerate the configured device indices (not just allocated GPUs).
+
+    The private controller configures each GPU with a device File. Its GRES
+    indices are node-local indices over all GPU types, not CUDA ordinals.
+    """
+    result = {}
+    for line in output.splitlines():
+        node_field = re.match(r"\s*NodeName=(\S+)", line)
+        if node_field is None:
+            continue
+        node = path_component(node_field[1])
+        gres_field = re.search(r"(?:^|\s)Gres=(\S+)", line)
+        if gres_field is None or node in result:
+            raise ValueError(f"invalid GPU inventory for {node}")
+        count = 0
+        # Socket affinity such as (S:0,2-3) can contain commas itself.
+        for entry in re.split(r",(?![^()]*\))", gres_field[1]):
+            if entry == "gpu" or entry.startswith("gpu:"):
+                match = re.fullmatch(r"gpu(?::[^:(),]+)?:(\d+)(?:\([^()]*\))*", entry)
+                if match is None:
+                    raise ValueError(f"invalid configured GPU GRES for {node}: {entry!r}")
+                count += int(match[1])
+        result[node] = frozenset(range(count))
+    return result
+
+
+def parse_slurm_drained_gpus(output: str) -> dict[tuple[str, int], str]:
+    """Read native 26.11 device drains, including typed GRES and index ranges."""
+    result = {}
+    if output.strip() == "No drained TRES in the system":
+        return result
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        # The Reason field is last, and may contain spaces and quotes. Keep it
+        # verbatim: only our exact (unquoted, single-word) marker is ours.
+        fields_text, _, reason = line.strip().partition(" Reason=")
+        fields = dict(part.split("=", 1) for part in fields_text.split())
+        node = path_component(fields["NodeName"])
+        tres = fields["TresName"]
+        if tres != "gres/gpu" and not tres.startswith("gres/gpu:"):
+            continue
+        for index in expand_slurm_ids(fields["Index"]):
+            key = (node, index)
+            if key in result:
+                raise ValueError(f"duplicate drained GPU: {key}")
+            result[key] = reason
+    return result
+
+
 class Slurm:
     """Run client commands in the configured Slurm environment, without executing jobs."""
 
@@ -355,6 +409,31 @@ class Slurm:
             wanted = old | {GENERAL_FEATURE} if enabled else old - {GENERAL_FEATURE}
             if wanted != old:
                 await self.run("scontrol", "update", f"NodeName={node}", f"{key}={','.join(sorted(wanted))}")
+
+    async def read_gpu_indices(self) -> dict[str, frozenset[int]]:
+        output = await self.run("scontrol", "show", "nodes", "-o")
+        try:
+            nodes = parse_slurm_gpu_indices(output)
+        except (KeyError, ValueError) as exc:
+            raise RuntimeError(f"invalid Slurm GPU inventory: {exc}") from exc
+        missing = self.config.executor_names - nodes.keys()
+        if missing:
+            raise RuntimeError("Slurm has not registered CI nodes: " + ", ".join(sorted(missing)))
+        return {name: nodes[name] for name in sorted(self.config.executor_names)}
+
+    async def read_drained_gpus(self) -> dict[tuple[str, int], str]:
+        output = await self.run("scontrol", "show", "drainedtres", "TresName=gres/gpu")
+        try:
+            return parse_slurm_drained_gpus(output)
+        except (KeyError, ValueError) as exc:
+            raise RuntimeError(f"invalid Slurm GPU drain report: {exc}") from exc
+
+    async def set_gpu_drained(self, node: str, index: int, drained: bool) -> None:
+        if node not in self.config.executor_names or type(index) is not int or index < 0:
+            raise ValueError("invalid CI GPU selector")
+        args = ("Action=Drain", f"Reason={GPU_DRAIN_REASON}") if drained else ("Action=Resume",)
+        await self.run("scontrol", "update", "TresName=gres/gpu",
+                       f"NodeName={node}", f"Index={index}", *args)
 
 
 @dataclass
@@ -443,6 +522,9 @@ class Submitter:
         self.device_filter_tokens: dict[str, set[str]] = {}
         # A failed restoration is kept for a subsequent cleanup attempt.
         self.device_filter_restore_pending: set[str] = set()
+        self.gpu_indices: dict[str, frozenset[int]] = {}
+        self.gpu_status: dict[str, tuple[float, dict[int, str]]] = {}
+        self.gpu_status_changed = asyncio.Event()
 
     def start_background(self, coroutine) -> None:
         task = asyncio.create_task(coroutine)
@@ -697,6 +779,85 @@ class Submitter:
                 except (OSError, RuntimeError, TimeoutError) as exc:
                     print(f"Could not retry device admission for {node}: {exc}", file=sys.stderr)
 
+    def record_gpu_status(self, node: str, raw: object) -> None:
+        indices = self.gpu_indices.get(node, frozenset())
+        if not indices:
+            return
+        # Trust the authenticated channel identity and known controller
+        # inventory, never resource selectors supplied by a client.
+        if not isinstance(raw, dict) or raw.keys() - {str(index) for index in indices}:
+            raw = {}
+        states = {}
+        for index in indices:
+            state = raw.get(str(index))
+            states[index] = state if isinstance(state, str) and state in ("free", "busy", "unknown") else "unknown"
+        now = time.monotonic()
+        previous = self.gpu_status.get(node)
+        self.gpu_status[node] = (now, states)
+        if previous is None or now - previous[0] >= GPU_STATUS_TTL or previous[1] != states:
+            self.gpu_status_changed.set()
+
+    def forget_gpu_status(self, node: str) -> None:
+        self.gpu_status.pop(node, None)
+        if self.gpu_indices.get(node):
+            self.gpu_status_changed.set()
+
+    def gpu_is_free(self, node: str, index: int) -> bool:
+        record = self.gpu_status.get(node)
+        return bool(
+            node in self.executor_channels_by_name and record is not None
+            and time.monotonic() - record[0] < GPU_STATUS_TTL
+            and record[1].get(index) == "free"
+        )
+
+    async def reconcile_gpu_occupancy(self, *, strict: bool = False) -> None:
+        if not any(self.gpu_indices.values()):
+            return
+        # Query native state on every pass, including after failed writes.
+        # Never replace a manual/maintenance drain with our own marker.
+        drained = await self.slurm.read_drained_gpus()
+        for node, indices in self.gpu_indices.items():
+            for index in sorted(indices):
+                key = (node, index)
+                wanted = not self.gpu_is_free(node, index)
+                if (wanted and key not in drained) or (not wanted and drained.get(key) == GPU_DRAIN_REASON):
+                    try:
+                        await self.slurm.set_gpu_drained(node, index, wanted)
+                    except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+                        if strict:
+                            raise
+                        print(f"GPU occupancy: could not update {node} IDX {index}: {exc}", file=sys.stderr)
+
+    async def initialize_gpu_occupancy(self) -> None:
+        # Before accepting any new workflows, block cards whose occupancies
+        # are still unknown. A monitor restart is not evidence of free GPUs.
+        self.gpu_indices = await self.slurm.read_gpu_indices()
+        await self.reconcile_gpu_occupancy(strict=True)
+
+    async def monitor_gpu_occupancy(self) -> None:
+        # This independent task never runs in the executor message handler or
+        # changes a submitted job's lifetime.
+        while True:
+            deadline = time.monotonic() + GPU_MONITOR_INTERVAL
+            self.gpu_status_changed.clear()
+            try:
+                await self.reconcile_gpu_occupancy()
+            except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+                print(f"GPU occupancy: could not read actual drains: {exc}", file=sys.stderr)
+            try:
+                await asyncio.wait_for(self.gpu_status_changed.wait(), timeout=max(0, deadline - time.monotonic()))
+            except TimeoutError:
+                pass
+
+    async def cleanup_gpu_occupancy(self) -> None:
+        # Keep our existing drains, and best-effort block GPUs that cease to
+        # have a live monitor at shutdown. The next serve reads actual state.
+        self.gpu_status.clear()
+        try:
+            await self.reconcile_gpu_occupancy()
+        except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+            print(f"GPU occupancy: could not synchronize shutdown drains: {exc}", file=sys.stderr)
+
     async def poll_slurm_allocations(self) -> None:
         pending = {
             job_id for job_id, job in self.slurm_jobs_by_id.items()
@@ -817,6 +978,7 @@ class Submitter:
                 await self.handle_executor_message(executor_name, message)
         finally:
             self.executor_channels_by_name.pop(executor_name, None)
+            self.forget_gpu_status(executor_name)
             # A lost device cannot confirm an executing process has stopped.
             # Do not manually free that reservation for another process.
             affected = []
@@ -848,6 +1010,8 @@ class Submitter:
         elif message["type"] == "done":
             job = self.executor_job(executor_name, message["job_id"])
             await self.record_executor_job_done(job, message["exit_code"], message.get("failure_kind"))
+        elif message["type"] == "gpu_status":
+            self.record_gpu_status(executor_name, message.get("gpus"))
         elif message["type"] == "source_request":
             workflow = self.assigned_workflow(executor_name, message["workflow_id"], "EXECUTING")
             if message["repository"] != workflow.repository_name:
@@ -1220,6 +1384,7 @@ class Submitter:
             raise RuntimeError(f"submitter socket already exists: {config.submitter_socket_path}")
         # The controller is already ready; only this daemon owns workflow
         # tokens. Restore defaults before accepting either old or new clients.
+        await self.initialize_gpu_occupancy()
         await self.initialize_device_admission()
         server = await asyncio.start_unix_server(
             self.handle_submitter_connection, path=config.submitter_socket_path, limit=JSON_LINE_LIMIT,
@@ -1230,6 +1395,8 @@ class Submitter:
         try:
             async with server:
                 self.start_executor_channels()
+                if any(self.gpu_indices.values()):
+                    self.start_background(self.monitor_gpu_occupancy())
                 while True:
                     await self.submit_queued_ci_workflows()
                     await self.poll_slurm_allocations()
@@ -1250,6 +1417,7 @@ class Submitter:
             if self.background_tasks:
                 await asyncio.gather(*self.background_tasks, return_exceptions=True)
             try:
+                await self.cleanup_gpu_occupancy()
                 await self.cleanup_device_admission()
             finally:
                 config.submitter_socket_path.unlink(missing_ok=True)

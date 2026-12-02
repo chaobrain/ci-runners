@@ -115,7 +115,7 @@ def deploy_executor(args):
     runtime_settings = build_executor_settings(args, node_settings, previous_settings, executor_root)
 
     # Verify the entire standalone bundle before creating runtime directories.
-    for name in ("executor.py", "job_worker.py", "ci_pytest_progress.py"):
+    for name in ("executor.py", "job_worker.py", "ci_pytest_progress.py", "gpu_occupancy.py"):
         if not (bundle_path / name).is_file():
             raise FileNotFoundError(f"Missing executor bundle file: {name}")
     copy_deployment_source(bundle_path, source_path)
@@ -127,7 +127,7 @@ def deploy_executor(args):
     if not controller_pip_lock.exists():
         controller_pip_lock.touch()
 
-    for name in ("executor.py", "job_worker.py", "ci_pytest_progress.py"):
+    for name in ("executor.py", "job_worker.py", "ci_pytest_progress.py", "gpu_occupancy.py"):
         shutil.copy2(bundle_path / name, executor_dir / name)
     write_executor_config(config_path, runtime_settings, template_text)
     write_executor_launcher(executor_dir / "run.sh", runtime_settings["base_python_path"])

@@ -7,8 +7,8 @@ import tarfile
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
-from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -16,12 +16,16 @@ from uuid import UUID
 
 from submitter import (
     GENERAL_FEATURE,
+    GPU_DRAIN_REASON,
+    GPU_STATUS_TTL,
     NodeFeatures,
     Slurm,
     SlurmJob,
     Submitter,
     SubmitterConfig,
     executor_ssh_command,
+    parse_slurm_drained_gpus,
+    parse_slurm_gpu_indices,
     parse_slurm_job_allocation,
     parse_slurm_node_features,
     prepare_repository_source,
@@ -154,6 +158,257 @@ class SlurmFeatureTest(unittest.IsolatedAsyncioTestCase):
         # An unrelated missing node should not prevent release of this node.
         await slurm.set_node_general("node-a", True)
         self.assertEqual(slurm.run.await_args_list[0].args, ("scontrol", "show", "nodes", "node-a", "-o"))
+
+
+class SlurmGpuOccupancyTest(unittest.IsolatedAsyncioTestCase):
+    def test_configured_gpus_include_all_types_and_ignore_socket_commas(self):
+        self.assertEqual(parse_slurm_gpu_indices(
+            "NodeName=node-a State=MIXED Gres=gpu:large:2(S:0,2),gpu:small:3(S:1-3),shard:20 "
+            "GresUsed=gpu:small:1(IDX:3)\n"
+            "NodeName=node-b Gres=gpu:1\n"
+            "NodeName=node-c Gres=(null)\n"
+        ), {"node-a": frozenset(range(5)), "node-b": frozenset({0}), "node-c": frozenset()})
+        with self.assertRaises(ValueError):
+            parse_slurm_gpu_indices("NodeName=node-a Gres=gpu:bad(S:2)\n")
+        with self.assertRaises(ValueError):
+            parse_slurm_gpu_indices("NodeName=node-a State=IDLE\n")
+
+    def test_native_drains_keep_ranges_typed_indices_and_exact_reasons(self):
+        self.assertEqual(parse_slurm_drained_gpus(
+            'NodeName=node-a TresName=gres/gpu:large Index=0,2-3 Reason=ci_gpu_occupancy\n'
+            'NodeName=node-a TresName=gres/gpu:small Index=1 Uuid=GPU-fake Reason="ci_gpu_occupancy manual"\n'
+            "NodeName=node-b TresName=gres/gpu Index=0 Reason=hardware\n"
+            "NodeName=node-c TresName=gres/gpu Index=2\n"
+            "NodeName=node-a TresName=cpu Index=0-3 Reason=testing\n"
+        ), {("node-a", 0): GPU_DRAIN_REASON, ("node-a", 2): GPU_DRAIN_REASON,
+            ("node-a", 3): GPU_DRAIN_REASON, ("node-a", 1): '"ci_gpu_occupancy manual"',
+            ("node-b", 0): "hardware", ("node-c", 2): ""})
+        self.assertEqual(parse_slurm_drained_gpus("No drained TRES in the system\n"), {})
+        with self.assertRaises(ValueError):
+            parse_slurm_drained_gpus("NodeName=node-a TresName=gres/gpu Index=bad Reason=hardware\n")
+        with self.assertRaises(ValueError):
+            parse_slurm_drained_gpus(
+                "NodeName=node-a TresName=gres/gpu Index=3 Reason=hardware\n"
+                "NodeName=node-a TresName=gres/gpu:small Index=3 Reason=ci_gpu_occupancy\n")
+
+    async def test_read_and_update_use_native_device_scoped_commands(self):
+        slurm = Slurm(config(Path("/tmp")))
+        slurm.run = AsyncMock(side_effect=[
+            "NodeName=node-a Gres=gpu:large:2\nNodeName=node-b Gres=gpu:8\n",
+            "NodeName=node-a TresName=gres/gpu:large Index=1 Reason=ci_gpu_occupancy\n", "", "",
+        ])
+        self.assertEqual(await slurm.read_gpu_indices(), {"node-a": frozenset({0, 1})})
+        self.assertEqual(await slurm.read_drained_gpus(), {("node-a", 1): GPU_DRAIN_REASON})
+        await slurm.set_gpu_drained("node-a", 0, True)
+        await slurm.set_gpu_drained("node-a", 1, False)
+        self.assertEqual([call.args for call in slurm.run.await_args_list], [
+            ("scontrol", "show", "nodes", "-o"),
+            ("scontrol", "show", "drainedtres", "TresName=gres/gpu"),
+            ("scontrol", "update", "TresName=gres/gpu", "NodeName=node-a",
+             "Index=0", "Action=Drain", "Reason=ci_gpu_occupancy"),
+            ("scontrol", "update", "TresName=gres/gpu", "NodeName=node-a", "Index=1", "Action=Resume"),
+        ])
+        for node, index in (("node-b", 0), ("node-a", -1), ("node-a", "ALL")):
+            with self.subTest(node=node, index=index), self.assertRaises(ValueError):
+                await slurm.set_gpu_drained(node, index, True)
+        self.assertEqual(slurm.run.await_count, 4)
+
+    async def test_missing_inventory_and_malformed_drains_fail_closed(self):
+        slurm = Slurm(config(Path("/tmp")))
+        slurm.run = AsyncMock(return_value="NodeName=node-b Gres=gpu:2\n")
+        with self.assertRaisesRegex(RuntimeError, "not registered CI nodes"):
+            await slurm.read_gpu_indices()
+        slurm.run.return_value = "NodeName=node-a Gres=gpu:bad\n"
+        with self.assertRaisesRegex(RuntimeError, "invalid Slurm GPU inventory"):
+            await slurm.read_gpu_indices()
+        slurm.run.return_value = "NodeName=node-a TresName=gres/gpu Count=2 Reason=hardware"
+        with self.assertRaisesRegex(RuntimeError, "invalid Slurm GPU drain report"):
+            await slurm.read_drained_gpus()
+
+
+class GpuOccupancySlurm:
+    """Only native drain state is modeled; no workload API is needed."""
+    def __init__(self):
+        self.inventory = {"node-a": frozenset(range(4))}
+        self.drained = {("node-a", 1): "manual", ("node-a", 3): GPU_DRAIN_REASON}
+        self.updates = []
+        self.fail_before_update = None
+        self.fail_after_update = None
+        self.fail_read = False
+
+    async def read_gpu_indices(self):
+        return self.inventory.copy()
+
+    async def read_drained_gpus(self):
+        if self.fail_read:
+            raise RuntimeError("read unavailable")
+        return self.drained.copy()
+
+    async def set_gpu_drained(self, node, index, drained):
+        key = (node, index)
+        self.updates.append((node, index, drained))
+        if self.fail_before_update == key:
+            self.fail_before_update = None
+            raise RuntimeError("command unavailable")
+        if drained:
+            self.drained[key] = GPU_DRAIN_REASON
+        else:
+            del self.drained[key]
+        if self.fail_after_update == key:
+            self.fail_after_update = None
+            raise RuntimeError("reply interrupted")
+
+
+class SubmitterGpuOccupancyTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.slurm = GpuOccupancySlurm()
+        self.submitter = Submitter(config(Path(temporary.name)), self.slurm)
+
+    async def report(self, states):
+        # Simulate the authenticated connection; no GPU management call
+        # happens synchronously in the message handler.
+        self.submitter.executor_channels_by_name["node-a"] = MemoryWriter()
+        await self.submitter.handle_executor_message("node-a", {
+            "type": "gpu_status", "gpus": states, "executor_name": "untrusted",
+        })
+
+    async def test_startup_unknown_drains_before_opening_submission_socket(self):
+        self.submitter.initialize_device_admission = AsyncMock()
+
+        async def listen(*args, **kwargs):
+            self.assertEqual(self.slurm.drained, {
+                ("node-a", 0): GPU_DRAIN_REASON, ("node-a", 1): "manual",
+                ("node-a", 2): GPU_DRAIN_REASON, ("node-a", 3): GPU_DRAIN_REASON,
+            })
+            raise RuntimeError("stop before listening")
+
+        with patch("submitter.asyncio.start_unix_server", side_effect=listen):
+            with self.assertRaisesRegex(RuntimeError, "stop before listening"):
+                await self.submitter.serve_submitter()
+        self.assertEqual(self.slurm.updates, [("node-a", 0, True), ("node-a", 2, True)])
+
+    async def test_startup_drain_failure_does_not_open_submission_socket(self):
+        self.slurm.fail_before_update = ("node-a", 0)
+        with patch("submitter.asyncio.start_unix_server", new_callable=AsyncMock) as listen:
+            with self.assertRaisesRegex(RuntimeError, "command unavailable"):
+                await self.submitter.serve_submitter()
+        listen.assert_not_awaited()
+
+    async def test_busy_free_unknown_and_manual_drain_are_reconciled_without_duplicate_writes(self):
+        await self.submitter.initialize_gpu_occupancy()
+        self.slurm.updates.clear()
+        await self.report({"0": "busy", "1": "free", "2": "unknown", "3": "free"})
+        self.assertFalse(self.slurm.updates)
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.slurm.updates, [("node-a", 3, False)])
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.slurm.updates, [("node-a", 3, False)])
+        self.slurm.updates.clear()
+        # An administrator changed a reason after the previous scan.
+        self.slurm.drained[("node-a", 2)] = "ci_gpu_occupancy manual repair"
+        await self.report({"0": "free", "1": "free", "2": "free", "3": "busy"})
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.slurm.updates, [("node-a", 0, False), ("node-a", 3, True)])
+        self.assertEqual(self.slurm.drained[("node-a", 2)], "ci_gpu_occupancy manual repair")
+        self.assertEqual(self.slurm.drained[("node-a", 1)], "manual")
+
+    async def test_invalid_or_unreported_gpu_is_unknown_and_no_foreign_selectors_are_used(self):
+        await self.submitter.initialize_gpu_occupancy()
+        await self.report({"0": "free", "1": [], "2": "incorrect"})
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertNotIn(("node-a", 0), self.slurm.drained)
+        self.assertIn(("node-a", 3), self.slurm.drained)
+        self.slurm.updates.clear()
+        await self.report({"0": "free", "99": "free"})
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.slurm.updates, [("node-a", 0, True)])
+        self.assertEqual(self.submitter.gpu_status["node-a"][1], dict.fromkeys(range(4), "unknown"))
+
+    async def test_stale_report_and_disconnection_drain_again_until_fresh_state(self):
+        self.assertEqual(GPU_STATUS_TTL, 9.0)
+        await self.submitter.initialize_gpu_occupancy()
+        free = dict.fromkeys(map(str, range(4)), "free")
+        await self.report(free)
+        await self.submitter.reconcile_gpu_occupancy()
+        self.slurm.updates.clear()
+        timestamp, states = self.submitter.gpu_status["node-a"]
+        self.submitter.gpu_status["node-a"] = (timestamp - GPU_STATUS_TTL, states)
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.slurm.updates, [
+            ("node-a", 0, True), ("node-a", 2, True), ("node-a", 3, True),
+        ])
+        await self.report(free)
+        await self.submitter.reconcile_gpu_occupancy()
+        self.slurm.updates.clear()
+        reader = asyncio.StreamReader()
+        reader.feed_eof()
+        self.submitter.executor_channels_by_name.clear()
+        await self.submitter.accept_executor_channel("node-a", reader, MemoryWriter())
+        self.assertNotIn("node-a", self.submitter.gpu_status)
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.slurm.updates, [
+            ("node-a", 0, True), ("node-a", 2, True), ("node-a", 3, True),
+        ])
+
+    async def test_failed_updates_are_retried_from_actual_native_state(self):
+        await self.submitter.initialize_gpu_occupancy()
+        self.slurm.updates.clear()
+        await self.report(dict.fromkeys(map(str, range(4)), "free"))
+        self.slurm.fail_after_update = ("node-a", 0)
+        with redirect_stderr(io.StringIO()):
+            await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.slurm.updates, [
+            ("node-a", 0, False), ("node-a", 2, False), ("node-a", 3, False),
+        ])
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(len(self.slurm.updates), 3)  # the interrupted command did apply
+        # A stale read is never used to issue further commands.
+        self.slurm.fail_read = True
+        await self.report(dict.fromkeys(map(str, range(4)), "busy"))
+        with self.assertRaises(RuntimeError):
+            await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(len(self.slurm.updates), 3)
+        self.slurm.fail_read = False
+        self.slurm.fail_before_update = ("node-a", 0)
+        with redirect_stderr(io.StringIO()):
+            await self.submitter.reconcile_gpu_occupancy()
+        self.assertNotIn(("node-a", 0), self.slurm.drained)
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.slurm.updates[-4:], [
+            ("node-a", 0, True), ("node-a", 2, True), ("node-a", 3, True), ("node-a", 0, True),
+        ])
+
+    async def test_monitor_wakes_on_changed_report_and_has_its_own_interval(self):
+        await self.submitter.initialize_gpu_occupancy()
+        with patch("submitter.time", SimpleNamespace(monotonic=lambda: 100.0)), \
+                patch.object(self.submitter, "reconcile_gpu_occupancy", new_callable=AsyncMock), \
+                patch("submitter.asyncio.wait_for", new_callable=AsyncMock) as wait:
+            async def stop(waitable, timeout):
+                waitable.close()
+                self.assertEqual(timeout, 3.0)
+                raise asyncio.CancelledError
+            wait.side_effect = stop
+            with self.assertRaises(asyncio.CancelledError):
+                await self.submitter.monitor_gpu_occupancy()
+        self.assertFalse(self.submitter.gpu_status_changed.is_set())
+        await self.report({"0": "free", "1": "unknown", "2": "unknown", "3": "unknown"})
+        self.assertTrue(self.submitter.gpu_status_changed.is_set())
+        self.submitter.gpu_status_changed.clear()
+        await self.report({"0": "free", "1": "unknown", "2": "unknown", "3": "unknown"})
+        self.assertFalse(self.submitter.gpu_status_changed.is_set())
+
+    async def test_shutdown_does_not_resume_monitored_or_manual_resources(self):
+        await self.submitter.initialize_gpu_occupancy()
+        await self.report(dict.fromkeys(map(str, range(4)), "free"))
+        await self.submitter.reconcile_gpu_occupancy()
+        self.slurm.updates.clear()
+        await self.submitter.cleanup_gpu_occupancy()
+        self.assertEqual(self.slurm.updates, [
+            ("node-a", 0, True), ("node-a", 2, True), ("node-a", 3, True),
+        ])
+        self.assertEqual(self.slurm.drained[("node-a", 1)], "manual")
 
 
 class SubmitterClientTest(unittest.TestCase):
@@ -302,6 +557,9 @@ class DeviceFilterSlurm:
     async def read_node_features(self):
         self.reads += 1
         return self.nodes.copy()
+
+    async def read_gpu_indices(self):
+        return {name: frozenset() for name in self.nodes}
 
     async def set_node_general(self, node, enabled, current=None):
         self.events.append((node, enabled))

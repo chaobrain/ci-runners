@@ -39,7 +39,7 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(config["executor_name"], node)
         self.assertEqual(config["executor_root_dir"], str(root))
         self.assertEqual(config["slurm_cpu_to_os_cpu"], {"0": 0, "1": 1})
-        for name in ("executor.py", "job_worker.py", "ci_pytest_progress.py"):
+        for name in ("executor.py", "job_worker.py", "ci_pytest_progress.py", "gpu_occupancy.py"):
             self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/executor" / name).read_bytes())
         controller_lock = root / "pip.lock"
         controller_lock_inode = controller_lock.stat().st_ino
@@ -63,6 +63,18 @@ class DeploymentTest(unittest.TestCase):
             self.assertTrue((environment / "pip.lock").is_file())
             self.assertTrue((environment / ".venv-ready").is_file())
 
+    def test_executor_rejects_missing_gpu_monitor_before_installation(self):
+        bundle = self.root / "bundle"
+        prepare_executor(bundle, self.config, "node-a")
+        (bundle / "gpu_occupancy.py").unlink()
+        root = self.root / "executor"
+        result = subprocess.run([sys.executable, str(bundle / "deploy.py"), "--node", "node-a",
+                                 "--root", str(root), "--python", sys.executable],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Missing executor bundle file: gpu_occupancy.py", result.stderr)
+        self.assertFalse(root.exists())
+
     def test_map_only_requires_no_vendor_and_preserves_existing_configuration(self):
         root = self.root / "core"
         target = root / "runner/submitter"
@@ -77,6 +89,7 @@ class DeploymentTest(unittest.TestCase):
             self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/submitter" / name).read_bytes())
         self.assertEqual((target / "ci_pytest_progress.py").read_bytes(),
                          (REPO / "ci_runner_v3/executor/ci_pytest_progress.py").read_bytes())
+        self.assertFalse((target / "gpu_occupancy.py").exists())
 
     def test_core_assembly_contains_only_selected_configuration_and_fresh_vendor(self):
         vendor = self.root / "vendor"
@@ -92,6 +105,7 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual((bundle / "submitter.toml").read_bytes(), (self.config / "submitter.toml").read_bytes())
         self.assertEqual((bundle / "SLURM/inventory.toml").read_bytes(), (self.config / "inventory.toml").read_bytes())
         self.assertFalse((bundle / "token.txt").exists())
+        self.assertFalse((bundle / "gpu_occupancy.py").exists())
         self.assertTrue((bundle / runner.name / "link").is_symlink())
         self.assertTrue((bundle / "runner/proxy.toml.example").is_file())
         self.assertEqual((bundle / "runner/mask-job-paths.sh").read_bytes(),

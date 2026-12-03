@@ -8,7 +8,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from deploy import REPO, prepare_core, prepare_executor
 
@@ -226,6 +226,72 @@ class DeploymentTest(unittest.TestCase):
             path.write_text(original.replace(old, invalid))
             with self.assertRaisesRegex(ValueError, message):
                 module.load_inventory(path)
+
+    def test_future_reservation_requires_high_priority_and_node_exclusivity(self):
+        spec = importlib.util.spec_from_file_location("slurm_deploy", REPO / "SLURM/deploy.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        inventory = module.load_inventory(self.config / "inventory.toml")
+        cases = (
+            ("cpu", inventory["partitions"]["cpu"], 0),
+            ("gpu", inventory["partitions"]["gpu"], 0),
+            ("full-cpu", {"nodes": ["node-a"], "max_cpus_per_node": 2}, 0),
+            ("priority-only", {"nodes": ["node-a"], "priority_tier": 2}, 0),
+            ("nonexclusive", {"nodes": ["node-a"], "priority_tier": 2, "exclusive": "NO"}, 0),
+            ("exclusive-only", {"nodes": ["node-a"], "exclusive": "NODE"}, 0),
+            ("ordinary-exclusive", {"nodes": ["node-a"], "priority_tier": 1, "exclusive": "NODE"}, 0),
+            ("pool", inventory["partitions"]["pool"], 1),
+            ("higher-tier-pool", {"nodes": ["node-a"], "priority_tier": 3, "exclusive": "NODE"}, 1),
+        )
+        for name, partition, expected in cases:
+            with self.subTest(name=name):
+                args = module.partition_arguments(name, partition, inventory)
+                self.assertEqual([arg for arg in args if arg.startswith("PriorityJobFactor=")],
+                                 [f"PriorityJobFactor={expected}"])
+
+    def test_generated_slurm_conf_reserves_only_high_job_priority(self):
+        spec = importlib.util.spec_from_file_location("slurm_deploy", REPO / "SLURM/deploy.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        inventory = module.load_inventory(self.config / "inventory.toml")
+        deployment = module.SlurmDeployment(self.root / "slurm", 16817, inventory)
+        with patch.object(module.socket, "gethostname", return_value="test-controller"), \
+                patch.object(module.socket, "gethostbyname", return_value="127.0.0.1"):
+            deployment.configure()
+        conf = dict(line.split("=", 1) for line in deployment.config_path.read_text().splitlines() if line)
+        self.assertEqual(conf["PriorityType"], "priority/multifactor")
+        self.assertEqual(conf["PriorityWeightAge"], "1000")
+        self.assertEqual(conf["PriorityWeightPartition"], "10000")
+        self.assertEqual(conf["SchedulerType"], "sched/backfill")
+        self.assertEqual(conf["SchedulerParameters"].split(","), [
+            "bf_continue", "bf_window=4320", "bf_resolution=300", "bf_min_prio_reserve=5000",
+        ])
+        self.assertEqual(conf["SelectType"], "select/cons_tres")
+        self.assertEqual(conf["SelectTypeParameters"], "CR_Core_Memory")
+        self.assertEqual(conf["PreemptType"], "preempt/none")
+        self.assertEqual(conf["AccountingStorageType"], "accounting_storage/none")
+
+    def test_slurm_bootstrap_sets_reservation_factors_on_create_and_update(self):
+        spec = importlib.util.spec_from_file_location("slurm_deploy", REPO / "SLURM/deploy.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        inventory = module.load_inventory(self.config / "inventory.toml")
+        deployment = module.SlurmDeployment(self.root / "slurm", 16817, inventory)
+        deployment.scontrol = Mock(side_effect=[
+            "NodeName=node-a AvailableFeatures=ci_general ActiveFeatures=ci_general\n",
+            "PartitionName=cpu PriorityJobFactor=1\nPartitionName=pool PriorityJobFactor=0\n",
+            "", "", "",
+        ])
+        deployment.bootstrap_nodes_and_partitions()
+        calls = deployment.scontrol.call_args_list
+        self.assertEqual([call.args[:2] for call in calls], [
+            ("show", "nodes"), ("show", "partitions"),
+            ("update", "PartitionName=cpu"), ("create", "PartitionName=gpu"),
+            ("update", "PartitionName=pool"),
+        ])
+        self.assertIn("PriorityJobFactor=0", calls[2].args)
+        self.assertIn("PriorityJobFactor=0", calls[3].args)
+        self.assertIn("PriorityJobFactor=1", calls[4].args)
 
 
 if __name__ == "__main__":

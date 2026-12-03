@@ -18,6 +18,8 @@ import tomllib
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_PORT = 16817
+PARTITION_PRIORITY_WEIGHT = 10000
+RESERVATION_PRIORITY_THRESHOLD = 5000
 
 
 def load_inventory(path: Path) -> dict:
@@ -81,6 +83,11 @@ def partition_arguments(name, partition, inventory) -> list[str]:
         args.append(f"PriorityTier={partition['priority_tier']}")
     if "exclusive" in partition:
         args.append(f"Exclusive={partition['exclusive']}")
+    # PriorityTier orders partitions; the numeric job priority determines
+    # reservation eligibility. Even an existing ordinary partition must have
+    # its default PriorityJobFactor (1) explicitly reset to 0.
+    reserves = partition.get("exclusive") == "NODE" and partition.get("priority_tier", 1) > 1
+    args.append(f"PriorityJobFactor={int(reserves)}")
     return args
 
 
@@ -152,8 +159,11 @@ class SlurmDeployment:
             "SelectType=select/cons_tres", "SelectTypeParameters=CR_Core_Memory",
             "GresTypes=gpu", "DefMemPerCPU=2048", "EnforcePartLimits=ANY",
             "PriorityType=priority/multifactor", "PriorityWeightAge=1000",
+            f"PriorityWeightPartition={PARTITION_PRIORITY_WEIGHT}",
             "PreemptType=preempt/none",
-            "SchedulerType=sched/backfill", "SchedulerParameters=bf_continue,bf_window=4320,bf_resolution=300",
+            "SchedulerType=sched/backfill",
+            "SchedulerParameters=bf_continue,bf_window=4320,bf_resolution=300,"
+            f"bf_min_prio_reserve={RESERVATION_PRIORITY_THRESHOLD}",
             "AccountingStorageType=accounting_storage/none", "",
         ]), encoding="utf-8")
         self.config_path.with_name("gres.conf").write_text(render_gres_config(self.inventory), encoding="utf-8")

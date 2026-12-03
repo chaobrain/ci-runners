@@ -71,6 +71,8 @@ bootstrap 不重置已存在节点的运行时筛选状态。首次升级需在�
 
 资源请求可通过 `resources.exclusive: true` 声明整节点、全生命周期独占；仅接受一个 task 的 workflow，仍使用单节点 External Job。CPU/GPU 数量按实际部署拓扑申请，独占任务可用 `memory: "0"` 申请节点全部可调度内存。它不同于仅申请满额 CPU 的普通任务。inventory 分区可选 `priority_tier` 和 `exclusive = "NODE"`，前者提高等待队列的调度优先级，后者要求整节点分配。保持非抢占，正在执行的普通任务不被取消。
 
+Slurm 的未来预约只允许高优先级整节点分区（`priority_tier > 1` 且 `exclusive = "NODE"`）。部署器为该类分区设置 `PriorityJobFactor=1`，其余分区显式设置为 0，通过 `PriorityWeightPartition=10000` 和 `bf_min_prio_reserve=5000` 控制预约资格。普通 CPU/GPU 任务仍根据实际可用资源由 Slurm 调度，但不会因自身排队而建立未来整节点预约；高优先级整节点任务仍可预约以等待完整节点释放。保留已有分区优先级、资源限制、GPU drain、设备准入和非抢占行为，不引入额外调度器或修改 inventory 接口。部署操作见 [Pool 预约策略升级操作](pool-reservation-operations.md)。
+
 独占分配从实际分配开始，持续到任务进程、设备报告和清理全部完成。Executor 等待本机已开始的其他准备或报告完成，再运行独占任务；其间延迟其他 workflow 的准备和报告，独占任务自己的报告优先处理。`done` 只表示命令结束，独占任务继续持有分配。报告成功或失败均须等待 `workflow_cleanup_done`，Controller 确认释放后发送 `exclusive_released`；实际进程或清理未确认结束时不下发其它节点任务。正常任务继续采用既有释放与报告流程。
 
 独占任务下发前写入本地 `<core-root>/persistent/exclusive_owners/<node>.json`（含 workflow/job ID），仅在确认清理及资源释放后删除。若 Submitter 或 Executor 失联、重启导致旧任务状态无法确认，保留标记并拒绝该节点的新任务下发；管理员须停止提交器、核实旧 Slurm allocation 与 Executor systemd scope 均已结束，再删除该节点对应标记并重启提交器。其他节点和普通任务不依赖此标记。

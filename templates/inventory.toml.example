@@ -24,7 +24,8 @@ max_cpus_per_node = 2
 nodes = ["node-a"]
 
 # Optional manual workload partition: higher scheduling priority, without
-# preempting an existing job, and whole-node allocations.
+# preempting an existing job, and whole-node allocations. Only partitions
+# with priority_tier > 1 and exclusive = "NODE" may reserve future resources.
 [partitions.pool]
 nodes = ["node-a"]
 priority_tier = 2

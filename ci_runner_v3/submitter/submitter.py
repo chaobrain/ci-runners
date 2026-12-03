@@ -15,9 +15,9 @@ import sys
 import tarfile
 import tempfile
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -475,6 +475,134 @@ class Slurm:
                        f"NodeName={node}", f"Index={index}", *args)
 
 
+STATUS_NULL = {"", "(null)", "N/A", "None"}
+
+
+def status_records(output: str, key: str) -> dict:
+    """Select fields from scontrol's one-line-per-record output."""
+    result = {}
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        fields = {}
+        for field, value in re.findall(r"(?<!\S)([A-Za-z][A-Za-z0-9_]*)=(\S*)", line):
+            # An operator's free-form drain reason can contain key=value text.
+            fields.setdefault(field, value)
+        name = fields.get(key)
+        if not name or name in result:
+            raise ValueError(f"Invalid Slurm {key} report")
+        result[name] = fields
+    return result
+
+
+def status_labels(value: str) -> list[str]:
+    return [] if value in STATUS_NULL else sorted(set(value.split(",")))
+
+
+def gpu_entries(value: str):
+    if value in STATUS_NULL:
+        return
+    # GRES affinity and allocated index lists can themselves contain commas.
+    for entry in re.split(r",(?![^()]*\))", value):
+        if entry != "gpu" and not entry.startswith("gpu:"):
+            continue
+        match = re.fullmatch(r"gpu(?::([^:(),]+))?:(\d+)((?:\([^()]*\))*)", entry)
+        if match is None:
+            raise ValueError("Invalid Slurm GPU report")
+        yield match[1] or "untyped", int(match[2]), match[3]
+
+
+def gpu_resources(node: dict, drained: set[int]) -> dict:
+    models = Counter()
+    for model, count, _ in gpu_entries(node.get("Gres", "")):
+        models[model] += count
+    total = sum(models.values())
+    if total and "GresUsed" not in node:
+        raise ValueError("Slurm did not report detailed GPU allocations")
+    allocated = set()
+    for _, count, details in gpu_entries(node.get("GresUsed", "")):
+        if not count:
+            continue
+        match = re.search(r"\(IDX:([0-9,-]+)\)", details)
+        if match is None:
+            raise ValueError("Slurm GPU allocations lack concrete indices")
+        ids = expand_slurm_ids(match[1])
+        if len(ids) != count or allocated.intersection(ids):
+            raise ValueError("Invalid Slurm GPU allocation count")
+        allocated.update(ids)
+    indices = set(range(total))
+    if not (allocated | drained) <= indices:
+        raise ValueError("Allocated or drained GPU is outside the configured indices")
+    return {"models": dict(sorted(models.items())), "total": total,
+            "allocated_indices": sorted(allocated), "drained_indices": sorted(drained),
+            "free_indices": sorted(indices - allocated - drained)}
+
+
+def capacity(total: int, allocated: int) -> dict:
+    if min(total, allocated) < 0:
+        raise ValueError("Invalid Slurm resource capacity")
+    return {"total": total, "allocated": allocated, "unallocated": max(0, total - allocated)}
+
+
+def owner_exists(path: Path) -> bool:
+    # An unconfirmed owner can still block dispatch after Slurm frees a node.
+    # Even a truncated marker is significant; never read, modify or remove it.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def parse_queue(output: str) -> list[dict]:
+    jobs = []
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        parts = line.strip().split("|", 4)
+        if len(parts) != 5 or not parts[0] or not parts[2]:
+            raise ValueError("Invalid Slurm queue report")
+        job_id, partitions, state, nodes, reason = parts
+        # Keep the scheduler reason code, but not free-form operator details.
+        reason_code = reason.split(",", 1)[0]
+        jobs.append({"job_id": job_id, "partitions": status_labels(partitions), "state": state,
+                     "nodes": None if nodes in STATUS_NULL else nodes,
+                     "reason": None if reason in STATUS_NULL else (
+                         reason_code if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", reason_code) else "Other")})
+    return jobs
+
+
+async def collect_resource_status(slurm: Slurm) -> dict:
+    """Read a fixed, projected snapshot in the authenticated serve process."""
+    node_output, partition_output, queue_output, drains = await asyncio.gather(
+        slurm.run("scontrol", "show", "nodes", "-d", "-o"),
+        slurm.run("scontrol", "show", "partitions", "-o"),
+        slurm.run("squeue", "--noheader", "--states=all", "--format=%i|%P|%T|%N|%r"),
+        slurm.read_drained_gpus(),
+    )
+    nodes = status_records(node_output, "NodeName")
+    partitions = status_records(partition_output, "PartitionName")
+    names = slurm.config.executor_names
+    if not names <= nodes.keys():
+        raise ValueError("Slurm has not reported every registered CI node")
+    result = []
+    for name in sorted(names):
+        node = nodes[name]
+        cpu = capacity(int(node.get("CPUEfctv", node["CPUTot"])), int(node["CPUAlloc"]))
+        memory = capacity(int(node["RealMemory"]) - int(node.get("MemSpecLimit", "0")), int(node["AllocMem"]))
+        gpus = gpu_resources(node, {index for (key, index) in drains if key == name})
+        features = status_labels(node.get("ActiveFeatures", ""))
+        result.append({"node": name, "state": node["State"],
+                       "partitions": status_labels(node.get("Partitions", "")),
+                       "features": features, "cpu": cpu, "memory_mib": memory, "gpu": gpus,
+                       "exclusive_owner": owner_exists(slurm.config.exclusive_owner_root / f"{name}.json"),
+                       "ci_general": GENERAL_FEATURE in features})
+    return {"version": 1, "observed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "partitions": {name: {"state": part["State"], "priority_tier": part.get("PriorityTier"),
+                                  "exclusive": part.get("Exclusive")} for name, part in partitions.items()},
+            "nodes": result, "jobs": parse_queue(queue_output)}
+
+
 @dataclass
 class SlurmJob:
     slurm_job_id: int
@@ -755,6 +883,19 @@ class Submitter:
                 finally:
                     if workflow.workflow_phase != "FINISHED":
                         await self.cancel_ci_workflow(workflow, "CI connection closed", kind="cancelled")
+            elif kind == "status":
+                # A fixed one-shot read operation, never a caller-supplied
+                # Slurm command, task submission or state transition.
+                if request != {"type": "status"}:
+                    raise ValueError("status does not accept parameters")
+                try:
+                    snapshot = await collect_resource_status(self.slurm)
+                except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+                    print(f"resource status query failed: {exc}", file=sys.stderr)
+                    await send_message(writer, {"type": "status", "success": False,
+                                                "error": "Slurm resource status unavailable"})
+                else:
+                    await send_message(writer, {"type": "status", "success": True, "snapshot": snapshot})
             else:
                 raise ValueError(f"unknown submitter connection: {kind!r}")
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
@@ -1856,6 +1997,26 @@ def connect_submitter(config: SubmitterConfig) -> socket.socket:
     return connection
 
 
+def query_resource_status(config: SubmitterConfig) -> dict:
+    """Request the fixed snapshot through the existing local service socket."""
+    with connect_submitter(config) as connection:
+        connection.settimeout(60)
+        connection.sendall(encode_message({"type": "status"}))
+        with connection.makefile("rb") as stream:
+            line = stream.readline(JSON_LINE_LIMIT + 1)
+    if not line or len(line) > JSON_LINE_LIMIT:
+        raise RuntimeError("Invalid resource status response")
+    reply = json.loads(line)
+    if not isinstance(reply, dict) or reply.get("type") != "status":
+        raise RuntimeError("Submitter service does not support resource status; update the controller")
+    if reply.get("success") is not True:
+        raise RuntimeError("Slurm resource status unavailable")
+    snapshot = reply.get("snapshot")
+    if not isinstance(snapshot, dict) or snapshot.get("version") != 1:
+        raise ValueError("Unsupported resource status version")
+    return snapshot
+
+
 def checked_report_dir(config: SubmitterConfig, message: dict) -> Path:
     report_dir = config.workflow_result_root / path_component(message["workflow_id"])
     if not report_dir.is_dir() or report_dir.resolve() != Path(message["report_dir"]).resolve():
@@ -1969,6 +2130,7 @@ def main() -> int:
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("submitter.toml"))
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("serve")
+    commands.add_parser("status", help="read the resource snapshot from the Submitter service")
     submit = commands.add_parser("submit")
     submit.add_argument("--output-format", choices=("jsonl", "actions"), default="jsonl")
     args = parser.parse_args()
@@ -1976,6 +2138,8 @@ def main() -> int:
         config = load_submitter_config(args.config)
         if args.command == "serve":
             asyncio.run(run_submitter(config))
+        elif args.command == "status":
+            print(json.dumps(query_resource_status(config), ensure_ascii=False))
         else:
             request = json.load(sys.stdin)
             return submit_ci_task_list(config, request["ci_task_list"], request["ci_workflow_context"], args.output_format)

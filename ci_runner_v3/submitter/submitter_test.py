@@ -3,6 +3,7 @@ import io
 import json
 import os
 import shlex
+import sys
 import tarfile
 import tempfile
 import time
@@ -25,7 +26,10 @@ from submitter import (
     SlurmJob,
     Submitter,
     SubmitterConfig,
+    collect_resource_status,
     executor_ssh_command,
+    gpu_resources,
+    query_resource_status,
     parse_slurm_drained_gpus,
     parse_slurm_gpu_indices,
     parse_slurm_job_allocation,
@@ -53,6 +57,143 @@ class MemoryWriter:
 def config(root):
     return SubmitterConfig(root, root / "slurm/bin", root / "slurm/etc/slurm.conf", frozenset({"node-a"}),
                            cpu_partitions="cpu", gpu_partitions="gpu")
+
+
+def status_node(name, *, state="IDLE+EXTERNAL", cpu=0, mem=0, used="0(IDX:N/A)",
+         features="rtx_3090,ci_general", partitions="cpu,pool3090", gres="gpu:rtx_3090:2(S:0,1)"):
+    return (f"NodeName={name} CPUAlloc={cpu} CPUEfctv=16 CPUTot=28 RealMemory=96000 "
+            f"MemSpecLimit=1000 AllocMem={mem} FreeMem=N/A Gres={gres} "
+            f"GresUsed=gpu:rtx_3090:{used} State={state} Partitions={partitions} "
+            f"ActiveFeatures={features} NodeAddr=private.example.invalid\n")
+
+
+class StatusSlurm:
+    def __init__(self, settings):
+        self.config = settings
+        self.calls = []
+        self.replies = {
+            ("scontrol", "show", "nodes", "-d", "-o"):
+                status_node("idle") + status_node("working", state="MIXED+DEGRADED+EXTERNAL", cpu=8, mem=12000,
+                                    used="1(IDX:0)", features="rtx_3090") +
+                status_node("drained", state="IDLE+DRAIN+EXTERNAL") + status_node("owner") +
+                status_node("outside", features="ci_general", partitions="cpu", gres="(null)") +
+                status_node("not-registered"),
+            ("scontrol", "show", "partitions", "-o"):
+                "PartitionName=cpu State=UP PriorityTier=1\n"
+                "PartitionName=pool3090 State=UP PriorityTier=2 Exclusive=NODE\n",
+            ("squeue", "--noheader", "--states=all", "--format=%i|%P|%T|%N|%r"):
+                "11|pool3090|PENDING||Resources\n12|cpu|RUNNING|working|None\n"
+                "13|cpu|PENDING||private /path/reason\n14|cpu|PENDING||ReqNodeNotAvail, UnavailableNodes:idle\n",
+        }
+
+    async def run(self, *command):
+        self.calls.append(command)
+        return self.replies[command]
+
+    async def read_drained_gpus(self):
+        self.calls.append(("scontrol", "show", "drainedtres", "TresName=gres/gpu"))
+        # A previously allocated card can be drained while the job is running.
+        return {("working", 0): "ci_gpu_occupancy"}
+
+
+class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.settings = replace(config(self.root),
+                                executor_names=frozenset(("idle", "working", "drained", "owner", "outside")))
+        self.settings.exclusive_owner_root.mkdir(parents=True)
+        (self.settings.exclusive_owner_root / "owner.json").write_text("")
+        self.slurm = StatusSlurm(self.settings)
+
+    async def test_resource_snapshot_projects_only_scheduler_fields(self):
+        result = await collect_resource_status(self.slurm)
+        nodes = {row["node"]: row for row in result["nodes"]}
+        self.assertEqual(set(nodes), set(self.settings.executor_names))
+        self.assertEqual(nodes["working"]["cpu"], dict(total=16, allocated=8, unallocated=8))
+        self.assertEqual(nodes["working"]["memory_mib"], dict(total=95000, allocated=12000, unallocated=83000))
+        self.assertEqual(nodes["working"]["gpu"], dict(models={"rtx_3090": 2}, total=2,
+                         allocated_indices=[0], drained_indices=[0], free_indices=[1]))
+        self.assertFalse(nodes["working"]["ci_general"])
+        self.assertTrue(nodes["owner"]["exclusive_owner"])
+        self.assertEqual(nodes["outside"]["gpu"]["total"], 0)
+        self.assertEqual(result["partitions"]["pool3090"], dict(state="UP", priority_tier="2", exclusive="NODE"))
+        self.assertEqual(result["jobs"][0], dict(job_id="11", partitions=["pool3090"], state="PENDING",
+                                                nodes=None, reason="Resources"))
+        self.assertEqual(result["jobs"][2]["reason"], "Other")
+        self.assertEqual(result["jobs"][3]["reason"], "ReqNodeNotAvail")
+        self.assertCountEqual(self.slurm.calls, [*self.slurm.replies,
+                                               ("scontrol", "show", "drainedtres", "TresName=gres/gpu")])
+        self.assertTrue((self.settings.exclusive_owner_root / "owner.json").is_file())
+        self.assertNotIn("private.example.invalid", json.dumps(result))
+        self.assertNotIn("/path/reason", json.dumps(result))
+
+    async def test_status_cli_uses_service_without_slurm_authentication(self):
+        settings = self.settings
+        settings.submitter_socket_path.parent.mkdir(parents=True)
+        config_path = self.root / "submitter.toml"
+        config_path.write_text("\n".join([
+            f"core_root = {json.dumps(str(settings.core_root))}",
+            f"slurm_bin_dir = {json.dumps(str(settings.slurm_bin_dir))}",
+            f"slurm_conf_path = {json.dumps(str(settings.slurm_conf_path))}",
+            f"executor_names = {json.dumps(sorted(settings.executor_names))}",
+        ]))
+        service = Submitter(settings, self.slurm)
+        server = await asyncio.start_unix_server(service.handle_submitter_connection,
+                                                path=settings.submitter_socket_path)
+        async with server:
+            env = {k: v for k, v in os.environ.items() if k not in ("SLURM_CONF", "SLURM_SACK_SOCKET")}
+            process = await asyncio.create_subprocess_exec(sys.executable, str(Path(__file__).with_name("submitter.py")),
+                "--config", str(config_path), "status", env=env,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            stdout, stderr = await asyncio.wait_for(process.communicate(), 10)
+            self.assertEqual(process.returncode, 0, stderr.decode())
+            self.assertEqual(json.loads(stdout)["version"], 1)
+            self.assertEqual(len(self.slurm.calls), 4)
+            self.assertFalse(service.workflows_by_id)
+            self.assertFalse(service.slurm_jobs_by_id)
+            # Extra request parameters are rejected before any scheduler query.
+            reader, writer = await asyncio.open_unix_connection(settings.submitter_socket_path)
+            writer.write(b'{"type":"status","command":"unexpected"}\n')
+            await writer.drain()
+            reply = json.loads(await reader.readline())
+            writer.close()
+            await writer.wait_closed()
+            self.assertFalse(reply["success"])
+            self.assertEqual(len(self.slurm.calls), 4)
+
+    async def test_status_error_does_not_return_private_details(self):
+        service = Submitter(self.settings, self.slurm)
+        self.slurm.run = AsyncMock(side_effect=RuntimeError("private /path/details"))
+        reader = asyncio.StreamReader()
+        reader.feed_data(b'{"type":"status"}\n')
+        reader.feed_eof()
+        writer = Mock()
+        writer.drain = AsyncMock()
+        writer.wait_closed = AsyncMock()
+        with redirect_stderr(io.StringIO()):
+            await service.handle_submitter_connection(reader, writer)
+        reply = json.loads(writer.write.call_args.args[0])
+        self.assertEqual(reply, {"type": "status", "success": False, "error": "Slurm resource status unavailable"})
+
+    def test_gpu_usage_parses_typed_devices_ranges_and_overlap(self):
+        data = dict(Gres="gpu:first:3(S:0,1),gpu:second:2(S:1)",
+                    GresUsed="gpu:first:2(IDX:0-1),gpu:second:1(IDX:4)")
+        self.assertEqual(gpu_resources(data, {1, 3}),
+                         dict(models={"first": 3, "second": 2}, total=5,
+                              allocated_indices=[0, 1, 4], drained_indices=[1, 3], free_indices=[2]))
+        for used in ("gpu:first:1(IDX:N/A)", "gpu:first:2(IDX:0,0)", "gpu:first:1(IDX:5)",
+                     "gpu:first:1(IDX:2-1,0)"):
+            with self.subTest(used=used), self.assertRaises(ValueError):
+                gpu_resources(dict(data, GresUsed=used), set())
+
+    def test_older_service_is_not_silently_accepted(self):
+        with patch("submitter.connect_submitter") as connect:
+            connection = connect.return_value.__enter__.return_value
+            connection.makefile.return_value = io.BytesIO(b'{"type":"result","success":false}\n')
+            with self.assertRaisesRegex(RuntimeError, "does not support resource status"):
+                query_resource_status(self.settings)
 
 
 class SlurmAllocationTest(unittest.IsolatedAsyncioTestCase):

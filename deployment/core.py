@@ -130,8 +130,13 @@ def install_client_files(root: Path, source: Path) -> None:
     """Install the V3 map store and compatible CLI without touching the daemon."""
     target = root / "runner" / "submitter"
     (root / "persistent" / "test_maps").mkdir(parents=True, exist_ok=True)
-    for name in ("test_map_store.py", "submitter.py"):
-        atomic_write(target / name, (source / name).read_bytes())
+    for name in ("test_map_store.py", "ci_pytest_progress.py", "workflow_report.py", "ci_slurm_output.py", "submitter.py"):
+        origin = source / name
+        if name == "ci_pytest_progress.py" and not origin.is_file():
+            # In a source checkout this module is shared with the executor;
+            # deployment bundles already contain the same file next to us.
+            origin = source.parent / "executor" / name
+        atomic_write(target / name, origin.read_bytes())
 
 
 def install_submitter(root: Path, source: Path) -> None:
@@ -149,7 +154,7 @@ def install_submitter(root: Path, source: Path) -> None:
         key_dir = ssh_root / name
         key_dir.mkdir(mode=0o700, exist_ok=True)
         key_dir.chmod(0o700)
-    # Install both client files with replacement, so a running CLI never
+    # Install the client and report helpers with replacement, so a running CLI never
     # imports a partially copied module and the deploying user owns the copy.
     install_client_files(root, source)
     config_path.write_text(config_text, encoding="utf-8")

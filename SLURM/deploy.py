@@ -18,6 +18,8 @@ import tomllib
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_PORT = 16817
+PARTITION_PRIORITY_WEIGHT = 10000
+RESERVATION_PRIORITY_THRESHOLD = 5000
 
 
 def load_inventory(path: Path) -> dict:
@@ -36,6 +38,12 @@ def load_inventory(path: Path) -> dict:
     for name, partition in inventory["partitions"].items():
         if not set(partition["nodes"]) <= inventory["nodes"].keys():
             raise ValueError(f"unknown node in partition {name}")
+        if "priority_tier" in partition and (
+            type(partition["priority_tier"]) is not int or not 0 <= partition["priority_tier"] <= 65533
+        ):
+            raise ValueError(f"invalid priority_tier in partition {name}")
+        if "exclusive" in partition and partition["exclusive"] not in ("NO", "NODE"):
+            raise ValueError(f"invalid exclusive mode in partition {name}")
     return inventory
 
 
@@ -48,8 +56,10 @@ def node_arguments(name, node) -> list[str]:
     ]
     if node.get("address"):
         args.append(f"NodeAddr={node['address']}")
-    if node.get("features"):
-        args.append("Features=" + ",".join(node["features"]))
+    # Only creation uses this default; bootstrap must not reset a live node's
+    # workflow admission filter when the controller is refreshed.
+    features = list(dict.fromkeys([*node.get("features", []), "ci_general"]))
+    args.append("Features=" + ",".join(features))
     if node.get("cpu_spec_list"):
         args.append(f"CpuSpecList={node['cpu_spec_list']}")
     if node.get("mem_spec_limit_mb"):
@@ -69,6 +79,15 @@ def partition_arguments(name, partition, inventory) -> list[str]:
         args.append(f"JobDefaults=DefCpuPerGPU={partition['def_cpu_per_gpu']}")
     if "max_cpus_per_node" in partition:
         args.append(f"MaxCPUsPerNode={partition['max_cpus_per_node']}")
+    if "priority_tier" in partition:
+        args.append(f"PriorityTier={partition['priority_tier']}")
+    if "exclusive" in partition:
+        args.append(f"Exclusive={partition['exclusive']}")
+    # PriorityTier orders partitions; the numeric job priority determines
+    # reservation eligibility. Even an existing ordinary partition must have
+    # its default PriorityJobFactor (1) explicitly reset to 0.
+    reserves = partition.get("exclusive") == "NODE" and partition.get("priority_tier", 1) > 1
+    args.append(f"PriorityJobFactor={int(reserves)}")
     return args
 
 
@@ -140,7 +159,11 @@ class SlurmDeployment:
             "SelectType=select/cons_tres", "SelectTypeParameters=CR_Core_Memory",
             "GresTypes=gpu", "DefMemPerCPU=2048", "EnforcePartLimits=ANY",
             "PriorityType=priority/multifactor", "PriorityWeightAge=1000",
-            "SchedulerType=sched/backfill", "SchedulerParameters=bf_continue,bf_window=4320,bf_resolution=300",
+            f"PriorityWeightPartition={PARTITION_PRIORITY_WEIGHT}",
+            "PreemptType=preempt/none",
+            "SchedulerType=sched/backfill",
+            "SchedulerParameters=bf_continue,bf_window=4320,bf_resolution=300,"
+            f"bf_min_prio_reserve={RESERVATION_PRIORITY_THRESHOLD}",
             "AccountingStorageType=accounting_storage/none", "",
         ]), encoding="utf-8")
         self.config_path.with_name("gres.conf").write_text(render_gres_config(self.inventory), encoding="utf-8")

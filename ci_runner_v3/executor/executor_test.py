@@ -10,12 +10,16 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 import executor
+import gpu_occupancy
 import job_worker
 
 
@@ -46,6 +50,100 @@ def source_archive(files):
     return stream.getvalue()
 
 
+class GpuOccupancyTests(unittest.TestCase):
+    # Intentionally reverse PCI order: NVIDIA's enumeration is not the map's
+    # PCI_BUS_ID CUDA order. UUIDs are fictional GPU identities.
+    gpu_a = "GPU-11111111-1111-1111-1111-111111111111"
+    gpu_b = "GPU-22222222-2222-2222-2222-222222222222"
+    gpu_c = "GPU-33333333-3333-3333-3333-333333333333"
+    gpu_d = "GPU-44444444-4444-4444-4444-444444444444"
+    inventory = "\n".join(f"{identity}, 00000000:{bus}:00.0"
+                          for identity, bus in ((gpu_d, "40"), (gpu_c, "30"),
+                                                (gpu_b, "20"), (gpu_a, "10")))
+
+    def probe(self, mapping, processes, scopes, *, inventory=None, active=None):
+        with patch.object(gpu_occupancy.subprocess, "run", side_effect=[
+            subprocess.CompletedProcess([], 0, self.inventory if inventory is None else inventory),
+            subprocess.CompletedProcess([], 0, processes),
+        ]) as query, patch.object(gpu_occupancy, "_process_scopes", side_effect=scopes):
+            states = gpu_occupancy.check_gpu_occupancy(mapping, active or {})
+        if query.call_count == 2:
+            self.assertEqual([call.args[0] for call in query.call_args_list], [
+                ["nvidia-smi", "--query-gpu=uuid,pci.bus_id", "--format=csv,noheader,nounits"],
+                ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader,nounits"],
+            ])
+            for call in query.call_args_list:
+                self.assertTrue(call.kwargs["check"])
+                self.assertTrue(0 < call.kwargs["timeout"] <= gpu_occupancy.PROBE_TIMEOUT)
+        return states
+
+    def test_uuid_pci_mapping_and_scope_allocation(self):
+        own_scope = "ci-job-12-100.scope"
+        processes = "\n".join((
+            f"{self.gpu_a}, 1000", f"{self.gpu_b}, 1001", f"{self.gpu_c}, 1002",
+            f"{self.gpu_d}, 1003",
+        ))
+        scopes = {
+            1000: {own_scope},                 # CI job on its correct card.
+            1001: {own_scope},                 # Same CI job on an unassigned card.
+            1002: {own_scope + "-other"},      # Not the exact known scope.
+            1003: {"ordinary.scope"},          # External process.
+        }
+        self.assertEqual(self.probe(
+            {0: [1], 1: 0, 2: 2}, processes, scopes.__getitem__, active={own_scope: {1}},
+        ), {"0": "busy", "1": "free", "2": "busy"})
+
+    def test_unknown_process_scope_and_external_process_override(self):
+        def scopes(pid):
+            if pid in (1000, 1001):
+                raise PermissionError("proc cgroup unavailable")
+            return {"not-ci"}
+        processes = "\n".join((f"{self.gpu_a}, 1000", f"{self.gpu_b}, 1001", f"{self.gpu_b}, 1002"))
+        self.assertEqual(self.probe({0: 0, 1: 1, 2: 2}, processes, scopes),
+                         {"0": "unknown", "1": "busy", "2": "free"})
+        active = {"ci-job-1-2.scope": {1}, "ci-job-2-3.scope": {1}}
+        self.assertEqual(self.probe(
+            {0: 0, 1: 1, 2: 2}, f"{self.gpu_a}, N/A\n{self.gpu_b}, 1000",
+            lambda _pid: set(active), active=active,
+        ), {"0": "unknown", "1": "unknown", "2": "free"})
+
+    def test_failed_probe_does_not_report_free(self):
+        for error in (OSError("missing command"), subprocess.TimeoutExpired("nvidia-smi", 2),
+                      subprocess.CalledProcessError(1, "nvidia-smi")):
+            for inventory_ok in (False, True):
+                responses = [subprocess.CompletedProcess([], 0, self.inventory)] if inventory_ok else []
+                with self.subTest(error=type(error), inventory_ok=inventory_ok), patch.object(
+                    gpu_occupancy.subprocess, "run", side_effect=[*responses, error],
+                ):
+                    self.assertEqual(gpu_occupancy.check_gpu_occupancy({0: 0, 1: 1}, {}),
+                                     {"0": "unknown", "1": "unknown"})
+
+    def test_incomplete_or_ambiguous_queries_are_unknown(self):
+        for inventory, mapping, processes in (
+            ("", {0: 0, 1: 1}, ""),
+            (self.inventory, {0: 0, 1: 4}, ""),
+            (self.inventory, {0: 0, 1: 0}, ""),
+            (self.inventory, {0: [0, 1], 1: 2}, ""),
+            (self.inventory, {0: 0, 1: 1}, "malformed"),
+            (self.inventory, {0: 0, 1: 1}, "GPU-not-in-inventory, 2000"),
+            (f"{self.gpu_a}, 00000000:10:00.0\n{self.gpu_b}, 00000000:10:00.0", {0: 0, 1: 1}, ""),
+        ):
+            with self.subTest(inventory=inventory, mapping=mapping, processes=processes):
+                self.assertEqual(self.probe(mapping, processes, {}, inventory=inventory),
+                                 {"0": "unknown", "1": "unknown"})
+
+    def test_process_cgroup_path_component_is_exact(self):
+        with patch.object(Path, "read_text", return_value="0::/user.slice/ci-job-1-2.scope/child\n"):
+            self.assertIn("ci-job-1-2.scope", gpu_occupancy._process_scopes(1000))
+        with patch.object(Path, "read_text", return_value="0::/user.slice/ci-job-1-2.scope-extra\n"):
+            self.assertNotIn("ci-job-1-2.scope", gpu_occupancy._process_scopes(1000))
+
+    def test_no_configured_gpus_do_not_query(self):
+        with patch.object(gpu_occupancy.subprocess, "run") as query:
+            self.assertEqual(gpu_occupancy.check_gpu_occupancy({}, {}), {})
+            query.assert_not_called()
+
+
 class ExecutorTests(unittest.TestCase):
     def config(self, root):
         return executor.ExecutorConfig(
@@ -59,6 +157,107 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(executor.resolve_local_job_resources(
             {"cpu_ids": [0, 1], "gpu_ids": [0], "memory": 64}, config,
         ), {"os_cpu_ids": [0, 8, 2], "cuda_device_ids": [1], "memory_limit": 64})
+
+    def test_gpu_monitor_config_defaults_enabled_and_validates_boolean(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "executor.toml"
+            runtime = (f'executor_name="node"\nexecutor_root_dir={json.dumps(directory)}\n'
+                       f'base_python_path={json.dumps(sys.executable)}\n')
+            tables = "[slurm_cpu_to_os_cpu]\n[slurm_gpu_to_cuda_device]\n0 = 1\n"
+            self.assertIs(self.config(Path(directory)).gpu_occupancy_monitor, True)
+            for setting, expected in (("", True), ("gpu_occupancy_monitor = true\n", True),
+                                      ("gpu_occupancy_monitor = false\n", False)):
+                with self.subTest(setting=setting):
+                    path.write_text(runtime + setting + tables)
+                    self.assertIs(executor.load_executor_config(path).gpu_occupancy_monitor, expected)
+            for value in ('"false"', "0", "1"):
+                with self.subTest(value=value):
+                    path.write_text(runtime + f"gpu_occupancy_monitor = {value}\n" + tables)
+                    with self.assertRaisesRegex(ValueError, "gpu_occupancy_monitor must be a boolean"):
+                        executor.load_executor_config(path)
+
+    def test_gpu_monitor_reports_immediately_then_every_three_seconds(self):
+        async def exercise():
+            device = executor.Executor(self.config(Path("/tmp/ci")))
+            for job_id in (1, 2):
+                message = assigned_job(job_id, "workflow", "repo")
+                message["allocation"]["gpu_ids"] = [0]
+                device.accept_assigned_job(message)
+                device.executor_jobs_by_slurm_id[job_id].job_worker_process = SimpleNamespace(pid=100 + job_id)
+            device.executor_jobs_by_slurm_id[2].execution_exit_code = 0
+            device.send_to_submitter = AsyncMock()
+            states = {"0": "free", "1": "busy"}
+            with patch.object(executor, "check_gpu_occupancy", side_effect=[states, RuntimeError()]) as probe, \
+                    patch.object(executor, "monotonic", side_effect=[0.0, 0.25, 3.0, 3.25]), \
+                    patch.object(executor.asyncio, "sleep", new=AsyncMock(
+                        side_effect=[None, asyncio.CancelledError()])) as sleep:
+                with self.assertRaises(asyncio.CancelledError):
+                    await device.report_gpu_occupancy()
+
+            self.assertEqual(executor.GPU_STATUS_INTERVAL, 3.0)
+            self.assertEqual(probe.call_count, 2)
+            for call in probe.call_args_list:
+                self.assertEqual(call.args, ({0: 1, 1: 0}, {"ci-job-1-101.scope": frozenset({0})}))
+            self.assertEqual([call.args[0] for call in device.send_to_submitter.await_args_list], [
+                {"type": "gpu_status", "gpus": states},
+                {"type": "gpu_status", "gpus": {"0": "unknown", "1": "unknown"}},
+            ])
+            self.assertEqual(sleep.await_count, 2)
+            self.assertEqual([call.args[0] for call in sleep.await_args_list], [2.75, 2.75])
+        asyncio.run(exercise())
+
+    def test_disabled_gpu_monitor_reports_without_probing_or_classifying_processes(self):
+        async def exercise():
+            config = replace(self.config(Path("/tmp/ci")), gpu_occupancy_monitor=False)
+            device = executor.Executor(config)
+            message = assigned_job(1, "workflow", "repo")
+            message["allocation"]["gpu_ids"] = [0]
+            device.accept_assigned_job(message)
+            device.executor_jobs_by_slurm_id[1].job_worker_process = SimpleNamespace(pid=101)
+            device.send_to_submitter = AsyncMock()
+            with patch.object(executor, "check_gpu_occupancy") as probe, \
+                    patch.object(executor, "job_scope_name") as scope, \
+                    patch.object(executor, "monotonic", side_effect=[0.0, 0.0, 3.0, 3.0]), \
+                    patch.object(executor.asyncio, "sleep", new=AsyncMock(
+                        side_effect=[None, asyncio.CancelledError()])) as sleep:
+                with self.assertRaises(asyncio.CancelledError):
+                    await device.report_gpu_occupancy()
+            probe.assert_not_called()
+            scope.assert_not_called()
+            self.assertEqual([call.args[0] for call in device.send_to_submitter.await_args_list], [
+                {"type": "gpu_status", "gpus": {"0": "disabled", "1": "disabled"}},
+                {"type": "gpu_status", "gpus": {"0": "disabled", "1": "disabled"}},
+            ])
+            self.assertEqual([call.args[0] for call in sleep.await_args_list], [3.0, 3.0])
+        asyncio.run(exercise())
+
+    def test_gpu_monitor_startup_keeps_ready_message_and_skips_cpu_nodes(self):
+        async def idle():
+            await asyncio.Future()
+
+        async def exercise(root, has_gpu, monitor_enabled):
+            config = replace(self.config(root), gpu_occupancy_monitor=monitor_enabled)
+            if not has_gpu:
+                config = replace(config, slurm_gpu_to_cuda_device={})
+            device = executor.Executor(config)
+            device.controller_input_transport = Mock()
+            device.open_controller_channel = AsyncMock()
+            device.send_to_submitter = AsyncMock()
+            device.receive_submitter_messages = AsyncMock(side_effect=idle if has_gpu else None)
+            device.prepare_queued_jobs = AsyncMock(side_effect=idle)
+            device.report_executor_progress = AsyncMock(side_effect=idle)
+            device.finish_queued_workflows = AsyncMock(side_effect=idle)
+            device.report_gpu_occupancy = AsyncMock()
+            await asyncio.wait_for(device.run_executor(), 2)
+            device.send_to_submitter.assert_awaited_once_with({"type": "ready", "executor_name": "node"})
+            self.assertEqual(device.report_gpu_occupancy.await_count, int(has_gpu))
+            device.controller_input_transport.close.assert_called_once()
+
+        with tempfile.TemporaryDirectory() as directory:
+            for has_gpu in (False, True):
+                for monitor_enabled in (False, True):
+                    with self.subTest(has_gpu=has_gpu, monitor_enabled=monitor_enabled):
+                        asyncio.run(exercise(Path(directory), has_gpu, monitor_enabled))
 
     def test_workflow_environment_paths(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -347,6 +546,247 @@ class ExecutorTests(unittest.TestCase):
             self.assertEqual(device.pending_workflow_report_queue.qsize(), 1)
             with self.assertRaisesRegex(ValueError, "already finished"):
                 device.accept_assigned_job(assigned_job(2, "one", "repo"))
+
+    def test_exclusive_owner_waits_for_active_report_and_precedes_deferred_work(self):
+        async def exercise(root):
+            device = executor.Executor(self.config(root))
+            self.workflow_fixture(device, "inflight", 1)
+            self.workflow_fixture(device, "deferred", 2)
+            report_started = asyncio.Event()
+            pool_done = asyncio.Event()
+            cleanup_done = asyncio.Event()
+            launched = []
+            reports = []
+
+            async def send(message):
+                if message["type"] == "report_ready":
+                    workflow = message["workflow_id"]
+                    reports.append(workflow)
+                    if workflow == "inflight":
+                        report_started.set()
+                    else:
+                        device.report_requests[workflow].set_result(None)
+                elif message["type"] == "done" and message["job_id"] == 4:
+                    pool_done.set()
+                elif message["type"] == "workflow_cleanup_done":
+                    self.assertEqual(message, {"type": "workflow_cleanup_done", "workflow_id": "pool"})
+                    self.assert_workflow_resources(device, "pool", present=False)
+                    cleanup_done.set()
+
+            async def source(job):
+                job.repository_source_dir = device.paths.workflow_source(job.workflow_id)
+                job.repository_source_dir.mkdir(parents=True, exist_ok=True)
+
+            async def launch(job, spec):
+                launched.append(job.workflow_id)
+                if job.workflow_id == "pool":
+                    self.assertTrue(spec["exclusive"])
+                    self.assertEqual(spec["deadline_epoch"], pool["deadline_epoch"])
+                else:
+                    self.assertNotIn("exclusive", spec)
+                await device.record_job_completion(job, 0)
+
+            device.send_to_submitter = send
+            device.ensure_local_repository_source = source
+            device.launch_job_worker = launch
+            device.queue_workflow_report("inflight")
+            report_loop = asyncio.create_task(device.finish_queued_workflows())
+            prepare_loop = None
+            try:
+                await asyncio.wait_for(report_started.wait(), 2)
+                device.queue_workflow_report("deferred")
+                device.accept_assigned_job(assigned_job(3, "ordinary", "repo"))
+                pool = {**assigned_job(4, "pool", "repo"), "exclusive": True,
+                        "deadline_epoch": time.time() + 60}
+                device.accept_assigned_job(pool)
+                with self.assertRaisesRegex(ValueError, "Unexpected exclusive release"):
+                    device.release_exclusive_workflow("pool")
+                with patch.object(executor, "ensure_shared_venv"):
+                    prepare_loop = asyncio.create_task(device.prepare_queued_jobs())
+                    await asyncio.sleep(0)
+                    self.assertEqual(launched, [])  # active ordinary report blocks the pool startup
+                    self.assertFalse(device.prepare_allowed(4))
+                    device.report_requests["inflight"].set_result(None)
+                    await asyncio.wait_for(pool_done.wait(), 2)
+                    self.assertEqual(launched, ["pool"])
+                    self.assertEqual(reports, ["inflight"])
+                    self.assertEqual(device.pending_job_queue.qsize(), 1)
+                    # The pool report jumps the unrelated queued report and runs
+                    # before releasing its node owner, so there is no deadlock.
+                    device.queue_workflow_report("pool")
+                    await asyncio.wait_for(cleanup_done.wait(), 2)
+                    self.assertEqual(reports, ["inflight", "pool"])
+                    self.assertEqual(launched, ["pool"])
+                    self.assertEqual(device.exclusive_workflow_id, "pool")
+                    self.assertTrue(device.exclusive_cleanup_done)
+                    device.release_exclusive_workflow("pool")
+                    await asyncio.wait_for(device.pending_job_queue.join(), 2)
+                    await asyncio.wait_for(device.pending_workflow_report_queue.join(), 2)
+                    self.assertEqual(launched, ["pool", "ordinary"])
+                    self.assertEqual(reports, ["inflight", "pool", "deferred"])
+            finally:
+                tasks = [task for task in (report_loop, prepare_loop) if task is not None]
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory)))
+
+    def test_exclusive_report_failure_retains_data_and_requires_release_ack(self):
+        async def exercise(root):
+            device = executor.Executor(self.config(root))
+            workflow = self.workflow_fixture(device, "pool", 1)
+            device.exclusive_workflow_id = "pool"
+            messages = []
+
+            async def send(message):
+                messages.append(message)
+                if message["type"] == "report_ready":
+                    device.report_requests["pool"].set_result("copy failed")
+
+            device.send_to_submitter = send
+            await device.finish_device_workflow("pool")
+            self.assertEqual(messages[-1], {"type": "workflow_cleanup_done", "workflow_id": "pool",
+                                            "error": "copy failed"})
+            self.assertFalse(workflow.device_report_uploaded)
+            self.assert_workflow_resources(device, "pool", present=True)
+            self.assertFalse(device.report_allowed("ordinary"))
+            device.release_exclusive_workflow("pool")
+            self.assertTrue(device.report_allowed("ordinary"))
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory)))
+
+    def test_exclusive_owner_waits_for_already_started_ordinary_preparation_and_worker(self):
+        async def exercise(root):
+            device = executor.Executor(self.config(root))
+            device.send_to_submitter = AsyncMock()
+            preparing = asyncio.Event()
+            resume = asyncio.Event()
+            ordinary_launched = asyncio.Event()
+            pool_launched = asyncio.Event()
+
+            async def source(job):
+                if job.workflow_id == "ordinary":
+                    preparing.set()
+                    await resume.wait()
+                job.repository_source_dir = device.paths.workflow_source(job.workflow_id)
+
+            async def launch(job, _spec):
+                if job.workflow_id == "ordinary":
+                    job.job_worker_process = SimpleNamespace(pid=123)
+                    ordinary_launched.set()
+                else:
+                    pool_launched.set()
+
+            device.ensure_local_repository_source = source
+            device.launch_job_worker = launch
+            device.accept_assigned_job(assigned_job(1, "ordinary", "repo"))
+            with patch.object(executor, "ensure_shared_venv"):
+                task = asyncio.create_task(device.prepare_queued_jobs())
+                try:
+                    await asyncio.wait_for(preparing.wait(), 2)
+                    device.accept_assigned_job({**assigned_job(2, "pool", "repo"), "exclusive": True,
+                                                "deadline_epoch": time.time() + 60})
+                    self.assertFalse(pool_launched.is_set())
+                    resume.set()
+                    await asyncio.wait_for(ordinary_launched.wait(), 2)
+                    self.assertFalse(pool_launched.is_set())
+                    self.assertFalse(device.prepare_allowed(2))
+                    await device.record_job_completion(device.executor_jobs_by_slurm_id[1], 0)
+                    await asyncio.wait_for(pool_launched.wait(), 2)
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory)))
+
+    def test_exclusive_expired_before_launch_never_prepares_source(self):
+        async def exercise(root):
+            device = executor.Executor(self.config(root))
+            device.send_to_submitter = AsyncMock()
+            device.ensure_local_repository_source = AsyncMock()
+            device.launch_job_worker = AsyncMock()
+            device.accept_assigned_job({**assigned_job(1, "pool", "repo"), "exclusive": True,
+                                        "deadline_epoch": time.time() - 1})
+            task = asyncio.create_task(device.prepare_queued_jobs())
+            try:
+                await asyncio.wait_for(device.pending_job_queue.join(), 2)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            device.ensure_local_repository_source.assert_not_awaited()
+            device.launch_job_worker.assert_not_awaited()
+            device.send_to_submitter.assert_awaited_once_with({"type": "done", "job_id": 1, "exit_code": 124})
+            self.assertEqual(device.exclusive_workflow_id, "pool")
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory)))
+
+    def test_exclusive_unconfirmed_scope_or_worker_crash_never_acknowledges_done(self):
+        async def exercise(root, scope_error, worker_done):
+            device = executor.Executor(self.config(root))
+            device.send_to_submitter = AsyncMock()
+            device.fatal_failure = asyncio.get_running_loop().create_future()
+            device.accept_assigned_job({**assigned_job(1, "pool", "repo"), "exclusive": True,
+                                        "deadline_epoch": time.time() + 60})
+            job = device.executor_jobs_by_slurm_id[1]
+            stream = asyncio.StreamReader()
+            if worker_done:
+                stream.feed_data(b'{"type":"done","exit_code":0}\n')
+            stream.feed_eof()
+            job.job_worker_process = SimpleNamespace(stdout=stream, wait=AsyncMock(return_value=0), pid=123)
+            with patch.object(executor, "confirm_scope_stopped", side_effect=scope_error):
+                with self.assertRaises(job_worker.ScopeCleanupError):
+                    await device.receive_job_worker_messages(job)
+            device.send_to_submitter.assert_not_awaited()
+            self.assertIsNone(job.execution_exit_code)
+            self.assertEqual(device.exclusive_workflow_id, "pool")
+            self.assertIsInstance(device.fatal_failure.result(), job_worker.ScopeCleanupError)
+
+        with tempfile.TemporaryDirectory() as directory:
+            for error, done in ((job_worker.ScopeCleanupError("unknown"), True), (None, False)):
+                asyncio.run(exercise(Path(directory), error, done))
+
+    def test_exclusive_worker_monitor_failures_signal_service_shutdown(self):
+        async def exercise(root, exclusive, failure):
+            device = executor.Executor(self.config(root))
+            device.fatal_failure = asyncio.get_running_loop().create_future()
+            assignment = assigned_job(1, "pool", "repo")
+            if exclusive:
+                assignment.update(exclusive=True, deadline_epoch=time.time() + 60)
+            device.accept_assigned_job(assignment)
+            job = device.executor_jobs_by_slurm_id[1]
+            stream = asyncio.StreamReader()
+            error = TimeoutError("worker refused to stop") if failure == "stop" else OSError(failure)
+            if failure == "stop":
+                stream.feed_data(b'{invalid worker JSON}\n')
+                device.stop_job_worker = AsyncMock(side_effect=error)
+            else:
+                stream.feed_data(b'{"type":"done","exit_code":0}\n')
+            stream.feed_eof()
+            job.job_worker_process = SimpleNamespace(
+                stdout=stream, wait=AsyncMock(side_effect=error if failure == "wait" else None, return_value=0), pid=123,
+            )
+            device.send_to_submitter = AsyncMock(side_effect=error if failure == "send" else None)
+            with patch.object(executor, "confirm_scope_stopped"):
+                with self.assertRaises(type(error)) as raised:
+                    await device.receive_job_worker_messages(job)
+            self.assertIs(raised.exception, error)
+            self.assertEqual(device.fatal_failure.done(), exclusive)
+            if exclusive:
+                self.assertIs(device.fatal_failure.result(), error)
+                self.assertEqual(device.exclusive_workflow_id, "pool")
+            else:
+                device.fatal_failure.cancel()
+
+        with tempfile.TemporaryDirectory() as directory:
+            for exclusive in (False, True):
+                for failure in ("stop", "wait", "send"):
+                    with self.subTest(exclusive=exclusive, failure=failure):
+                        asyncio.run(exercise(Path(directory), exclusive, failure))
 
     def test_cancellation_is_limited_to_the_selected_workflow(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -738,7 +1178,8 @@ class WorkerTests(unittest.TestCase):
         systemd_run.write_text('#!/bin/sh\nwhile [ "$1" != taskset ]; do shift; done\nexec "$@"\n')
         systemd_run.chmod(0o755)
         systemctl = fake_bin / "systemctl"
-        systemctl.write_text('#!/bin/sh\nexit 0\n')
+        systemctl.write_text('#!/bin/sh\nif [ "$2" = show ]; then\n'
+                             'printf "LoadState=not-found\\nActiveState=inactive\\nSubState=dead\\n"\nfi\nexit 0\n')
         systemctl.chmod(0o755)
         return {**os.environ, "PATH": str(fake_bin) + os.pathsep + os.environ["PATH"]}
 
@@ -802,6 +1243,50 @@ print('job output')
                 self.assertEqual(messages[-1], {"type": "done", "exit_code": 143})
                 with self.assertRaises(ProcessLookupError):
                     os.kill(int((root / "test.pid").read_text()), 0)
+
+    def test_exclusive_scope_confirmation_rejects_unknown_or_active_state(self):
+        scope = "ci-job-1-123.scope"
+        for output, successful in (
+            ("LoadState=loaded\nActiveState=inactive\nSubState=dead\n", True),
+            ("LoadState=not-found\nActiveState=inactive\nSubState=dead\n", True),
+            ("LoadState=loaded\nActiveState=active\nSubState=running\n", False), ("", False),
+        ):
+            with self.subTest(output=output), patch.object(job_worker.subprocess, "run", side_effect=[
+                subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 0, stdout=output),
+            ]) as run:
+                if successful:
+                    job_worker.confirm_scope_stopped(scope)
+                else:
+                    with self.assertRaises(job_worker.ScopeCleanupError):
+                        job_worker.confirm_scope_stopped(scope)
+                self.assertEqual(run.call_args_list[0].args[0], ["systemctl", "--user", "stop", scope])
+                self.assertEqual(run.call_args_list[1].args[0][:4], ["systemctl", "--user", "show", scope])
+
+    def test_exclusive_normal_exit_verifies_scope_even_when_launcher_already_exited(self):
+        with tempfile.TemporaryDirectory() as directory:
+            spec = {**self.job_spec(Path(directory), ["true"]), "exclusive": True,
+                    "deadline_epoch": time.time() + 60}
+            process = Mock()
+            process.poll.return_value = 0
+            with patch.object(job_worker, "start_job_test_process", return_value=process), \
+                    patch.object(job_worker, "monitor_job_test_process", return_value=0), \
+                    patch.object(job_worker, "confirm_scope_stopped") as confirm:
+                self.assertEqual(job_worker.run_job_worker(spec, threading.Event()), 0)
+                confirm.assert_called_once_with(job_worker.job_scope_name(1, os.getpid()))
+
+    def test_exclusive_soft_deadline_stops_work_and_preserves_timeout_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            command = [sys.executable, "-c", "import os,pathlib,time; pathlib.Path('test.pid').write_text(str(os.getpid())); time.sleep(30)"]
+            spec = {**self.job_spec(root, command), "exclusive": True,
+                    "deadline_epoch": time.time() + 2}
+            process = subprocess.run([sys.executable, job_worker.__file__], input=json.dumps(spec),
+                                     text=True, capture_output=True, env=self.worker_environment(root), timeout=10)
+            self.assertEqual(process.returncode, 124, process.stderr)
+            self.assertEqual(json.loads(process.stdout.splitlines()[-1]), {"type": "done", "exit_code": 124})
+            self.assertTrue((root / "test.pid").is_file())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int((root / "test.pid").read_text()), 0)
 
 
 if __name__ == "__main__":

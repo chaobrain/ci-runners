@@ -1,5 +1,6 @@
 """Exercise the unified deployment entry without connecting to a cluster."""
 import importlib.util
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -7,6 +8,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from unittest.mock import Mock, patch
 
 from deploy import REPO, prepare_core, prepare_executor
 
@@ -22,9 +24,9 @@ class DeploymentTest(unittest.TestCase):
             shutil.copy2(REPO / f"templates/{name}.toml.example", self.config / f"{name}.toml")
         shutil.copy2(REPO / "templates/executor.toml.example", self.config / "nodes/node-a.toml")
 
-    def run_deploy(self, *args):
+    def run_deploy(self, *args, env=None, check=True):
         return subprocess.run([sys.executable, str(REPO / "deployment/deploy.py"), *map(str, args)],
-                              check=True, capture_output=True, text=True)
+                              check=check, capture_output=True, text=True, env=env)
 
     def test_executor_accepts_new_node_name_and_preserves_runtime_state(self):
         node = "new-device"
@@ -38,7 +40,7 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(config["executor_name"], node)
         self.assertEqual(config["executor_root_dir"], str(root))
         self.assertEqual(config["slurm_cpu_to_os_cpu"], {"0": 0, "1": 1})
-        for name in ("executor.py", "job_worker.py", "ci_pytest_progress.py"):
+        for name in ("executor.py", "job_worker.py", "ci_pytest_progress.py", "gpu_occupancy.py"):
             self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/executor" / name).read_bytes())
         controller_lock = root / "pip.lock"
         controller_lock_inode = controller_lock.stat().st_ino
@@ -62,6 +64,74 @@ class DeploymentTest(unittest.TestCase):
             self.assertTrue((environment / "pip.lock").is_file())
             self.assertTrue((environment / ".venv-ready").is_file())
 
+    def test_gpu_occupancy_monitor_deployment_overrides_and_persists_per_node(self):
+        root = self.root / "executor"
+        args = ("executor", "--node", "node-a", "--root", root, "--python", sys.executable,
+                "--config-dir", self.config)
+        config_path = root / "executor/executor.toml"
+        env = {key: value for key, value in os.environ.items() if key != "CI_GPU_OCCUPANCY_MONITOR"}
+
+        def assert_monitor_setting(enabled):
+            with config_path.open("rb") as stream:
+                self.assertIs(tomllib.load(stream)["gpu_occupancy_monitor"], enabled)
+
+        self.run_deploy(*args, env=env)
+        assert_monitor_setting(True)
+        self.run_deploy(*args, env={**env, "CI_GPU_OCCUPANCY_MONITOR": "0"})
+        assert_monitor_setting(False)
+        self.run_deploy(*args, env=env)
+        assert_monitor_setting(False)
+
+        # An opt-out on one node must not become the default on a new node.
+        other_root = self.root / "other-executor"
+        node_template = (self.config / "nodes/node-a.toml").read_text()
+        (self.config / "nodes/node-b.toml").write_text(node_template.replace('"node-a"', '"node-b"'))
+        self.run_deploy("executor", "--node", "node-b", "--root", other_root, "--python", sys.executable,
+                        "--config-dir", self.config, env=env)
+        with (other_root / "executor/executor.toml").open("rb") as stream:
+            self.assertIs(tomllib.load(stream)["gpu_occupancy_monitor"], True)
+        assert_monitor_setting(False)
+        self.run_deploy(*args, env={**env, "CI_GPU_OCCUPANCY_MONITOR": "1"})
+        assert_monitor_setting(True)
+
+    def test_gpu_occupancy_monitor_invalid_override_is_rejected_before_installation(self):
+        root = self.root / "executor"
+        args = ("executor", "--node", "node-a", "--root", root, "--python", sys.executable,
+                "--config-dir", self.config)
+        for value in ("", "false", "true", "2", " 0"):
+            with self.subTest(value=value):
+                result = self.run_deploy(*args, env={**os.environ, "CI_GPU_OCCUPANCY_MONITOR": value}, check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("CI_GPU_OCCUPANCY_MONITOR must be 0 or 1", result.stderr)
+                self.assertFalse(root.exists())
+
+    def test_gpu_occupancy_monitor_invalid_saved_setting_is_rejected_before_installation(self):
+        root = self.root / "executor"
+        config_path = root / "executor/executor.toml"
+        config_path.parent.mkdir(parents=True)
+        config_path.write_text('executor_name = "node-a"\ngpu_occupancy_monitor = 0\n')
+        original_config = config_path.read_bytes()
+        env = {key: value for key, value in os.environ.items() if key != "CI_GPU_OCCUPANCY_MONITOR"}
+        result = self.run_deploy("executor", "--node", "node-a", "--root", root, "--python", sys.executable,
+                                 "--config-dir", self.config, env=env, check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("gpu_occupancy_monitor must be a boolean", result.stderr)
+        self.assertEqual(config_path.read_bytes(), original_config)
+        self.assertFalse((root / "source").exists())
+        self.assertFalse((root / "ci_task").exists())
+
+    def test_executor_rejects_missing_gpu_monitor_before_installation(self):
+        bundle = self.root / "bundle"
+        prepare_executor(bundle, self.config, "node-a")
+        (bundle / "gpu_occupancy.py").unlink()
+        root = self.root / "executor"
+        result = subprocess.run([sys.executable, str(bundle / "deploy.py"), "--node", "node-a",
+                                 "--root", str(root), "--python", sys.executable],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Missing executor bundle file: gpu_occupancy.py", result.stderr)
+        self.assertFalse(root.exists())
+
     def test_map_only_requires_no_vendor_and_preserves_existing_configuration(self):
         root = self.root / "core"
         target = root / "runner/submitter"
@@ -72,8 +142,11 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual((target / "submitter.toml").read_text(), "existing = true\n")
         self.assertTrue((root / "persistent/test_maps").is_dir())
         self.assertFalse((root / "slurm").exists())
-        for name in ("submitter.py", "test_map_store.py"):
+        for name in ("submitter.py", "test_map_store.py", "workflow_report.py", "ci_slurm_output.py"):
             self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/submitter" / name).read_bytes())
+        self.assertEqual((target / "ci_pytest_progress.py").read_bytes(),
+                         (REPO / "ci_runner_v3/executor/ci_pytest_progress.py").read_bytes())
+        self.assertFalse((target / "gpu_occupancy.py").exists())
 
     def test_core_assembly_contains_only_selected_configuration_and_fresh_vendor(self):
         vendor = self.root / "vendor"
@@ -89,6 +162,7 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual((bundle / "submitter.toml").read_bytes(), (self.config / "submitter.toml").read_bytes())
         self.assertEqual((bundle / "SLURM/inventory.toml").read_bytes(), (self.config / "inventory.toml").read_bytes())
         self.assertFalse((bundle / "token.txt").exists())
+        self.assertFalse((bundle / "gpu_occupancy.py").exists())
         self.assertTrue((bundle / runner.name / "link").is_symlink())
         self.assertTrue((bundle / "runner/proxy.toml.example").is_file())
         self.assertEqual((bundle / "runner/mask-job-paths.sh").read_bytes(),
@@ -113,6 +187,111 @@ class DeploymentTest(unittest.TestCase):
         config.write_text(config.read_text().replace("runner_count = 2", "runner_count = 0"))
         with self.assertRaisesRegex(ValueError, "runner_count"):
             module.load_settings(config)
+
+    def test_slurm_bootstrap_initializes_only_new_nodes_with_general_feature(self):
+        spec = importlib.util.spec_from_file_location("slurm_deploy", REPO / "SLURM/deploy.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        node = {"sockets": 1, "cores_per_socket": 8, "threads_per_core": 2, "memory_mb": 4096}
+        self.assertIn("Features=ci_general", module.node_arguments("new-device", node))
+        self.assertIn("Features=alpha,ci_general", module.node_arguments(
+            "new-device", {**node, "features": ["alpha", "ci_general"]}))
+        inventory = {"nodes": {"node-a": node, "node-b": {**node, "features": ["alpha"]}},
+                     "partitions": {}, "default_time": "04:00:00", "max_time": "1-00:00:00"}
+        deployment = module.SlurmDeployment(self.root / "slurm", 16817, inventory)
+        # Existing node-a has an active filter; bootstrap must not reset it
+        # while the submitter still owns the workflow token.
+        deployment.scontrol = Mock(side_effect=["NodeName=node-a AvailableFeatures=alpha ActiveFeatures=alpha\n",
+                                               "", ""])
+        deployment.bootstrap_nodes_and_partitions()
+        self.assertEqual([call.args[:2] for call in deployment.scontrol.call_args_list],
+                         [("show", "nodes"), ("create", "NodeName=node-b"), ("show", "partitions")])
+        self.assertIn("Features=alpha,ci_general", deployment.scontrol.call_args_list[1].args)
+
+    def test_slurm_partition_priority_and_exclusivity(self):
+        spec = importlib.util.spec_from_file_location("slurm_deploy", REPO / "SLURM/deploy.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        inventory = module.load_inventory(self.config / "inventory.toml")
+        pool = module.partition_arguments("pool", inventory["partitions"]["pool"], inventory)
+        self.assertIn("PriorityTier=2", pool)
+        self.assertIn("Exclusive=NODE", pool)
+        ordinary = module.partition_arguments("cpu", inventory["partitions"]["cpu"], inventory)
+        self.assertNotIn("PriorityTier=2", ordinary)
+        self.assertNotIn("Exclusive=NODE", ordinary)
+        path = self.config / "inventory.toml"
+        original = path.read_text()
+        for old, invalid, message in (("priority_tier = 2", "priority_tier = true", "priority_tier"),
+                                      ('exclusive = "NODE"', 'exclusive = "anything"', "exclusive")):
+            path.write_text(original.replace(old, invalid))
+            with self.assertRaisesRegex(ValueError, message):
+                module.load_inventory(path)
+
+    def test_future_reservation_requires_high_priority_and_node_exclusivity(self):
+        spec = importlib.util.spec_from_file_location("slurm_deploy", REPO / "SLURM/deploy.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        inventory = module.load_inventory(self.config / "inventory.toml")
+        cases = (
+            ("cpu", inventory["partitions"]["cpu"], 0),
+            ("gpu", inventory["partitions"]["gpu"], 0),
+            ("full-cpu", {"nodes": ["node-a"], "max_cpus_per_node": 2}, 0),
+            ("priority-only", {"nodes": ["node-a"], "priority_tier": 2}, 0),
+            ("nonexclusive", {"nodes": ["node-a"], "priority_tier": 2, "exclusive": "NO"}, 0),
+            ("exclusive-only", {"nodes": ["node-a"], "exclusive": "NODE"}, 0),
+            ("ordinary-exclusive", {"nodes": ["node-a"], "priority_tier": 1, "exclusive": "NODE"}, 0),
+            ("pool", inventory["partitions"]["pool"], 1),
+            ("higher-tier-pool", {"nodes": ["node-a"], "priority_tier": 3, "exclusive": "NODE"}, 1),
+        )
+        for name, partition, expected in cases:
+            with self.subTest(name=name):
+                args = module.partition_arguments(name, partition, inventory)
+                self.assertEqual([arg for arg in args if arg.startswith("PriorityJobFactor=")],
+                                 [f"PriorityJobFactor={expected}"])
+
+    def test_generated_slurm_conf_reserves_only_high_job_priority(self):
+        spec = importlib.util.spec_from_file_location("slurm_deploy", REPO / "SLURM/deploy.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        inventory = module.load_inventory(self.config / "inventory.toml")
+        deployment = module.SlurmDeployment(self.root / "slurm", 16817, inventory)
+        with patch.object(module.socket, "gethostname", return_value="test-controller"), \
+                patch.object(module.socket, "gethostbyname", return_value="127.0.0.1"):
+            deployment.configure()
+        conf = dict(line.split("=", 1) for line in deployment.config_path.read_text().splitlines() if line)
+        self.assertEqual(conf["PriorityType"], "priority/multifactor")
+        self.assertEqual(conf["PriorityWeightAge"], "1000")
+        self.assertEqual(conf["PriorityWeightPartition"], "10000")
+        self.assertEqual(conf["SchedulerType"], "sched/backfill")
+        self.assertEqual(conf["SchedulerParameters"].split(","), [
+            "bf_continue", "bf_window=4320", "bf_resolution=300", "bf_min_prio_reserve=5000",
+        ])
+        self.assertEqual(conf["SelectType"], "select/cons_tres")
+        self.assertEqual(conf["SelectTypeParameters"], "CR_Core_Memory")
+        self.assertEqual(conf["PreemptType"], "preempt/none")
+        self.assertEqual(conf["AccountingStorageType"], "accounting_storage/none")
+
+    def test_slurm_bootstrap_sets_reservation_factors_on_create_and_update(self):
+        spec = importlib.util.spec_from_file_location("slurm_deploy", REPO / "SLURM/deploy.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        inventory = module.load_inventory(self.config / "inventory.toml")
+        deployment = module.SlurmDeployment(self.root / "slurm", 16817, inventory)
+        deployment.scontrol = Mock(side_effect=[
+            "NodeName=node-a AvailableFeatures=ci_general ActiveFeatures=ci_general\n",
+            "PartitionName=cpu PriorityJobFactor=1\nPartitionName=pool PriorityJobFactor=0\n",
+            "", "", "",
+        ])
+        deployment.bootstrap_nodes_and_partitions()
+        calls = deployment.scontrol.call_args_list
+        self.assertEqual([call.args[:2] for call in calls], [
+            ("show", "nodes"), ("show", "partitions"),
+            ("update", "PartitionName=cpu"), ("create", "PartitionName=gpu"),
+            ("update", "PartitionName=pool"),
+        ])
+        self.assertIn("PriorityJobFactor=0", calls[2].args)
+        self.assertIn("PriorityJobFactor=0", calls[3].args)
+        self.assertIn("PriorityJobFactor=1", calls[4].args)
 
 
 if __name__ == "__main__":

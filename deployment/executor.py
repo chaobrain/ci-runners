@@ -61,6 +61,20 @@ def copy_deployment_source(bundle_path, source_path):
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git"))
 
 
+def choose_gpu_occupancy_monitor(previous_settings):
+    # A deployment-time override is saved in the runtime configuration, so
+    # it does not rely on SSH forwarding the deployer's environment.
+    override = os.environ.get("CI_GPU_OCCUPANCY_MONITOR")
+    if override is not None:
+        if override not in ("0", "1"):
+            raise ValueError("CI_GPU_OCCUPANCY_MONITOR must be 0 or 1")
+        return override == "1"
+    enabled = previous_settings.get("gpu_occupancy_monitor", True)
+    if type(enabled) is not bool:
+        raise ValueError("gpu_occupancy_monitor must be a boolean")
+    return enabled
+
+
 def build_executor_settings(args, node_settings, previous_settings, executor_root):
     # The submitter initiates SSH; the executor has no remote address or
     # private SSH key configuration of its own.
@@ -68,6 +82,7 @@ def build_executor_settings(args, node_settings, previous_settings, executor_roo
         "executor_name": args.node,
         "executor_root_dir": str(executor_root),
         "base_python_path": str(choose_python_path(args.python, previous_settings, node_settings)),
+        "gpu_occupancy_monitor": choose_gpu_occupancy_monitor(previous_settings),
     }
 
 
@@ -115,7 +130,7 @@ def deploy_executor(args):
     runtime_settings = build_executor_settings(args, node_settings, previous_settings, executor_root)
 
     # Verify the entire standalone bundle before creating runtime directories.
-    for name in ("executor.py", "job_worker.py", "ci_pytest_progress.py"):
+    for name in ("executor.py", "job_worker.py", "ci_pytest_progress.py", "gpu_occupancy.py"):
         if not (bundle_path / name).is_file():
             raise FileNotFoundError(f"Missing executor bundle file: {name}")
     copy_deployment_source(bundle_path, source_path)
@@ -127,7 +142,7 @@ def deploy_executor(args):
     if not controller_pip_lock.exists():
         controller_pip_lock.touch()
 
-    for name in ("executor.py", "job_worker.py", "ci_pytest_progress.py"):
+    for name in ("executor.py", "job_worker.py", "ci_pytest_progress.py", "gpu_occupancy.py"):
         shutil.copy2(bundle_path / name, executor_dir / name)
     write_executor_config(config_path, runtime_settings, template_text)
     write_executor_launcher(executor_dir / "run.sh", runtime_settings["base_python_path"])

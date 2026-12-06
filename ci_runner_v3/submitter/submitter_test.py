@@ -1,24 +1,39 @@
 import asyncio
 import io
 import json
+import os
 import shlex
+import sys
 import tarfile
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID
 
 from submitter import (
+    EXCLUSIVE_CLEANUP_GRACE_MINUTES,
+    GENERAL_FEATURE,
+    GPU_DRAIN_REASON,
+    GPU_STATUS_TTL,
+    NodeFeatures,
     Slurm,
     SlurmJob,
     Submitter,
     SubmitterConfig,
+    collect_resource_status,
     executor_ssh_command,
+    gpu_resources,
+    query_resource_status,
+    parse_slurm_drained_gpus,
+    parse_slurm_gpu_indices,
     parse_slurm_job_allocation,
+    parse_slurm_node_features,
     prepare_repository_source,
     slurm_resource_args,
     submit_ci_task_list,
@@ -44,13 +59,197 @@ def config(root):
                            cpu_partitions="cpu", gpu_partitions="gpu")
 
 
+def status_node(name, *, state="IDLE+EXTERNAL", cpu=0, mem=0, used="0(IDX:N/A)",
+         features="rtx_3090,ci_general", partitions="cpu,pool3090", gres="gpu:rtx_3090:2(S:0,1)"):
+    return (f"NodeName={name} CPUAlloc={cpu} CPUEfctv=16 CPUTot=28 RealMemory=96000 "
+            f"MemSpecLimit=1000 AllocMem={mem} FreeMem=N/A Gres={gres} "
+            f"GresUsed=gpu:rtx_3090:{used} State={state} Partitions={partitions} "
+            f"ActiveFeatures={features} NodeAddr=private.example.invalid\n")
+
+
+class StatusSlurm:
+    def __init__(self, settings):
+        self.config = settings
+        self.calls = []
+        self.replies = {
+            ("scontrol", "show", "nodes", "-d", "-o"):
+                status_node("idle") + status_node("working", state="MIXED+DEGRADED+EXTERNAL", cpu=8, mem=12000,
+                                    used="1(IDX:0)", features="rtx_3090") +
+                status_node("drained", state="IDLE+DRAIN+EXTERNAL") + status_node("owner") +
+                status_node("outside", features="ci_general", partitions="cpu", gres="(null)") +
+                status_node("not-registered"),
+            ("scontrol", "show", "partitions", "-o"):
+                "PartitionName=cpu State=UP PriorityTier=1\n"
+                "PartitionName=pool3090 State=UP PriorityTier=2 Exclusive=NODE\n",
+            ("squeue", "--noheader", "--states=all", "--format=%i|%P|%T|%N|%r"):
+                "11|pool3090|PENDING||Resources\n12|cpu|RUNNING|working|None\n"
+                "13|cpu|PENDING||private /path/reason\n14|cpu|PENDING||ReqNodeNotAvail, UnavailableNodes:idle\n",
+        }
+
+    async def run(self, *command):
+        self.calls.append(command)
+        return self.replies[command]
+
+    async def read_drained_gpus(self):
+        self.calls.append(("scontrol", "show", "drainedtres", "TresName=gres/gpu"))
+        # A previously allocated card can be drained while the job is running.
+        return {("working", 0): "ci_gpu_occupancy"}
+
+
+class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.settings = replace(config(self.root),
+                                executor_names=frozenset(("idle", "working", "drained", "owner", "outside")))
+        self.settings.exclusive_owner_root.mkdir(parents=True)
+        (self.settings.exclusive_owner_root / "owner.json").write_text("")
+        self.slurm = StatusSlurm(self.settings)
+
+    async def test_resource_snapshot_projects_only_scheduler_fields(self):
+        result = await collect_resource_status(self.slurm)
+        nodes = {row["node"]: row for row in result["nodes"]}
+        self.assertEqual(set(nodes), set(self.settings.executor_names))
+        self.assertEqual(nodes["working"]["cpu"], dict(total=16, allocated=8, unallocated=8))
+        self.assertEqual(nodes["working"]["memory_mib"], dict(total=95000, allocated=12000, unallocated=83000))
+        self.assertEqual(nodes["working"]["gpu"], dict(models={"rtx_3090": 2}, total=2,
+                         allocated_indices=[0], drained_indices=[0], free_indices=[1]))
+        self.assertFalse(nodes["working"]["ci_general"])
+        self.assertTrue(nodes["owner"]["exclusive_owner"])
+        self.assertEqual(nodes["outside"]["gpu"]["total"], 0)
+        self.assertEqual(result["partitions"]["pool3090"], dict(state="UP", priority_tier="2", exclusive="NODE"))
+        self.assertEqual(result["jobs"][0], dict(job_id="11", partitions=["pool3090"], state="PENDING",
+                                                nodes=None, reason="Resources"))
+        self.assertEqual(result["jobs"][2]["reason"], "Other")
+        self.assertEqual(result["jobs"][3]["reason"], "ReqNodeNotAvail")
+        self.assertCountEqual(self.slurm.calls, [*self.slurm.replies,
+                                               ("scontrol", "show", "drainedtres", "TresName=gres/gpu")])
+        self.assertTrue((self.settings.exclusive_owner_root / "owner.json").is_file())
+        self.assertNotIn("private.example.invalid", json.dumps(result))
+        self.assertNotIn("/path/reason", json.dumps(result))
+
+    async def test_status_cli_uses_service_without_slurm_authentication(self):
+        settings = self.settings
+        settings.submitter_socket_path.parent.mkdir(parents=True)
+        config_path = self.root / "submitter.toml"
+        config_path.write_text("\n".join([
+            f"core_root = {json.dumps(str(settings.core_root))}",
+            f"slurm_bin_dir = {json.dumps(str(settings.slurm_bin_dir))}",
+            f"slurm_conf_path = {json.dumps(str(settings.slurm_conf_path))}",
+            f"executor_names = {json.dumps(sorted(settings.executor_names))}",
+        ]))
+        service = Submitter(settings, self.slurm)
+        server = await asyncio.start_unix_server(service.handle_submitter_connection,
+                                                path=settings.submitter_socket_path)
+        async with server:
+            env = {k: v for k, v in os.environ.items() if k not in ("SLURM_CONF", "SLURM_SACK_SOCKET")}
+            process = await asyncio.create_subprocess_exec(sys.executable, str(Path(__file__).with_name("submitter.py")),
+                "--config", str(config_path), "status", env=env,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            stdout, stderr = await asyncio.wait_for(process.communicate(), 10)
+            self.assertEqual(process.returncode, 0, stderr.decode())
+            self.assertEqual(json.loads(stdout)["version"], 1)
+            self.assertEqual(len(self.slurm.calls), 4)
+            self.assertFalse(service.workflows_by_id)
+            self.assertFalse(service.slurm_jobs_by_id)
+            # Extra request parameters are rejected before any scheduler query.
+            reader, writer = await asyncio.open_unix_connection(settings.submitter_socket_path)
+            writer.write(b'{"type":"status","command":"unexpected"}\n')
+            await writer.drain()
+            reply = json.loads(await reader.readline())
+            writer.close()
+            await writer.wait_closed()
+            self.assertFalse(reply["success"])
+            self.assertEqual(len(self.slurm.calls), 4)
+
+    async def test_status_error_does_not_return_private_details(self):
+        service = Submitter(self.settings, self.slurm)
+        self.slurm.run = AsyncMock(side_effect=RuntimeError("private /path/details"))
+        reader = asyncio.StreamReader()
+        reader.feed_data(b'{"type":"status"}\n')
+        reader.feed_eof()
+        writer = Mock()
+        writer.drain = AsyncMock()
+        writer.wait_closed = AsyncMock()
+        with redirect_stderr(io.StringIO()):
+            await service.handle_submitter_connection(reader, writer)
+        reply = json.loads(writer.write.call_args.args[0])
+        self.assertEqual(reply, {"type": "status", "success": False, "error": "Slurm resource status unavailable"})
+
+    def test_gpu_usage_parses_typed_devices_ranges_and_overlap(self):
+        data = dict(Gres="gpu:first:3(S:0,1),gpu:second:2(S:1)",
+                    GresUsed="gpu:first:2(IDX:0-1),gpu:second:1(IDX:4)")
+        self.assertEqual(gpu_resources(data, {1, 3}),
+                         dict(models={"first": 3, "second": 2}, total=5,
+                              allocated_indices=[0, 1, 4], drained_indices=[1, 3], free_indices=[2]))
+        for used in ("gpu:first:1(IDX:N/A)", "gpu:first:2(IDX:0,0)", "gpu:first:1(IDX:5)",
+                     "gpu:first:1(IDX:2-1,0)"):
+            with self.subTest(used=used), self.assertRaises(ValueError):
+                gpu_resources(dict(data, GresUsed=used), set())
+
+    def test_older_service_is_not_silently_accepted(self):
+        with patch("submitter.connect_submitter") as connect:
+            connection = connect.return_value.__enter__.return_value
+            connection.makefile.return_value = io.BytesIO(b'{"type":"result","success":false}\n')
+            with self.assertRaisesRegex(RuntimeError, "does not support resource status"):
+                query_resource_status(self.settings)
+
+
 class SlurmAllocationTest(unittest.IsolatedAsyncioTestCase):
+    def test_exclusive_resources_allow_all_memory_and_add_cleanup_time(self):
+        settings = config(Path("/tmp"))
+        resources = {"cpus": 16, "gpus": 2, "memory": "0", "minutes": 1, "partition": "pool"}
+        with self.assertRaisesRegex(ValueError, "memory"):
+            slurm_resource_args(settings, resources)
+        args = slurm_resource_args(settings, {**resources, "exclusive": True})
+        for arg in ("--exclusive", "--mem=0", "--gres=gpu:2", "--partition=pool",
+                    f"--time={1 + EXCLUSIVE_CLEANUP_GRACE_MINUTES}"):
+            self.assertIn(arg, args)
+        ordinary = slurm_resource_args(settings, {**resources, "memory": "4G"})
+        self.assertNotIn("--exclusive", ordinary)
+        self.assertIn("--time=1", ordinary)
+        for bad in (1, "true", None):
+            with self.assertRaisesRegex(ValueError, "exclusive must be a boolean"):
+                slurm_resource_args(settings, {**resources, "exclusive": bad})
+
+    def test_exclusive_allocation_keeps_actual_resources_and_execution_deadline(self):
+        output = ("   StartTime=2026-12-02T12:00:00 EndTime=2026-12-02T12:03:00\n"
+                  "   Nodes=node-a CPU_IDs=0-15 Mem=65536 GRES=gpu:example:2(IDX:0-1)\n")
+        request = {"cpus": 16, "gpus": 2, "memory": "0", "minutes": 1, "exclusive": True}
+        allocation = parse_slurm_job_allocation(output, request)
+        self.assertEqual(allocation, {"executor_name": "node-a", "cpu_ids": list(range(16)),
+                                     "gpu_ids": [0, 1], "memory": 65536,
+                                     "deadline_epoch": datetime(2026, 12, 2, 12, 1).timestamp()})
+        self.assertEqual(parse_slurm_job_allocation(output, {**request, "gpus": 0})["gpu_ids"], [0, 1])
+        with self.assertRaisesRegex(ValueError, "unexpected GPU allocation"):
+            parse_slurm_job_allocation(output, {**request, "gpus": 0, "exclusive": False})
+        with self.assertRaisesRegex(ValueError, "insufficient execution/cleanup time"):
+            parse_slurm_job_allocation(output.replace("12:03:00", "12:02:00"), request)
+
     def test_partition_comes_from_configuration_or_explicit_request(self):
         settings = replace(config(Path("/tmp")), cpu_partitions="", gpu_partitions="")
         resources = {"cpus": 2, "gpus": 0, "memory": "1G", "minutes": 5}
         with self.assertRaisesRegex(ValueError, "no Slurm partition"):
             slurm_resource_args(settings, resources)
         self.assertIn("--partition=chosen", slurm_resource_args(settings, {**resources, "partition": "chosen"}))
+
+    def test_admission_constraints_are_applied_to_every_task(self):
+        settings = config(Path("/tmp"))
+        resources = {"cpus": 16, "gpus": 0, "memory": "54G", "minutes": 720, "partition": "whole-cpu"}
+        self.assertIn("--constraint=ci_general", slurm_resource_args(settings, resources))
+        self.assertIn("--constraint=fast|large&ci_general", slurm_resource_args(
+            settings, {**resources, "constraint": "fast|large"}))
+        args = slurm_resource_args(settings, {**resources, "constraint": "fast&(large|remote)", "device": "example-gpu"})
+        self.assertEqual([arg for arg in args if arg.startswith("--constraint=")],
+                         ["--constraint=fast&(large|remote)&example-gpu"])
+        self.assertIn("--cpus-per-task=16", args)
+        self.assertIn("--partition=whole-cpu", args)
+        self.assertNotIn("--exclusive", args)
+        self.assertFalse(any(arg.startswith("--gres=") for arg in args))
+        for label in ("", None, "fast|remote", "ci_general"):
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                slurm_resource_args(settings, {**resources, "device": label})
 
     def test_parse_concrete_cpu_gpu_and_memory_allocations(self):
         resources = {"cpus": 4, "gpus": 2}
@@ -69,7 +268,7 @@ class SlurmAllocationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await slurm.submit_slurm_external_job(resources, "wf", "task"), 42)
         command = slurm.run.await_args.args
         for arg in ("sbatch", "--external", "--parsable", "--nodes=1", "--cpus-per-task=2",
-                    "--gres=gpu:2", "--nodelist=node-a", "--partition=gpu"):
+                    "--gres=gpu:2", "--nodelist=node-a", "--partition=gpu", "--constraint=ci_general"):
             self.assertIn(arg, command)
         slurm.run.return_value = "42|RUNNING\n43|PENDING\n"
         self.assertEqual(await slurm.query_slurm_jobs({42}), {42: "RUNNING"})
@@ -84,6 +283,333 @@ class SlurmAllocationTest(unittest.IsolatedAsyncioTestCase):
             "-o", "BatchMode=yes", "runner@node",
         ])
         self.assertEqual(shlex.split(command[-1]), ["/tmp/executor space/executor/run.sh", "receive-source", "repo", "workflow-one"])
+
+
+class SlurmFeatureTest(unittest.IsolatedAsyncioTestCase):
+    def test_parse_features_keeps_active_and_available_distinct(self):
+        self.assertEqual(parse_slurm_node_features(
+            "NodeName=node-a CPUTot=16 AvailableFeatures=cpu,example-gpu ActiveFeatures=cpu State=IDLE\n"
+            "NodeName=node-b AvailableFeatures=(null) ActiveFeatures=(null) State=IDLE\n"
+        ), {"node-a": NodeFeatures(frozenset({"cpu", "example-gpu"}), frozenset({"cpu"})),
+            "node-b": NodeFeatures(frozenset(), frozenset())})
+
+    async def test_feature_updates_preserve_hardware_and_use_required_order(self):
+        slurm = Slurm(config(Path("/tmp")))
+        slurm.run = AsyncMock(return_value="")
+        current = NodeFeatures(frozenset({"cpu", "example-gpu", GENERAL_FEATURE}),
+                               frozenset({"cpu", GENERAL_FEATURE}))
+        await slurm.set_node_general("node-a", False, current)
+        self.assertEqual([call.args for call in slurm.run.await_args_list], [
+            ("scontrol", "update", "NodeName=node-a", "ActiveFeatures=cpu"),
+            ("scontrol", "update", "NodeName=node-a", "AvailableFeatures=cpu,example-gpu"),
+        ])
+        slurm.run.reset_mock()
+        closed = NodeFeatures(current.available - {GENERAL_FEATURE}, current.active - {GENERAL_FEATURE})
+        await slurm.set_node_general("node-a", True, closed)
+        self.assertEqual([call.args for call in slurm.run.await_args_list], [
+            ("scontrol", "update", "NodeName=node-a", "AvailableFeatures=ci_general,cpu,example-gpu"),
+            ("scontrol", "update", "NodeName=node-a", "ActiveFeatures=ci_general,cpu"),
+        ])
+        slurm.run.reset_mock()
+        await slurm.set_node_general("node-a", True, current)
+        self.assertEqual(slurm.run.await_count, 0)
+
+    async def test_node_features_require_a_report_for_each_managed_node(self):
+        slurm = Slurm(config(Path("/tmp")))
+        slurm.run = AsyncMock(return_value="NodeName=node-a AvailableFeatures=cpu\n")
+        with self.assertRaisesRegex(RuntimeError, "invalid Slurm node feature report"):
+            await slurm.read_node_features()
+        slurm.run.return_value = ""
+        with self.assertRaisesRegex(RuntimeError, "not registered CI nodes"):
+            await slurm.read_node_features()
+
+    async def test_restore_reads_only_the_target_node(self):
+        slurm = Slurm(replace(config(Path("/tmp")), executor_names=frozenset({"node-a", "node-b"})))
+        slurm.run = AsyncMock(side_effect=[
+            "NodeName=node-a AvailableFeatures=cpu ActiveFeatures=cpu\n", "", "",
+        ])
+        # An unrelated missing node should not prevent release of this node.
+        await slurm.set_node_general("node-a", True)
+        self.assertEqual(slurm.run.await_args_list[0].args, ("scontrol", "show", "nodes", "node-a", "-o"))
+
+
+class SlurmGpuOccupancyTest(unittest.IsolatedAsyncioTestCase):
+    def test_configured_gpus_include_all_types_and_ignore_socket_commas(self):
+        self.assertEqual(parse_slurm_gpu_indices(
+            "NodeName=node-a State=MIXED Gres=gpu:large:2(S:0,2),gpu:small:3(S:1-3),shard:20 "
+            "GresUsed=gpu:small:1(IDX:3)\n"
+            "NodeName=node-b Gres=gpu:1\n"
+            "NodeName=node-c Gres=(null)\n"
+        ), {"node-a": frozenset(range(5)), "node-b": frozenset({0}), "node-c": frozenset()})
+        with self.assertRaises(ValueError):
+            parse_slurm_gpu_indices("NodeName=node-a Gres=gpu:bad(S:2)\n")
+        with self.assertRaises(ValueError):
+            parse_slurm_gpu_indices("NodeName=node-a State=IDLE\n")
+
+    def test_native_drains_keep_ranges_typed_indices_and_exact_reasons(self):
+        self.assertEqual(parse_slurm_drained_gpus(
+            'NodeName=node-a TresName=gres/gpu:large Index=0,2-3 Reason=ci_gpu_occupancy\n'
+            'NodeName=node-a TresName=gres/gpu:small Index=1 Uuid=GPU-fake Reason="ci_gpu_occupancy manual"\n'
+            "NodeName=node-b TresName=gres/gpu Index=0 Reason=hardware\n"
+            "NodeName=node-c TresName=gres/gpu Index=2\n"
+            "NodeName=node-a TresName=cpu Index=0-3 Reason=testing\n"
+        ), {("node-a", 0): GPU_DRAIN_REASON, ("node-a", 2): GPU_DRAIN_REASON,
+            ("node-a", 3): GPU_DRAIN_REASON, ("node-a", 1): '"ci_gpu_occupancy manual"',
+            ("node-b", 0): "hardware", ("node-c", 2): ""})
+        self.assertEqual(parse_slurm_drained_gpus("No drained TRES in the system\n"), {})
+        with self.assertRaises(ValueError):
+            parse_slurm_drained_gpus("NodeName=node-a TresName=gres/gpu Index=bad Reason=hardware\n")
+        with self.assertRaises(ValueError):
+            parse_slurm_drained_gpus(
+                "NodeName=node-a TresName=gres/gpu Index=3 Reason=hardware\n"
+                "NodeName=node-a TresName=gres/gpu:small Index=3 Reason=ci_gpu_occupancy\n")
+
+    async def test_read_and_update_use_native_device_scoped_commands(self):
+        slurm = Slurm(config(Path("/tmp")))
+        slurm.run = AsyncMock(side_effect=[
+            "NodeName=node-a Gres=gpu:large:2\nNodeName=node-b Gres=gpu:8\n",
+            "NodeName=node-a TresName=gres/gpu:large Index=1 Reason=ci_gpu_occupancy\n", "", "",
+        ])
+        self.assertEqual(await slurm.read_gpu_indices(), {"node-a": frozenset({0, 1})})
+        self.assertEqual(await slurm.read_drained_gpus(), {("node-a", 1): GPU_DRAIN_REASON})
+        await slurm.set_gpu_drained("node-a", 0, True)
+        await slurm.set_gpu_drained("node-a", 1, False)
+        self.assertEqual([call.args for call in slurm.run.await_args_list], [
+            ("scontrol", "show", "nodes", "-o"),
+            ("scontrol", "show", "drainedtres", "TresName=gres/gpu"),
+            ("scontrol", "update", "TresName=gres/gpu", "NodeName=node-a",
+             "Index=0", "Action=Drain", "Reason=ci_gpu_occupancy"),
+            ("scontrol", "update", "TresName=gres/gpu", "NodeName=node-a", "Index=1", "Action=Resume"),
+        ])
+        for node, index in (("node-b", 0), ("node-a", -1), ("node-a", "ALL")):
+            with self.subTest(node=node, index=index), self.assertRaises(ValueError):
+                await slurm.set_gpu_drained(node, index, True)
+        self.assertEqual(slurm.run.await_count, 4)
+
+    async def test_missing_inventory_and_malformed_drains_fail_closed(self):
+        slurm = Slurm(config(Path("/tmp")))
+        slurm.run = AsyncMock(return_value="NodeName=node-b Gres=gpu:2\n")
+        with self.assertRaisesRegex(RuntimeError, "not registered CI nodes"):
+            await slurm.read_gpu_indices()
+        slurm.run.return_value = "NodeName=node-a Gres=gpu:bad\n"
+        with self.assertRaisesRegex(RuntimeError, "invalid Slurm GPU inventory"):
+            await slurm.read_gpu_indices()
+        slurm.run.return_value = "NodeName=node-a TresName=gres/gpu Count=2 Reason=hardware"
+        with self.assertRaisesRegex(RuntimeError, "invalid Slurm GPU drain report"):
+            await slurm.read_drained_gpus()
+
+
+class GpuOccupancySlurm:
+    """Only native drain state is modeled; no workload API is needed."""
+    def __init__(self):
+        self.inventory = {"node-a": frozenset(range(4))}
+        self.drained = {("node-a", 1): "manual", ("node-a", 3): GPU_DRAIN_REASON}
+        self.updates = []
+        self.fail_before_update = None
+        self.fail_after_update = None
+        self.fail_read = False
+
+    async def read_gpu_indices(self):
+        return self.inventory.copy()
+
+    async def read_drained_gpus(self):
+        if self.fail_read:
+            raise RuntimeError("read unavailable")
+        return self.drained.copy()
+
+    async def set_gpu_drained(self, node, index, drained):
+        key = (node, index)
+        self.updates.append((node, index, drained))
+        if self.fail_before_update == key:
+            self.fail_before_update = None
+            raise RuntimeError("command unavailable")
+        if drained:
+            self.drained[key] = GPU_DRAIN_REASON
+        else:
+            del self.drained[key]
+        if self.fail_after_update == key:
+            self.fail_after_update = None
+            raise RuntimeError("reply interrupted")
+
+
+class SubmitterGpuOccupancyTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.slurm = GpuOccupancySlurm()
+        self.submitter = Submitter(config(Path(temporary.name)), self.slurm)
+
+    async def report(self, states):
+        # Simulate the authenticated connection; no GPU management call
+        # happens synchronously in the message handler.
+        self.submitter.executor_channels_by_name["node-a"] = MemoryWriter()
+        await self.submitter.handle_executor_message("node-a", {
+            "type": "gpu_status", "gpus": states, "executor_name": "untrusted",
+        })
+
+    async def test_startup_unknown_drains_before_opening_submission_socket(self):
+        self.submitter.initialize_device_admission = AsyncMock()
+
+        async def listen(*args, **kwargs):
+            self.assertEqual(self.slurm.drained, {
+                ("node-a", 0): GPU_DRAIN_REASON, ("node-a", 1): "manual",
+                ("node-a", 2): GPU_DRAIN_REASON, ("node-a", 3): GPU_DRAIN_REASON,
+            })
+            raise RuntimeError("stop before listening")
+
+        with patch("submitter.asyncio.start_unix_server", side_effect=listen):
+            with self.assertRaisesRegex(RuntimeError, "stop before listening"):
+                await self.submitter.serve_submitter()
+        self.assertEqual(self.slurm.updates, [("node-a", 0, True), ("node-a", 2, True)])
+
+    async def test_startup_drain_failure_does_not_open_submission_socket(self):
+        self.slurm.fail_before_update = ("node-a", 0)
+        with patch("submitter.asyncio.start_unix_server", new_callable=AsyncMock) as listen:
+            with self.assertRaisesRegex(RuntimeError, "command unavailable"):
+                await self.submitter.serve_submitter()
+        listen.assert_not_awaited()
+
+    async def test_busy_free_unknown_and_manual_drain_are_reconciled_without_duplicate_writes(self):
+        await self.submitter.initialize_gpu_occupancy()
+        self.slurm.updates.clear()
+        await self.report({"0": "busy", "1": "free", "2": "unknown", "3": "free"})
+        self.assertFalse(self.slurm.updates)
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.slurm.updates, [("node-a", 3, False)])
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.slurm.updates, [("node-a", 3, False)])
+        self.slurm.updates.clear()
+        # An administrator changed a reason after the previous scan.
+        self.slurm.drained[("node-a", 2)] = "ci_gpu_occupancy manual repair"
+        await self.report({"0": "free", "1": "free", "2": "free", "3": "busy"})
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.slurm.updates, [("node-a", 0, False), ("node-a", 3, True)])
+        self.assertEqual(self.slurm.drained[("node-a", 2)], "ci_gpu_occupancy manual repair")
+        self.assertEqual(self.slurm.drained[("node-a", 1)], "manual")
+
+    async def test_invalid_or_unreported_gpu_is_unknown_and_no_foreign_selectors_are_used(self):
+        await self.submitter.initialize_gpu_occupancy()
+        await self.report({"0": "free", "1": [], "2": "incorrect"})
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertNotIn(("node-a", 0), self.slurm.drained)
+        self.assertIn(("node-a", 3), self.slurm.drained)
+        self.slurm.updates.clear()
+        await self.report({"0": "free", "99": "free"})
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.slurm.updates, [("node-a", 0, True)])
+        self.assertEqual(self.submitter.gpu_status["node-a"][1], dict.fromkeys(range(4), "unknown"))
+
+    async def test_disabled_report_releases_only_owned_drains_and_does_not_fake_free(self):
+        self.slurm.drained[("node-a", 2)] = "hardware"
+        await self.submitter.initialize_gpu_occupancy()
+        self.slurm.updates.clear()
+        disabled = dict.fromkeys(map(str, range(4)), "disabled")
+        await self.report(disabled)
+        self.assertEqual(self.submitter.gpu_status["node-a"][1], dict.fromkeys(range(4), "disabled"))
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.slurm.updates, [("node-a", 0, False), ("node-a", 3, False)])
+        self.assertEqual(self.slurm.drained, {("node-a", 1): "manual", ("node-a", 2): "hardware"})
+        self.slurm.updates.clear()
+        await self.report(disabled)
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.slurm.updates, [])
+        # An opt-out must be explicit for each index; omitted resources still
+        # fail closed and a later enabled monitor can drain busy GPUs again.
+        await self.report({"0": "disabled"})
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.slurm.updates, [("node-a", 3, True)])
+        self.slurm.updates.clear()
+        await self.report({"0": "busy", "1": "free", "2": "free", "3": "free"})
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.slurm.updates, [("node-a", 0, True), ("node-a", 3, False)])
+        self.assertEqual(self.slurm.drained[("node-a", 1)], "manual")
+        self.assertEqual(self.slurm.drained[("node-a", 2)], "hardware")
+
+    async def test_stale_report_and_disconnection_drain_again_until_fresh_state(self):
+        self.assertEqual(GPU_STATUS_TTL, 9.0)
+        await self.submitter.initialize_gpu_occupancy()
+        for state in ("free", "disabled"):
+            with self.subTest(state=state):
+                report = dict.fromkeys(map(str, range(4)), state)
+                await self.report(report)
+                await self.submitter.reconcile_gpu_occupancy()
+                self.slurm.updates.clear()
+                timestamp, states = self.submitter.gpu_status["node-a"]
+                self.submitter.gpu_status["node-a"] = (timestamp - GPU_STATUS_TTL, states)
+                await self.submitter.reconcile_gpu_occupancy()
+                self.assertEqual(self.slurm.updates, [
+                    ("node-a", 0, True), ("node-a", 2, True), ("node-a", 3, True),
+                ])
+                await self.report(report)
+                await self.submitter.reconcile_gpu_occupancy()
+                self.slurm.updates.clear()
+                reader = asyncio.StreamReader()
+                reader.feed_eof()
+                self.submitter.executor_channels_by_name.clear()
+                await self.submitter.accept_executor_channel("node-a", reader, MemoryWriter())
+                self.assertNotIn("node-a", self.submitter.gpu_status)
+                await self.submitter.reconcile_gpu_occupancy()
+                self.assertEqual(self.slurm.updates, [
+                    ("node-a", 0, True), ("node-a", 2, True), ("node-a", 3, True),
+                ])
+
+    async def test_failed_updates_are_retried_from_actual_native_state(self):
+        await self.submitter.initialize_gpu_occupancy()
+        self.slurm.updates.clear()
+        await self.report(dict.fromkeys(map(str, range(4)), "free"))
+        self.slurm.fail_after_update = ("node-a", 0)
+        with redirect_stderr(io.StringIO()):
+            await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.slurm.updates, [
+            ("node-a", 0, False), ("node-a", 2, False), ("node-a", 3, False),
+        ])
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(len(self.slurm.updates), 3)  # the interrupted command did apply
+        # A stale read is never used to issue further commands.
+        self.slurm.fail_read = True
+        await self.report(dict.fromkeys(map(str, range(4)), "busy"))
+        with self.assertRaises(RuntimeError):
+            await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(len(self.slurm.updates), 3)
+        self.slurm.fail_read = False
+        self.slurm.fail_before_update = ("node-a", 0)
+        with redirect_stderr(io.StringIO()):
+            await self.submitter.reconcile_gpu_occupancy()
+        self.assertNotIn(("node-a", 0), self.slurm.drained)
+        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.slurm.updates[-4:], [
+            ("node-a", 0, True), ("node-a", 2, True), ("node-a", 3, True), ("node-a", 0, True),
+        ])
+
+    async def test_monitor_wakes_on_changed_report_and_has_its_own_interval(self):
+        await self.submitter.initialize_gpu_occupancy()
+        with patch("submitter.time", SimpleNamespace(monotonic=lambda: 100.0)), \
+                patch.object(self.submitter, "reconcile_gpu_occupancy", new_callable=AsyncMock), \
+                patch("submitter.asyncio.wait_for", new_callable=AsyncMock) as wait:
+            async def stop(waitable, timeout):
+                waitable.close()
+                self.assertEqual(timeout, 3.0)
+                raise asyncio.CancelledError
+            wait.side_effect = stop
+            with self.assertRaises(asyncio.CancelledError):
+                await self.submitter.monitor_gpu_occupancy()
+        self.assertFalse(self.submitter.gpu_status_changed.is_set())
+        await self.report({"0": "free", "1": "unknown", "2": "unknown", "3": "unknown"})
+        self.assertTrue(self.submitter.gpu_status_changed.is_set())
+        self.submitter.gpu_status_changed.clear()
+        await self.report({"0": "free", "1": "unknown", "2": "unknown", "3": "unknown"})
+        self.assertFalse(self.submitter.gpu_status_changed.is_set())
+
+    async def test_shutdown_does_not_resume_monitored_or_manual_resources(self):
+        await self.submitter.initialize_gpu_occupancy()
+        await self.report(dict.fromkeys(map(str, range(4)), "free"))
+        await self.submitter.reconcile_gpu_occupancy()
+        self.slurm.updates.clear()
+        await self.submitter.cleanup_gpu_occupancy()
+        self.assertEqual(self.slurm.updates, [
+            ("node-a", 0, True), ("node-a", 2, True), ("node-a", 3, True),
+        ])
+        self.assertEqual(self.slurm.drained[("node-a", 1)], "manual")
 
 
 class SubmitterClientTest(unittest.TestCase):
@@ -106,6 +632,48 @@ class SubmitterClientTest(unittest.TestCase):
             self.assertEqual(json.loads((report / "selection.json").read_text()), selection)
             self.assertEqual(output.getvalue(), response)
 
+    def test_actions_output_formats_once_and_returns_declared_reports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = config(root)
+            workflow_id = "workflow-one"
+            report = settings.workflow_result_root / workflow_id
+            report.mkdir(parents=True)
+            summary = {"tasks": {"check": {"pytest": {"passed": 1}, "failures": []}},
+                       "reports": {"junit": {"status": "COLLECTED"}}, "errors": []}
+            (report / "summary.json").write_text(json.dumps(summary))
+            (report / "item_durations.json").write_text("{}")
+            (report / "artifacts.json").write_text("{}")
+            messages = [{"type": "submitted", "workflow_id": workflow_id, "report_dir": str(report)},
+                        {"type": "result", "workflow_id": workflow_id, "success": True, "report_dir": str(report),
+                         "job_results": [{"task_id": "check", "state": "PASSED"}]}]
+            response = b"".join((json.dumps(message) + "\n").encode() for message in messages)
+            tasks = [{"task_id": "check", "resources": {"cpus": 1}}]
+            context = {"repository_name": "repo", "workflow_name": "CI", "reporting": {"version": 1}}
+            output = io.StringIO()
+            with patch("submitter.connect_submitter") as connect, redirect_stdout(output), \
+                    patch.dict(os.environ, {"GITHUB_OUTPUT": str(root / "outputs"),
+                                            "GITHUB_STEP_SUMMARY": str(root / "summary")}):
+                connection = connect.return_value.__enter__.return_value
+                connection.makefile.return_value = io.BytesIO(response)
+                self.assertEqual(submit_ci_task_list(settings, tasks, context, "actions"), 0)
+            self.assertIn("Slurm CI: Passed", output.getvalue())
+            self.assertNotIn('"type": "result"', output.getvalue())
+            self.assertIn("1 passed", (root / "summary").read_text())
+            outputs = dict(line.split("=", 1) for line in (root / "outputs").read_text().splitlines())
+            self.assertEqual(outputs, {"report_dir": str(report), "summary_report": str(report / "summary.json"),
+                                       "item_durations": str(report / "item_durations.json"),
+                                       "artifacts_manifest": str(report / "artifacts.json")})
+            # A newer CLI must not accept success from an older daemon which
+            # ignored the 3.1 reporting declarations.
+            (report / "item_durations.json").unlink()
+            with patch("submitter.connect_submitter") as connect, redirect_stdout(io.StringIO()), \
+                    patch.dict(os.environ, {"GITHUB_OUTPUT": str(root / "outputs"),
+                                            "GITHUB_STEP_SUMMARY": str(root / "summary")}):
+                connection = connect.return_value.__enter__.return_value
+                connection.makefile.return_value = io.BytesIO(response)
+                self.assertEqual(submit_ci_task_list(settings, tasks, context, "actions"), 1)
+
 
 class WorkflowSourceTest(unittest.TestCase):
     def test_snapshot_is_prepared_once_without_replacing_it(self):
@@ -122,6 +690,33 @@ class WorkflowSourceTest(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 prepare_repository_source(checkout, destination)
             self.assertEqual((destination / "version").read_text(), "first")
+
+    def test_snapshot_excludes_controller_python_caches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkout = root / "checkout"
+            excluded = (".venv/bin/python", ".pytest_cache/v/cache/nodeids",
+                        "package/__pycache__/module.cpython-313.pyc",
+                        "package/__pycache__/test_module.cpython-313-pytest-9.1.1.pyc",
+                        "package/.pytest_cache/README.md", "package/legacy.pyc", "legacy.pyo")
+            retained = ("pyproject.toml", "package/module.py", "package/test_module.py",
+                        "package/data/expected.json", "package/data/example.pyc.txt")
+            for relative in (*excluded, *retained):
+                path = checkout / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(relative)
+            destination = root / "source" / "one"
+            prepare_repository_source(checkout, destination)
+            for relative in (".venv", ".pytest_cache", "package/__pycache__", "package/.pytest_cache"):
+                with self.subTest(excluded_directory=relative):
+                    self.assertFalse((destination / relative).exists())
+            for relative in excluded:
+                with self.subTest(excluded=relative):
+                    self.assertFalse((destination / relative).exists())
+                    self.assertEqual((checkout / relative).read_text(), relative)
+            for relative in retained:
+                with self.subTest(retained=relative):
+                    self.assertEqual((destination / relative).read_text(), relative)
 
     def test_failed_snapshot_copy_is_not_published(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -142,6 +737,235 @@ class WorkflowSourceTest(unittest.TestCase):
             self.assertEqual(list(destination.parent.iterdir()), [])
 
 
+class DeviceFilterSlurm:
+    """Fake static node features, recording admission and sbatch transitions."""
+    def __init__(self):
+        self.nodes = {
+            "node-a": NodeFeatures(frozenset({"example-gpu", "alpha", GENERAL_FEATURE}),
+                                   frozenset({"example-gpu", "alpha", GENERAL_FEATURE})),
+            "node-b": NodeFeatures(frozenset({"example-gpu", "beta", GENERAL_FEATURE}),
+                                   frozenset({"example-gpu", "beta", GENERAL_FEATURE})),
+            "node-c": NodeFeatures(frozenset({"other-gpu", GENERAL_FEATURE}),
+                                   frozenset({"other-gpu", GENERAL_FEATURE})),
+        }
+        self.reads = 0
+        self.events = []
+        self.fail_remove = None
+        self.fail_restore = None
+        self.submit_failure = False
+        self.next_job_id = 1
+
+    async def read_node_features(self):
+        self.reads += 1
+        return self.nodes.copy()
+
+    async def read_gpu_indices(self):
+        return {name: frozenset() for name in self.nodes}
+
+    async def set_node_general(self, node, enabled, current=None):
+        self.events.append((node, enabled))
+        # Yield to expose concurrent first/last-token races in the tests.
+        await asyncio.sleep(0)
+        existing = self.nodes[node]
+        if enabled and self.fail_restore == node:
+            raise RuntimeError("feature restore failure")
+        if not enabled and self.fail_remove == node:
+            self.nodes[node] = NodeFeatures(existing.available, existing.active - {GENERAL_FEATURE})
+            raise RuntimeError("feature removal failure after active update")
+        self.nodes[node] = NodeFeatures(existing.available | {GENERAL_FEATURE} if enabled else existing.available - {GENERAL_FEATURE},
+                                        existing.active | {GENERAL_FEATURE} if enabled else existing.active - {GENERAL_FEATURE})
+
+    async def submit_slurm_external_job(self, resources, workflow_id, task_id):
+        self.events.append(("sbatch", workflow_id, task_id))
+        if self.submit_failure:
+            raise RuntimeError("submission interrupted")
+        job_id = self.next_job_id
+        self.next_job_id += 1
+        return job_id
+
+    async def release_slurm_job(self, job_id):
+        self.events.append(("scancel", job_id))
+
+
+class WorkflowDeviceFilterTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        checkout = root / "checkout"
+        checkout.mkdir()
+        (checkout / "file").touch()
+        self.slurm = DeviceFilterSlurm()
+        self.submitter = Submitter(replace(config(root), executor_names=frozenset(self.slurm.nodes)), self.slurm)
+        self.tasks = [{"task_id": "test", "command": ["true"],
+                       "resources": {"cpus": 1, "gpus": 0, "memory": "1G", "minutes": 5}}]
+        self.context = {"repository_name": "repo", "workflow_name": "CI",
+                        "workflow_started_at": "20261127-120000", "ci_checkout_dir": str(checkout)}
+
+    async def enqueue(self, labels=None):
+        context = dict(self.context)
+        if labels is not None:
+            context["device_filter"] = labels
+        return await self.submitter.enqueue_ci_task_list(self.tasks, context, MemoryWriter())
+
+    async def wait_background(self):
+        while self.submitter.background_tasks:
+            await asyncio.gather(*self.submitter.background_tasks)
+
+    def is_general(self, node):
+        features = self.slurm.nodes[node]
+        return GENERAL_FEATURE in features.available and GENERAL_FEATURE in features.active
+
+    async def test_overlapping_filters_release_only_the_last_concrete_node_token(self):
+        first = await self.enqueue(["example-gpu"])
+        second = await self.enqueue(["beta", "beta"])
+        third = await self.enqueue(["other-gpu"])
+        ordinary = await self.enqueue()
+        await self.submitter.acquire_device_filter(first)
+        await self.submitter.acquire_device_filter(second)
+        await self.submitter.acquire_device_filter(third)
+        reads = self.slurm.reads
+        await self.submitter.acquire_device_filter(ordinary)
+        await self.submitter.release_device_filter(ordinary)
+        self.assertEqual(self.slurm.reads, reads)
+        self.assertEqual(self.slurm.events, [("node-a", False), ("node-b", False), ("node-c", False)])
+        self.assertEqual(self.submitter.device_filter_tokens, {
+            "node-a": {first.workflow_id}, "node-b": {first.workflow_id, second.workflow_id},
+            "node-c": {third.workflow_id},
+        })
+        await self.submitter.release_device_filter(first)
+        self.assertTrue(self.is_general("node-a"))
+        self.assertFalse(self.is_general("node-b"))
+        self.assertFalse(self.is_general("node-c"))
+        await self.submitter.release_device_filter(second)
+        self.assertTrue(self.is_general("node-b"))
+        self.assertFalse(self.is_general("node-c"))
+        await self.submitter.release_device_filter(third)
+        self.assertTrue(all(self.is_general(node) for node in self.slurm.nodes))
+        self.assertEqual(self.submitter.device_filter_tokens, {})
+        self.assertEqual(self.slurm.events[-3:], [("node-a", True), ("node-b", True), ("node-c", True)])
+
+    async def test_concurrent_workflows_toggle_each_feature_once(self):
+        first, second = await self.enqueue(["alpha"]), await self.enqueue(["alpha"])
+        await asyncio.gather(self.submitter.acquire_device_filter(first), self.submitter.acquire_device_filter(second))
+        self.assertEqual(self.slurm.events, [("node-a", False)])
+        self.assertEqual(self.submitter.device_filter_tokens["node-a"], {first.workflow_id, second.workflow_id})
+        await asyncio.gather(self.submitter.release_device_filter(first), self.submitter.release_device_filter(second))
+        self.assertEqual(self.slurm.events[-1], ("node-a", True))
+        self.assertEqual(len(self.slurm.events), 2)
+
+    async def test_filter_does_not_require_matching_task_labels(self):
+        # The ordinary task list deliberately contains no device selectors.
+        workflow = await self.enqueue(["alpha"])
+        self.assertNotIn("device", workflow.ci_task_list[0]["resources"])
+        await self.submitter.acquire_device_filter(workflow)
+        self.assertFalse(self.is_general("node-a"))
+        await self.submitter.release_device_filter(workflow)
+        self.assertTrue(self.is_general("node-a"))
+        unmatched = await self.enqueue(["unconfigured-feature"])
+        self.slurm.events.clear()
+        await self.submitter.acquire_device_filter(unmatched)
+        await self.submitter.release_device_filter(unmatched)
+        self.assertFalse(self.slurm.events)
+        for invalid in ("alpha", [1], ["alpha|beta"], ["ci_general"]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                await self.enqueue(invalid)
+
+    async def test_partial_acquire_rolls_back_without_releasing_another_workflow(self):
+        holder = await self.enqueue(["alpha"])
+        await self.submitter.acquire_device_filter(holder)
+        self.slurm.fail_remove = "node-c"
+        failing = await self.enqueue(["example-gpu", "other-gpu"])
+        with self.assertRaisesRegex(RuntimeError, "feature removal failure"):
+            await self.submitter.acquire_device_filter(failing)
+        self.assertFalse(self.is_general("node-a"))
+        self.assertTrue(self.is_general("node-b"))
+        self.assertTrue(self.is_general("node-c"))
+        self.assertEqual(self.submitter.device_filter_tokens, {"node-a": {holder.workflow_id}})
+        self.assertFalse(failing.device_filter_nodes)
+        self.assertFalse(self.submitter.device_filter_restore_pending)
+
+    async def test_acquire_precedes_sbatch_and_finalize_restores_before_result(self):
+        workflow = await self.enqueue(["alpha"])
+        workflow.workflow_phase = "EXECUTING"
+        await self.submitter.prepare_and_submit_workflow(workflow)
+        self.assertEqual(self.slurm.events[:2], [("node-a", False), ("sbatch", workflow.workflow_id, "test")])
+        self.assertFalse(self.is_general("node-a"))
+        job = self.submitter.slurm_jobs_by_id[workflow.slurm_job_ids[0]]
+        await self.submitter.record_executor_job_done(job, 0)
+        await self.wait_background()
+        self.assertEqual(self.slurm.events[-1], ("node-a", True))
+        self.assertTrue(self.is_general("node-a"))
+        self.assertEqual(workflow.ci_return_stream.messages[-1]["type"], "result")
+        self.assertTrue(workflow.ci_return_stream.messages[-1]["success"])
+
+    async def test_cancellation_and_submission_failure_release_tokens(self):
+        queued = await self.enqueue(["alpha"])
+        await self.submitter.cancel_ci_workflow(queued, "cancel before execution", kind="cancelled")
+        await self.wait_background()
+        self.assertFalse(self.slurm.events)
+
+        workflow = await self.enqueue(["alpha"])
+        workflow.workflow_phase = "EXECUTING"
+        await self.submitter.prepare_and_submit_workflow(workflow)
+        await self.submitter.cancel_ci_workflow(workflow, "cancel after submission", kind="cancelled")
+        await self.wait_background()
+        self.assertTrue(self.is_general("node-a"))
+        self.assertFalse(workflow.ci_return_stream.messages[-1]["success"])
+        self.assertEqual(self.submitter.device_filter_tokens, {})
+
+        failed = await self.enqueue(["alpha"])
+        failed.workflow_phase = "EXECUTING"
+        self.slurm.submit_failure = True
+        await self.submitter.prepare_and_submit_workflow(failed)
+        await self.wait_background()
+        self.assertTrue(self.is_general("node-a"))
+        self.assertFalse(failed.ci_return_stream.messages[-1]["success"])
+        self.assertEqual(self.submitter.device_filter_tokens, {})
+
+    async def test_restoration_failure_marks_result_failed_and_is_retried(self):
+        workflow = await self.enqueue(["alpha"])
+        workflow.workflow_phase = "EXECUTING"
+        await self.submitter.prepare_and_submit_workflow(workflow)
+        self.slurm.fail_restore = "node-a"
+        job = self.submitter.slurm_jobs_by_id[workflow.slurm_job_ids[0]]
+        await self.submitter.record_executor_job_done(job, 0)
+        await self.wait_background()
+        result = workflow.ci_return_stream.messages[-1]
+        self.assertFalse(result["success"])
+        self.assertIn("could not restore device admission", result["errors"][0])
+        self.assertEqual(self.slurm.events[-2:], [("node-a", True), ("node-a", True)])
+        self.assertEqual(self.submitter.device_filter_restore_pending, {"node-a"})
+        self.slurm.fail_restore = None
+        other = await self.enqueue(["beta"])
+        await self.submitter.acquire_device_filter(other)
+        await self.submitter.retry_device_admission_restorations()
+        self.assertTrue(self.is_general("node-a"))
+        self.assertFalse(self.is_general("node-b"))
+        self.assertFalse(self.submitter.device_filter_restore_pending)
+        # Shutdown restores active tokens even when the originating workflow
+        # cannot finish, and cleans up interrupted transitions.
+        await self.slurm.set_node_general("node-c", False)
+        self.submitter.device_filter_restore_pending.add("node-c")
+        await self.submitter.cleanup_device_admission()
+        self.assertTrue(all(self.is_general(node) for node in self.slurm.nodes))
+        self.assertFalse(self.submitter.device_filter_restore_pending)
+        self.assertFalse(self.submitter.device_filter_tokens)
+        self.assertFalse(other.device_filter_nodes)
+
+    async def test_startup_restores_features_before_opening_the_socket(self):
+        await self.slurm.set_node_general("node-a", False)
+
+        async def listen(*args, **kwargs):
+            self.assertTrue(all(self.is_general(node) for node in self.slurm.nodes))
+            raise RuntimeError("stop before listening")
+
+        with patch("submitter.asyncio.start_unix_server", side_effect=listen):
+            with self.assertRaisesRegex(RuntimeError, "stop before listening"):
+                await self.submitter.serve_submitter()
+        self.assertEqual(self.submitter.device_filter_tokens, {})
+
+
 class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -158,6 +982,34 @@ class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):
 
     async def enqueue(self, writer=None):
         return await self.submitter.enqueue_ci_task_list(self.tasks, self.context, writer or MemoryWriter())
+
+    async def test_generic_reports_participate_in_the_final_verdict(self):
+        task = {**self.tasks[0], "group": "reference", "reports": {"artifacts": {"database": "temp/db"}}}
+        for present in (True, False):
+            writer = MemoryWriter()
+            workflow = await self.submitter.enqueue_ci_task_list(
+                [task], {**self.context, "reporting": {"version": 1}}, writer,
+            )
+            job_id = 101 + int(present)
+            workflow.slurm_job_ids.append(job_id)
+            job = SlurmJob(job_id, workflow.workflow_id, task,
+                           {"executor_name": "node-a", "cpu_ids": [0], "gpu_ids": [], "memory": 1024})
+            job.dispatched_to_executor = job.finished = True
+            job.execution_exit_code = 0
+            job.conclusion = "PASSED"
+            self.submitter.slurm_jobs_by_id[job_id] = job
+            directory = workflow.workflow_result_dir / "node-a" / str(job_id) / "temp"
+            directory.mkdir(parents=True)
+            if present:
+                (directory / "db").write_bytes(b"opaque")
+            await self.submitter.finalize_workflow(workflow)
+            result = writer.messages[-1]
+            self.assertEqual(result["success"], present)
+            self.assertEqual(result["job_results"][0]["group"], "reference")
+            summary = json.loads((workflow.workflow_result_dir / "summary.json").read_text())
+            self.assertEqual(bool(summary["errors"]), not present)
+            self.assertEqual(json.loads((workflow.workflow_result_dir / "artifacts.json").read_text()),
+                             {"test": {"database": f"node-a/{job_id}/temp/db"}} if present else {})
 
     async def test_same_second_submissions_reserve_different_results(self):
         writers = [MemoryWriter(), MemoryWriter()]
@@ -483,6 +1335,331 @@ class SubmitterLifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.workflow.workflow_phase, "FINISHED")
         self.assertFalse(self.ci_writer.messages[-1]["success"])
         self.assertEqual(self.ci_writer.messages[-1]["report_states"], {"node-a": "FAILED"})
+
+
+class ExclusiveWorkflowTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.checkout = self.root / "checkout"
+        self.checkout.mkdir()
+        self.slurm = Slurm(config(self.root))
+        self.slurm.release_slurm_job = AsyncMock()
+        self.slurm.query_slurm_jobs = AsyncMock(return_value={})
+        self.submitter = Submitter(config(self.root), self.slurm)
+        self.executor_writer = MemoryWriter()
+        self.submitter.executor_channels_by_name["node-a"] = self.executor_writer
+        self.context = {"repository_name": "repo", "workflow_name": "Pool",
+                        "workflow_started_at": "20261202-120000", "ci_checkout_dir": str(self.checkout)}
+
+    def task(self, exclusive=True):
+        resources = {"cpus": 16 if exclusive else 2, "gpus": 2 if exclusive else 0,
+                     "memory": "0" if exclusive else "16G", "minutes": 30}
+        if exclusive:
+            resources.update(exclusive=True, partition="pool")
+        return {"task_id": "task", "command": ["python", "script.py"], "resources": resources}
+
+    async def new_workflow(self, job_id, exclusive=True):
+        task = self.task(exclusive)
+        writer = MemoryWriter()
+        workflow = await self.submitter.enqueue_ci_task_list([task], self.context, writer)
+        workflow.workflow_phase = "EXECUTING"
+        workflow.submission_complete = True
+        workflow.slurm_job_ids.append(job_id)
+        allocation = {"executor_name": "node-a", "cpu_ids": list(range(16 if exclusive else 2)),
+                      "gpu_ids": [0, 1] if exclusive else [], "memory": 65536}
+        if exclusive:
+            allocation["deadline_epoch"] = time.time() + 1800
+        job = SlurmJob(job_id, workflow.workflow_id, task, allocation)
+        self.submitter.slurm_jobs_by_id[job_id] = job
+        return workflow, job, writer
+
+    async def wait_for_background(self):
+        while self.submitter.background_tasks:
+            await asyncio.gather(*self.submitter.background_tasks)
+
+    async def report(self, workflow, job, error=None):
+        await self.submitter.record_executor_job_done(job, 0)
+        async def transfer(_node, action, *_args, **streams):
+            self.assertEqual(action, "send-report")
+            with tarfile.open(fileobj=streams["stdout"], mode="w") as archive:
+                member = tarfile.TarInfo(f"{job.slurm_job_id}/console.log")
+                data = b"completed"
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+        self.submitter.transfer_ssh = transfer
+        message = {"type": "report_ready", "workflow_id": workflow.workflow_id}
+        if error:
+            message["error"] = error
+        await self.submitter.handle_executor_message("node-a", message)
+        await self.wait_for_background()
+
+    async def cleanup(self, workflow, error=None):
+        message = {"type": "workflow_cleanup_done", "workflow_id": workflow.workflow_id}
+        if error:
+            message["error"] = error
+        await self.submitter.handle_executor_message("node-a", message)
+        await self.wait_for_background()
+
+    async def wait_finished(self, workflow):
+        async def wait():
+            while workflow.workflow_phase != "FINISHED":
+                await asyncio.sleep(0.001)
+        await asyncio.wait_for(wait(), timeout=2)
+
+    async def test_hard_deadline_fails_without_waiting_for_source_transfer_or_eof(self):
+        workflow, job, result = await self.new_workflow(42)
+        await self.submitter.send_job_to_executor(workflow, job)
+        workflow.repository_source_dir.mkdir(parents=True)
+        workflow.source_prepared = True
+        started, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def hanging_transfer(*_args, **_kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+                # Simulate an SSH teardown still in progress. The Pool's
+                # failure result must not wait for it or for an EOF.
+                await release.wait()
+
+        self.submitter.transfer_ssh = hanging_transfer
+        self.executor_writer.close = Mock()
+        await self.submitter.handle_executor_message("node-a", {
+            "type": "source_request", "workflow_id": workflow.workflow_id, "repository": "repo",
+        })
+        await asyncio.wait_for(started.wait(), timeout=2)
+        try:
+            self.submitter.arm_exclusive_deadline(job, 0)
+            await asyncio.wait_for(cancelled.wait(), timeout=2)
+            await self.wait_finished(workflow)
+            self.assertFalse(result.messages[-1]["success"])
+            self.assertIn("cleanup deadline exceeded", " ".join(result.messages[-1]["errors"]))
+            self.assertNotIn("node-a", self.submitter.executor_channels_by_name)
+            self.executor_writer.close.assert_called_once()
+            self.assertTrue(self.submitter.exclusive_owner_path("node-a").exists())
+            self.assertEqual(self.submitter.exclusive_node_owners, {"node-a": 42})
+            self.slurm.release_slurm_job.assert_not_awaited()
+        finally:
+            release.set()
+            await asyncio.gather(*self.submitter.background_tasks, return_exceptions=True)
+
+    async def test_pool_deadline_aborts_preceding_hung_report_on_same_node_only(self):
+        old, old_job, old_result = await self.new_workflow(41, exclusive=False)
+        await self.submitter.send_job_to_executor(old, old_job)
+        await self.submitter.record_executor_job_done(old_job, 0)
+        started, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def hanging_report(*_args, **_kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+                await release.wait()
+
+        self.submitter.transfer_ssh = hanging_report
+        await self.submitter.handle_executor_message("node-a", {"type": "report_ready", "workflow_id": old.workflow_id})
+        await asyncio.wait_for(started.wait(), timeout=2)
+        workflow, job, result = await self.new_workflow(42)
+        await self.submitter.send_job_to_executor(workflow, job)
+        self.submitter.executor_channels_by_name["node-b"] = MemoryWriter()
+        try:
+            self.submitter.arm_exclusive_deadline(job, 0)
+            await asyncio.wait_for(cancelled.wait(), timeout=2)
+            await self.wait_finished(workflow)
+            await self.wait_finished(old)
+            self.assertFalse(result.messages[-1]["success"])
+            self.assertFalse(old_result.messages[-1]["success"])
+            self.assertIn("node-b", self.submitter.executor_channels_by_name)
+            self.assertTrue(self.submitter.exclusive_owner_path("node-a").exists())
+            self.slurm.release_slurm_job.assert_awaited_once_with(41)
+        finally:
+            release.set()
+            await asyncio.gather(*self.submitter.background_tasks, return_exceptions=True)
+
+    async def test_earlier_slurm_termination_bounds_cleanup_wait(self):
+        workflow, job, result = await self.new_workflow(42)
+        await self.submitter.send_job_to_executor(workflow, job)
+        self.slurm.query_slurm_jobs.return_value = {42: "TIMEOUT"}
+        with patch("submitter.EXCLUSIVE_CLEANUP_GRACE_MINUTES", 0.001):
+            await self.submitter.poll_slurm_allocations()
+        self.assertTrue(workflow.cancelled)
+        await self.wait_finished(workflow)
+        self.assertFalse(result.messages[-1]["success"])
+        self.assertIn("cleanup deadline exceeded", " ".join(result.messages[-1]["errors"]))
+        self.assertTrue(self.submitter.exclusive_owner_path("node-a").exists())
+        self.slurm.release_slurm_job.assert_not_awaited()
+
+    async def test_cancelling_transfer_stops_ssh_child(self):
+        started = asyncio.Event()
+
+        async def communicate():
+            started.set()
+            await asyncio.Event().wait()
+
+        process = SimpleNamespace(returncode=None, communicate=communicate,
+                                  terminate=Mock(), wait=AsyncMock(return_value=-15))
+        with patch("submitter.executor_ssh_command", return_value=["ssh"]), patch(
+            "submitter.asyncio.create_subprocess_exec", new=AsyncMock(return_value=process),
+        ):
+            transfer = asyncio.create_task(self.submitter.transfer_ssh("node-a", "send-report", "old"))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            transfer.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await transfer
+        process.terminate.assert_called_once()
+        process.wait.assert_awaited_once()
+
+    async def test_exclusive_workflow_cannot_be_split(self):
+        first, second = self.task(), self.task(False)
+        second["task_id"] = "another"
+        with self.assertRaisesRegex(ValueError, "exactly one task"):
+            await self.submitter.enqueue_ci_task_list([first, second], self.context, MemoryWriter())
+
+    async def test_exclusive_gate_holds_for_report_and_cleanup(self):
+        workflow, job, result = await self.new_workflow(42)
+        other, other_job, _ = await self.new_workflow(43, exclusive=False)
+        await self.submitter.send_job_to_executor(workflow, job)
+        self.assertEqual(self.executor_writer.messages[-1]["exclusive"], True)
+        self.assertEqual(self.executor_writer.messages[-1]["deadline_epoch"], job.slurm_allocation["deadline_epoch"])
+        marker = self.submitter.exclusive_owner_path("node-a")
+        self.assertEqual(json.loads(marker.read_text())["job_id"], 42)
+        await self.submitter.send_job_to_executor(other, other_job)
+        self.assertFalse(other_job.dispatched_to_executor)
+        with self.assertRaisesRegex(ValueError, "cleanup acknowledgement"):
+            # Even a collecting workflow cannot be released without a report.
+            await self.submitter.record_executor_job_done(job, 0)
+            await self.cleanup(workflow)
+        await self.report(workflow, job)
+        self.assertEqual(self.executor_writer.messages[-1]["type"], "report_received")
+        self.assertTrue(job.finished)
+        self.assertFalse(job.allocation_released)
+        self.slurm.release_slurm_job.assert_not_awaited()
+        self.assertEqual(workflow.workflow_phase, "COLLECTING_REPORTS")
+        self.assertTrue(marker.is_file())
+        await self.submitter.send_job_to_executor(other, other_job)
+        self.assertFalse(other_job.dispatched_to_executor)
+        await self.cleanup(workflow)
+        self.slurm.release_slurm_job.assert_awaited_once_with(42)
+        self.assertEqual(self.executor_writer.messages[-1], {"type": "exclusive_released", "workflow_id": workflow.workflow_id})
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.submitter.exclusive_node_owners, {})
+        self.assertTrue(result.messages[-1]["success"])
+        await self.submitter.send_job_to_executor(other, other_job)
+        self.assertTrue(other_job.dispatched_to_executor)
+        self.assertNotIn("exclusive", self.executor_writer.messages[-1])
+
+    async def test_timeout_during_report_still_blocks_other_jobs(self):
+        workflow, job, result = await self.new_workflow(42)
+        await self.submitter.send_job_to_executor(workflow, job)
+        await self.report(workflow, job)
+        self.slurm.query_slurm_jobs.return_value = {42: "TIMEOUT"}
+        await self.submitter.poll_slurm_allocations()
+        self.assertTrue(workflow.cancelled)
+        self.assertTrue(job.allocation_released)
+        self.assertEqual(self.submitter.exclusive_node_owners, {"node-a": 42})
+        other, other_job, _ = await self.new_workflow(43, exclusive=False)
+        await self.submitter.send_job_to_executor(other, other_job)
+        self.assertFalse(other_job.dispatched_to_executor)
+        await self.cleanup(workflow)
+        self.slurm.release_slurm_job.assert_not_awaited()
+        self.assertFalse(result.messages[-1]["success"])
+        self.assertEqual(self.submitter.exclusive_node_owners, {})
+
+    async def test_failed_release_is_retried_without_opening_gate(self):
+        workflow, job, result = await self.new_workflow(42)
+        await self.submitter.send_job_to_executor(workflow, job)
+        await self.report(workflow, job, error="report collection failed")
+        self.slurm.release_slurm_job.side_effect = [RuntimeError("cancel failed"), None]
+        self.slurm.query_slurm_jobs.return_value = {42: "RUNNING"}
+        await self.cleanup(workflow, error="cleanup failed")
+        self.assertEqual(self.submitter.exclusive_node_owners, {"node-a": 42})
+        self.assertTrue(self.submitter.exclusive_owner_path("node-a").exists())
+        self.assertFalse(job.allocation_released)
+        self.slurm.query_slurm_jobs.return_value = {}
+        await self.submitter.poll_slurm_allocations()
+        await self.wait_for_background()
+        self.assertEqual(self.submitter.exclusive_node_owners, {})
+        self.assertFalse(result.messages[-1]["success"])
+        self.assertEqual(result.messages[-1]["report_states"], {"node-a": "FAILED"})
+        self.assertIn("cleanup failed", " ".join(result.messages[-1]["errors"]))
+
+    async def test_accepted_cancel_must_be_confirmed_before_reopening_gate(self):
+        workflow, job, result = await self.new_workflow(42)
+        await self.submitter.send_job_to_executor(workflow, job)
+        await self.report(workflow, job)
+        self.slurm.query_slurm_jobs.return_value = {42: "COMPLETING"}
+        await self.cleanup(workflow)
+        self.slurm.release_slurm_job.assert_awaited_once_with(42)
+        self.assertFalse(job.allocation_released)
+        self.assertTrue(self.submitter.exclusive_owner_path("node-a").exists())
+        self.assertEqual(self.submitter.exclusive_node_owners, {"node-a": 42})
+        self.slurm.query_slurm_jobs.return_value = {}
+        await self.submitter.poll_slurm_allocations()
+        await self.wait_for_background()
+        self.slurm.release_slurm_job.assert_awaited_once_with(42)
+        self.assertTrue(result.messages[-1]["success"])
+        self.assertEqual(self.submitter.exclusive_node_owners, {})
+
+    async def disconnect(self):
+        self.submitter.executor_channels_by_name.pop("node-a")
+        reader = asyncio.StreamReader()
+        reader.feed_eof()
+        await self.submitter.accept_executor_channel("node-a", reader, self.executor_writer)
+        await self.wait_for_background()
+
+    async def test_disconnect_without_cleanup_proof_survives_restart(self):
+        workflow, job, result = await self.new_workflow(42)
+        await self.submitter.send_job_to_executor(workflow, job)
+        await self.report(workflow, job)
+        await self.disconnect()
+        self.assertFalse(result.messages[-1]["success"])
+        self.slurm.release_slurm_job.assert_not_awaited()
+        self.assertEqual(self.submitter.exclusive_node_owners, {"node-a": 42})
+        marker = self.submitter.exclusive_owner_path("node-a")
+        self.assertTrue(marker.is_file())
+        restarted = Submitter(config(self.root), self.slurm)
+        with redirect_stderr(io.StringIO()) as stderr:
+            restarted.initialize_exclusive_owners()
+        self.assertIn(str(marker), stderr.getvalue())
+        self.assertEqual(restarted.stale_exclusive_nodes, {"node-a"})
+        other, other_job, _ = await self.new_workflow(43, exclusive=False)
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed exclusive owner"):
+            await restarted.send_job_to_executor(other, other_job)
+        self.assertFalse(other_job.dispatched_to_executor)
+
+    async def test_disconnect_after_cleanup_proof_allows_safe_release_retry(self):
+        workflow, job, result = await self.new_workflow(42)
+        await self.submitter.send_job_to_executor(workflow, job)
+        await self.report(workflow, job)
+        self.slurm.release_slurm_job.side_effect = [RuntimeError("cancel failed"), None]
+        self.slurm.query_slurm_jobs.return_value = {42: "RUNNING"}
+        await self.cleanup(workflow)
+        await self.disconnect()
+        self.assertFalse(result.messages[-1]["success"])
+        self.assertTrue(job.exclusive_channel_lost)
+        self.slurm.query_slurm_jobs.return_value = {}
+        await self.submitter.poll_slurm_allocations()
+        self.assertTrue(job.allocation_released)
+        self.assertEqual(self.submitter.exclusive_node_owners, {})
+        self.assertFalse(self.submitter.exclusive_owner_path("node-a").exists())
+
+    async def test_undispatched_exclusive_cancellation_releases_owner(self):
+        workflow, job, result = await self.new_workflow(42)
+        self.submitter.executor_channels_by_name.pop("node-a")
+        self.submitter.connecting_executor_names.add("node-a")
+        await self.submitter.send_job_to_executor(workflow, job)
+        self.assertEqual(self.submitter.exclusive_node_owners, {"node-a": 42})
+        self.assertFalse(job.dispatched_to_executor)
+        await self.submitter.cancel_ci_workflow(workflow, "cancelled", kind="cancelled")
+        await self.wait_for_background()
+        self.slurm.release_slurm_job.assert_awaited_once_with(42)
+        self.assertEqual(self.submitter.exclusive_node_owners, {})
+        self.assertFalse(self.submitter.exclusive_owner_path("node-a").exists())
+        self.assertFalse(result.messages[-1]["success"])
 
 
 if __name__ == "__main__":

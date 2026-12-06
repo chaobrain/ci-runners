@@ -39,7 +39,9 @@ def copy_local_config(source: Path, target: Path) -> None:
 
 
 def prepare_core(bundle: Path, config: Path, vendor: Path, map_only: bool) -> None:
-    copy_files(SUBMITTER, bundle, ("submitter.py", "test_map_store.py", "submitter_test.py", "test_map_store_test.py"))
+    copy_files(SUBMITTER, bundle, ("submitter.py", "test_map_store.py", "workflow_report.py", "ci_slurm_output.py",
+                                  "submitter_test.py", "test_map_store_test.py", "workflow_report_test.py"))
+    copy_files(EXECUTOR, bundle, ("ci_pytest_progress.py",))
     shutil.copy2(REPO / "deployment/core.py", bundle / "deploy.py")
     if map_only:
         return
@@ -73,7 +75,8 @@ def prepare_executor(bundle: Path, config: Path, node: str) -> None:
         settings = tomllib.load(stream)
     if settings.get("executor_name") != node:
         raise ValueError(f"executor_name in {node_file} must match --node")
-    copy_files(EXECUTOR, bundle, ("executor.py", "job_worker.py", "ci_pytest_progress.py", "executor_test.py"))
+    copy_files(EXECUTOR, bundle, ("executor.py", "job_worker.py", "ci_pytest_progress.py",
+                                 "gpu_occupancy.py", "executor_test.py"))
     shutil.copy2(REPO / "deployment/executor.py", bundle / "deploy.py")
     shutil.copy2(REPO / "deployment/executor.md", bundle / "README.md")
     copy_files(node_file.parent, bundle / "nodes", (node_file.name,))

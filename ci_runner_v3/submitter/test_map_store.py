@@ -7,12 +7,14 @@ its version and Git commit; it does not interpret test dependencies.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 from urllib.parse import quote
 
@@ -44,6 +46,17 @@ def map_version(data: bytes, sha: str) -> int:
     if type(version) is not int or version < 1:
         raise ValueError("Test map must declare a positive integer version")
     return version
+
+
+def bundle_version(data: bytes, sha: str) -> int:
+    """Inspect only the manifest of an opaque, repository-owned baseline ZIP."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            if archive.namelist().count("manifest.json") != 1:
+                raise ValueError("Baseline bundle must have one root manifest.json")
+            return map_version(archive.read("manifest.json"), sha)
+    except (zipfile.BadZipFile, RuntimeError, NotImplementedError) as error:
+        raise ValueError(f"Invalid baseline bundle: {error}") from error
 
 
 def atomic_write(path: Path, data: bytes) -> None:
@@ -84,20 +97,33 @@ class TestMapStore:
         return self.root / component(owner.lower()) / component(project.lower()) / branch_component(branch)
 
     def publish(self, repository: str, branch: str, sha: str, source: Path) -> Path:
+        return self._publish(repository, branch, sha, source, ".json", map_version)
+
+    def publish_bundle(self, repository: str, branch: str, sha: str, source: Path) -> Path:
+        return self._publish(repository, branch, sha, source, ".zip", bundle_version)
+
+    def _publish(self, repository, branch, sha, source, suffix, version_of):
         data = source.read_bytes()
-        map_version(data, sha)
-        destination = self.directory(repository, branch) / f"{sha}.json"
+        version_of(data, sha)
+        destination = self.directory(repository, branch) / f"{sha}{suffix}"
         atomic_write(destination, data)
         return destination
 
     def fetch(self, repository: str, branch: str, checkout: Path, version: int, destination: Path) -> str | None:
         """Download the newest published compatible map that is an ancestor of checkout HEAD."""
+        return self._fetch(repository, branch, checkout, version, destination, ".json", map_version)
+
+    def fetch_bundle(self, repository: str, branch: str, checkout: Path, version: int, destination: Path) -> str | None:
+        """Download an opaque baseline bundle without extracting its contents."""
+        return self._fetch(repository, branch, checkout, version, destination, ".zip", bundle_version)
+
+    def _fetch(self, repository, branch, checkout, version, destination, suffix, version_of):
         if destination.resolve().is_relative_to(self.root.resolve()):
             raise ValueError("A downloaded map must be outside the persistent store")
         head = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"], cwd=checkout, text=True).strip()
         directory = self.directory(repository, branch)
         try:
-            candidates = [p for p in directory.iterdir() if p.suffix == ".json" and is_sha(p.stem) and p.is_file()]
+            candidates = [p for p in directory.iterdir() if p.suffix == suffix and is_sha(p.stem) and p.is_file()]
         except FileNotFoundError:
             candidates = []
         # Publication time is also the ordering used by the former artifact
@@ -115,7 +141,7 @@ class TestMapStore:
             except FileNotFoundError:
                 continue
             try:
-                if map_version(data, sha) != version:
+                if version_of(data, sha) != version:
                     continue
             except (ValueError, UnicodeError) as error:
                 print(f"test map: ignoring invalid V3 map {path.name}: {error}", file=sys.stderr)
@@ -136,22 +162,28 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     publish = commands.add_parser("publish", help="store a validated full-run map")
     fetch = commands.add_parser("fetch", help="choose a map for the current Git checkout")
-    for command in (publish, fetch):
+    publish_bundle = commands.add_parser("publish-bundle", help="store an opaque baseline ZIP")
+    fetch_bundle = commands.add_parser("fetch-bundle", help="choose a baseline ZIP for the current Git checkout")
+    for command in (publish, fetch, publish_bundle, fetch_bundle):
         command.add_argument("--repository", required=True, help="owner/repository")
         command.add_argument("--branch", required=True)
-    publish.add_argument("--sha", required=True)
-    publish.add_argument("--source", type=Path, required=True)
-    fetch.add_argument("--checkout", type=Path, required=True)
-    fetch.add_argument("--version", type=int, required=True)
-    fetch.add_argument("--destination", type=Path, required=True)
+    for command in (publish, publish_bundle):
+        command.add_argument("--sha", required=True)
+        command.add_argument("--source", type=Path, required=True)
+    for command in (fetch, fetch_bundle):
+        command.add_argument("--checkout", type=Path, required=True)
+        command.add_argument("--version", type=int, required=True)
+        command.add_argument("--destination", type=Path, required=True)
     args = parser.parse_args()
     try:
         store = TestMapStore(args.core_root)
-        if args.command == "publish":
-            path = store.publish(args.repository, args.branch, args.sha, args.source)
+        if args.command in ("publish", "publish-bundle"):
+            publish_map = store.publish_bundle if args.command == "publish-bundle" else store.publish
+            path = publish_map(args.repository, args.branch, args.sha, args.source)
             print(f"test map: persisted {path}", flush=True)
         else:
-            store.fetch(args.repository, args.branch, args.checkout, args.version, args.destination)
+            fetch_map = store.fetch_bundle if args.command == "fetch-bundle" else store.fetch
+            fetch_map(args.repository, args.branch, args.checkout, args.version, args.destination)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"test map: {error}", file=sys.stderr)
         return 1

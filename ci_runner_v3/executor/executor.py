@@ -13,8 +13,13 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic, time
+
+from gpu_occupancy import GPU_STATUS_INTERVAL, check_gpu_occupancy
+from job_worker import ScopeCleanupError, confirm_scope_stopped, job_scope_name
 
 
 PROGRESS_INTERVAL = 5
@@ -29,6 +34,7 @@ class ExecutorConfig:
     slurm_cpu_to_os_cpu: dict
     slurm_gpu_to_cuda_device: dict
     local_resource_groups: dict | list
+    gpu_occupancy_monitor: bool = True
 
 
 @dataclass(frozen=True)
@@ -100,6 +106,15 @@ class JobState:
     execution_exit_code: int | None = None
     cancel_requested: bool = False
     failure_kind: str | None = None
+    exclusive: bool = False
+    deadline_epoch: float | None = None
+
+    def startup_exit_code(self):
+        if self.cancel_requested:
+            return 143
+        if self.deadline_epoch is not None and time() >= self.deadline_epoch:
+            return 124
+        return None
 
 
 @dataclass
@@ -113,9 +128,54 @@ class DeviceWorkflow:
     closed: bool = False
 
 
+class AdmissionQueue:
+    """A single-consumer queue that can select the current node owner first.
+
+    A FIFO get followed by an admission wait would deadlock if a normal report
+    were queued ahead of the exclusive workflow's own report. Keep disallowed
+    work queued and wake the consumer whenever admission changes.
+    """
+
+    def __init__(self):
+        self.items = deque()
+        self.changed = asyncio.Event()
+        self.drained = asyncio.Event()
+        self.drained.set()
+        self.unfinished = 0
+
+    def put_nowait(self, item):
+        self.items.append(item)
+        self.unfinished += 1
+        self.drained.clear()
+        self.changed.set()
+
+    def qsize(self):
+        return len(self.items)
+
+    async def get(self, allowed):
+        while True:
+            for item in self.items:
+                if allowed(item):
+                    self.items.remove(item)
+                    return item
+            self.changed.clear()
+            await self.changed.wait()
+
+    def task_done(self):
+        self.unfinished -= 1
+        if not self.unfinished:
+            self.drained.set()
+
+    async def join(self):
+        await self.drained.wait()
+
+
 def load_executor_config(path):
     with Path(path).open("rb") as stream:
         settings = tomllib.load(stream)
+    gpu_occupancy_monitor = settings.get("gpu_occupancy_monitor", True)
+    if not isinstance(gpu_occupancy_monitor, bool):
+        raise ValueError("gpu_occupancy_monitor must be a boolean")
     return ExecutorConfig(
         executor_name=settings["executor_name"],
         executor_root_dir=Path(settings["executor_root_dir"]).expanduser().absolute(),
@@ -123,6 +183,7 @@ def load_executor_config(path):
         slurm_cpu_to_os_cpu={int(key): value for key, value in settings["slurm_cpu_to_os_cpu"].items()},
         slurm_gpu_to_cuda_device={int(key): value for key, value in settings["slurm_gpu_to_cuda_device"].items()},
         local_resource_groups=settings.get("local_resource_groups", {}),
+        gpu_occupancy_monitor=gpu_occupancy_monitor,
     )
 
 
@@ -235,13 +296,43 @@ class Executor:
         self.paths = ExecutorPaths.from_config(config)
         self.controller_input_transport = None
         self.submitter_read_stream = None
-        self.pending_job_queue = asyncio.Queue()
-        self.pending_workflow_report_queue = asyncio.Queue()
+        self.pending_job_queue = AdmissionQueue()
+        self.pending_workflow_report_queue = AdmissionQueue()
         self.device_workflows_by_id = {}
         self.executor_jobs_by_slurm_id = {}
         self.finished_workflow_ids = set()
         self.source_requests = {}
         self.report_requests = {}
+        self.exclusive_workflow_id = None
+        self.exclusive_cleanup_done = False
+        self.active_report_workflow_id = None
+        self.fatal_failure = None
+
+    def admission_changed(self):
+        self.pending_job_queue.changed.set()
+        self.pending_workflow_report_queue.changed.set()
+
+    def prepare_allowed(self, job_id):
+        if self.exclusive_workflow_id is None:
+            return True
+        job = self.executor_jobs_by_slurm_id[job_id]
+        # The serial preparation queue already waits for a previously started
+        # source/venv preparation. Also let an in-flight report and any live
+        # ordinary worker finish; queued unrelated work must not block us.
+        return (job.workflow_id == self.exclusive_workflow_id
+                and self.active_report_workflow_id is None
+                and not any(other.workflow_id != job.workflow_id and other.job_worker_process is not None
+                            and other.execution_exit_code is None for other in self.executor_jobs_by_slurm_id.values()))
+
+    def report_allowed(self, workflow_id):
+        return self.exclusive_workflow_id in (None, workflow_id)
+
+    def release_exclusive_workflow(self, workflow_id):
+        if self.exclusive_workflow_id != workflow_id or not self.exclusive_cleanup_done:
+            raise ValueError(f"Unexpected exclusive release for {workflow_id}")
+        self.exclusive_workflow_id = None
+        self.exclusive_cleanup_done = False
+        self.admission_changed()
 
     async def open_controller_channel(self):
         self.submitter_read_stream = asyncio.StreamReader(limit=MESSAGE_LIMIT)
@@ -269,6 +360,8 @@ class Executor:
                 self.source_requests[key].set_result(message.get("error"))
             elif message_type == "report_received":
                 self.report_requests[message["workflow_id"]].set_result(message.get("error"))
+            elif message_type == "exclusive_released":
+                self.release_exclusive_workflow(message["workflow_id"])
             else:
                 raise ValueError(f"Unknown submitter message: {message_type}")
 
@@ -281,6 +374,17 @@ class Executor:
         if workflow_id in self.finished_workflow_ids:
             raise ValueError(f"Workflow has already finished: {workflow_id}")
         workflow = self.device_workflows_by_id.get(workflow_id)
+        exclusive = assigned_job.get("exclusive", False)
+        if type(exclusive) is not bool:
+            raise ValueError("Task exclusive must be a boolean")
+        deadline_epoch = assigned_job.get("deadline_epoch") if exclusive else None
+        if exclusive:
+            if self.exclusive_workflow_id is not None or workflow is not None:
+                raise ValueError(f"Conflicting exclusive task for {workflow_id}")
+            if type(deadline_epoch) not in (int, float) or not 0 < deadline_epoch < float("inf"):
+                raise ValueError("Exclusive task requires a finite positive deadline_epoch")
+        elif self.exclusive_workflow_id == workflow_id:
+            raise ValueError("Exclusive workflow must contain only one task")
         if workflow is not None:
             if workflow.closed:
                 raise ValueError(f"Workflow has already finished: {workflow_id}")
@@ -295,12 +399,17 @@ class Executor:
             task_environment=assigned_job["env"],
             task_inputs=assigned_job.get("task_inputs", {}),
             slurm_allocation=assigned_job["allocation"],
+            exclusive=exclusive, deadline_epoch=deadline_epoch,
         )
         if workflow is None:
             workflow = DeviceWorkflow(repository_name, [], self.paths.device_workflow_result_root / workflow_id)
             self.device_workflows_by_id[workflow_id] = workflow
         workflow.slurm_job_ids.append(slurm_job_id)
         self.executor_jobs_by_slurm_id[slurm_job_id] = job
+        if exclusive:
+            self.exclusive_workflow_id = workflow_id
+            self.exclusive_cleanup_done = False
+            self.admission_changed()
         self.pending_job_queue.put_nowait(slurm_job_id)
 
     def queue_workflow_report(self, workflow_id):
@@ -355,7 +464,7 @@ class Executor:
         return destination
 
     def build_job_spec(self, job, workflow_paths):
-        return {
+        spec = {
             "slurm_job_id": job.slurm_job_id,
             "workflow_id": job.workflow_id,
             "repository_source_dir": str(job.repository_source_dir),
@@ -368,30 +477,42 @@ class Executor:
             "task_inputs": job.task_inputs,
             "local_job_resources": job.local_job_resources,
         }
+        if job.exclusive:
+            spec.update(exclusive=True, deadline_epoch=job.deadline_epoch)
+        return spec
 
     async def prepare_queued_jobs(self):
         while True:
-            slurm_job_id = await self.pending_job_queue.get()
+            slurm_job_id = await self.pending_job_queue.get(self.prepare_allowed)
             job = self.executor_jobs_by_slurm_id[slurm_job_id]
             try:
                 self.create_job_result_dir(job)
                 workflow_paths = self.paths.workflow_environment(job.workflow_id)
                 workflow = self.device_workflows_by_id[job.workflow_id]
-                if not job.cancel_requested:
+                if job.startup_exit_code() is None:
                     await self.ensure_local_repository_source(job)
-                    if not job.cancel_requested:
+                    if job.startup_exit_code() is None:
                         await asyncio.to_thread(ensure_shared_venv, self.config, workflow_paths,
                                                 already_ready=workflow.environment_ready)
                         workflow.environment_ready = True
                         job.local_job_resources = resolve_local_job_resources(job.slurm_allocation, self.config)
-                if job.cancel_requested:
-                    (job.job_result_dir / "console.log").write_text("CI workflow cancelled before job launch.\n")
-                    await self.record_job_completion(job, 143)
+                exit_code = job.startup_exit_code()
+                if exit_code is not None:
+                    reason = "cancelled" if exit_code == 143 else "timed out"
+                    (job.job_result_dir / "console.log").write_text(f"CI workflow {reason} before job launch.\n")
+                    await self.record_job_completion(job, exit_code)
                 else:
                     await self.launch_job_worker(job, self.build_job_spec(job, workflow_paths))
             except Exception as error:
                 if job.job_worker_process is not None:
                     await self.stop_job_worker(job)
+                    if job.exclusive and job.execution_exit_code is None:
+                        await asyncio.to_thread(confirm_scope_stopped, job_scope_name(
+                            job.slurm_job_id, job.job_worker_process.pid))
+                        # The worker could have started a launcher before an
+                        # IPC failure. Without its completion event the
+                        # controller must keep ownership closed.
+                        raise ScopeCleanupError("Exclusive worker launch failed without confirmation") from error
                 if job.job_result_dir is not None:
                     with (job.job_result_dir / "console.log").open("a", encoding="utf-8") as log:
                         print(f"Executor: {error}", file=log)
@@ -429,12 +550,33 @@ class Executor:
                 process.terminate()
             except ProcessLookupError:
                 pass
-        await process.wait()
+        if not job.exclusive:
+            await process.wait()
+            return
+        try:
+            await asyncio.wait_for(process.wait(), 45)
+        except TimeoutError:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            await asyncio.wait_for(process.wait(), 5)
 
     def record_job_progress(self, job, progress):
         job.latest_pytest_progress = progress
 
     async def receive_job_worker_messages(self, job):
+        try:
+            await self.monitor_job_worker(job)
+        except (Exception, asyncio.CancelledError) as error:
+            # Worker monitors run independently of the service coroutines.
+            # Any exclusive monitor failure must close the controller channel,
+            # not silently strand the workflow waiting for a completion ACK.
+            if job.exclusive and self.fatal_failure is not None and not self.fatal_failure.done():
+                self.fatal_failure.set_result(error)
+            raise
+
+    async def monitor_job_worker(self, job):
         process = job.job_worker_process
         exit_code = None
         failure_kind = None
@@ -457,6 +599,14 @@ class Executor:
             print(f"Worker {job.slurm_job_id}: {error}", file=sys.stderr, flush=True)
             await self.stop_job_worker(job)
         returncode = await process.wait()
+        if job.exclusive:
+            # Verify separately from the worker. A signal, worker crash or
+            # launcher exit must not give the controller a false done ACK.
+            await asyncio.to_thread(confirm_scope_stopped, job_scope_name(job.slurm_job_id, process.pid))
+            if exit_code is None:
+                # A worker could die while systemd-run was still creating
+                # its unit. An absent scope alone does not rule that out.
+                raise ScopeCleanupError("Exclusive worker exited without a completion event")
         if exit_code is None:
             # If a worker died without reporting completion, its actual test
             # scope may still exist. Release the Slurm job only after stopping it.
@@ -484,6 +634,7 @@ class Executor:
                 {"job_id": job.slurm_job_id, "progress": job.latest_pytest_progress},
             ]})
         await self.send_job_done_to_submitter(job)
+        self.admission_changed()
 
     async def report_executor_progress(self):
         while True:
@@ -495,6 +646,29 @@ class Executor:
             ]
             if jobs:
                 await self.send_to_submitter({"type": "progress", "jobs": jobs})
+
+    async def report_gpu_occupancy(self):
+        mapping = self.config.slurm_gpu_to_cuda_device
+        while True:
+            started = monotonic()
+            if not self.config.gpu_occupancy_monitor:
+                # Keep the heartbeat without querying this node's devices.
+                states = {str(index): "disabled" for index in mapping}
+            else:
+                # Snapshot live allocations before probing off the event loop.
+                active_scopes = {
+                    job_scope_name(job.slurm_job_id, job.job_worker_process.pid):
+                        frozenset(job.slurm_allocation["gpu_ids"])
+                    for job in self.executor_jobs_by_slurm_id.values()
+                    if job.execution_exit_code is None and job.job_worker_process is not None
+                }
+                try:
+                    states = await asyncio.to_thread(check_gpu_occupancy, mapping, active_scopes)
+                except Exception:
+                    # An unexpected local probe failure must not stop CI execution.
+                    states = {str(index): "unknown" for index in mapping}
+            await self.send_to_submitter({"type": "gpu_status", "gpus": states})
+            await asyncio.sleep(max(0.0, GPU_STATUS_INTERVAL - (monotonic() - started)))
 
     def collect_device_workflow_report(self, workflow):
         jobs = [self.executor_jobs_by_slurm_id[job_id] for job_id in workflow.slurm_job_ids]
@@ -527,30 +701,47 @@ class Executor:
             error = await report_received
         finally:
             self.report_requests.pop(workflow_id, None)
+        exclusive = self.exclusive_workflow_id == workflow_id
         if collection_error is not None or error is not None:
             print(f"Report failed for {workflow_id}: {collection_error or error}", file=sys.stderr, flush=True)
+            if exclusive:
+                # Keep failed report data for diagnosis. No transfer or cleanup
+                # is still running, so explicit completion is safe.
+                self.exclusive_cleanup_done = True
+                await self.send_to_submitter({"type": "workflow_cleanup_done", "workflow_id": workflow_id,
+                                              "error": collection_error or error})
             return
         workflow.device_report_uploaded = True
-        await asyncio.to_thread(self.clear_workflow_resources, workflow_id, workflow)
+        cleanup_error = await asyncio.to_thread(self.clear_workflow_resources, workflow_id, workflow)
         self.finished_workflow_ids.add(workflow_id)
         for slurm_job_id in workflow.slurm_job_ids:
             self.executor_jobs_by_slurm_id.pop(slurm_job_id, None)
         self.device_workflows_by_id.pop(workflow_id)
+        if exclusive:
+            self.exclusive_cleanup_done = True
+            message = {"type": "workflow_cleanup_done", "workflow_id": workflow_id}
+            if cleanup_error:
+                message["error"] = cleanup_error
+            await self.send_to_submitter(message)
 
     async def finish_queued_workflows(self):
         # A report transfer can be slow. Keep the long-lived SSH channel
         # receiver, task preparation and periodic progress running while the
         # independent report transfer is in progress.
         while True:
-            workflow_id = await self.pending_workflow_report_queue.get()
+            workflow_id = await self.pending_workflow_report_queue.get(self.report_allowed)
+            self.active_report_workflow_id = workflow_id
             try:
                 await self.finish_device_workflow(workflow_id)
             finally:
+                self.active_report_workflow_id = None
                 self.pending_workflow_report_queue.task_done()
+                self.admission_changed()
 
     def clear_workflow_resources(self, workflow_id, workflow):
         # Only called after all jobs have stopped and this report is acknowledged.
         # Cleanup is independent of other workflows and never removes ci_task/.
+        errors = []
         for path in (
             self.paths.workflow_source(workflow_id),
             self.paths.workflow_environment(workflow_id).venv_dir.parent,
@@ -562,25 +753,34 @@ class Executor:
                 pass
             except OSError as error:
                 print(f"Workflow {workflow_id} cleanup: {error}", file=sys.stderr, flush=True)
+                errors.append(str(error))
         try:
             self.paths.workflow_source_lock(workflow_id).unlink(missing_ok=True)
         except OSError as error:
             print(f"Workflow {workflow_id} source lock cleanup: {error}", file=sys.stderr, flush=True)
+            errors.append(str(error))
+        return "; ".join(errors) or None
 
     async def run_executor(self):
         self.paths.ci_task_root.mkdir(parents=True, exist_ok=True)
         self.paths.controller_pip_lock_path.touch(exist_ok=True)
         await self.open_controller_channel()
         await self.send_to_submitter({"type": "ready", "executor_name": self.config.executor_name})
+        self.fatal_failure = asyncio.get_running_loop().create_future()
         tasks = [asyncio.create_task(coroutine()) for coroutine in (
             self.receive_submitter_messages, self.prepare_queued_jobs,
             self.report_executor_progress, self.finish_queued_workflows,
         )]
+        if self.config.slurm_gpu_to_cuda_device:
+            tasks.append(asyncio.create_task(self.report_gpu_occupancy()))
         try:
-            completed, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            completed, _pending = await asyncio.wait([*tasks, self.fatal_failure], return_when=asyncio.FIRST_COMPLETED)
+            if self.fatal_failure in completed:
+                raise self.fatal_failure.result()
             for task in completed:
                 task.result()
         finally:
+            self.fatal_failure.cancel()
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -622,7 +822,8 @@ def main():
             send_device_workflow_report(config, args.workflow_id, sys.stdout.buffer)
         else:
             asyncio.run(run_executor(config))
-    except (OSError, ValueError, KeyError, ConnectionError, tarfile.TarError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, ConnectionError, tarfile.TarError, subprocess.CalledProcessError,
+            ScopeCleanupError) as error:
         print(f"Executor: {error}", file=sys.stderr)
         return 1
     return 0

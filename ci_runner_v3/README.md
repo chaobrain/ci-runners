@@ -91,7 +91,7 @@ python3 submitter/submitter.py --config ../config/submitter.toml serve
 
 Git 仓库使用 `CI_SUBMITTER_PATH` 指定部署后的 `submitter.py`；未指定时从部署 Runner 提供的 `CI_RUNNER_CORE_ROOT` 推导。可选 `CI_SUBMITTER_CONFIG` 指定配置。V3 使用同目录的 `test_map_store.py` 发布全量映射、获取兼容且为当前 HEAD 祖先的历史映射；没有适用记录时按仓库既有规则运行全量测试。GitHub Hosted 仍使用其自身的 artifact 路径。
 
-`submitter.py [--config <配置>] status` 通过现有 Submitter 服务连接请求只读资源快照，输出一个 JSON 对象（`version: 1`、`observed_at`、`partitions`、`nodes`、`jobs`）。服务使用自己的 Slurm 认证环境，查询固定的节点、分区、队列和 GPU drain 状态；节点记录包含调度资源、当前分配与独占 owner 标志，不返回 SSH 目标、认证配置、owner 文件内容或原始 Slurm 输出。`status` 不接受查询参数、不提交任务、不修改资源、不占用计算节点。结果只是调度快照，不构成资源预留。旧服务不支持该接口时，客户端明确失败，不回退为直接访问 Slurm。
+`submitter.py [--config <配置>] status` 读取管理员个人 `COMPUTE_SUBMITTER_TOKEN_FILE`，通过 Submitter 服务连接请求只读资源快照。控制器先向独立权限服务查询 `query_status_permission`，成功后才使用自己的 Slurm 认证环境查询固定节点、分区、队列和 GPU drain 状态。CLI 输出一个 JSON 对象（`version: 1`、`observed_at`、`partitions`、`nodes`、`jobs`、`workflows`）；Workflow 记录包含来源、提交者及 Task/Job/状态对应关系。节点记录包含调度资源、当前分配与独占 owner 标志，不返回 SSH 目标、认证配置、owner 文件内容或原始 Slurm 输出。普通用户、缺少 Token 或授权服务异常时拒绝，不回退为直接访问 Slurm。`status` 不提交任务、不修改资源、不占用计算节点，结果只是调度快照，不构成资源预留。
 
 此接口需要同时更新控制端的 Submitter 服务及 CLI；在现有 workflow 排空后重启 Submitter 即可，不需要重启 Slurm、注册 Runner 或升级 Executor。
 

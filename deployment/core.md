@@ -17,6 +17,9 @@ ci_runner_core/
 │   ├── submitter/
 │   │   ├── submitter.py
 │   │   ├── compute_submitter.py
+│   │   ├── permission_client.py
+│   │   ├── compute_admission.py
+│   │   ├── compute_queries.py
 │   │   ├── scheduler.py
 │   │   ├── test_map_store.py
 │   │   ├── submitter.toml
@@ -32,6 +35,8 @@ ci_runner_core/
 
 在提交器的 `runner/submitter/submitter.toml` 配置实际设备的 SSH 目标和执行器根目录。私钥保留在控制器，公钥授权给对应执行器账户；部署不复制私钥。再次部署保留已有设备连接配置。
 
-在普通用户环境先启动 `runner/submitter/run-slurm.sh`，等待 `READY`，再启动 `runner/submitter/run-submitter.sh`。控制 Runner 按 `source/runner/README.md` 说明独立注册和启动。
+启用普通算例前，单独部署并启动权限服务；开发环境默认地址为 `http://127.0.0.1:8765/compute/permission`，正式服务地址可在控制器 `compute_submitter.toml` 修改。权限表不随本目录导出或安装。旧版控制器本地 `token_sha256` 必须迁移至权限服务并从控制器配置及以前的部署副本移除，非凭据配置继续保留。部署工具拒绝复制含旧凭据的算例配置，不会自动改写真实用户数据。升级前应核对原有普通算例已经停止并完成清理。
+
+在普通用户环境先启动 `runner/submitter/run-slurm.sh`，等待 `READY`，再启动 `runner/submitter/run-submitter.sh`。控制 Runner 按 `source/runner/README.md` 说明独立注册和启动。管理 `status` 使用管理员个人 Token，CI 提交仍不依赖权限服务。
 
 在已安装的 `source/` 下也可以独立运行 `python3 deploy.py --root <core_root> --map-store-only`，仅更新测试映射存储和提交 CLI（不重启常驻服务）。

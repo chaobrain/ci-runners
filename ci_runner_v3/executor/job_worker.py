@@ -26,6 +26,10 @@ class ComputeCancelled(Exception):
     """The worker prevented launch or stopped the live command."""
 
 
+class ComputeTimedOut(Exception):
+    """The controller-assigned execution deadline expired."""
+
+
 def read_job_spec_from_parent():
     return json.load(sys.stdin)
 
@@ -152,7 +156,7 @@ def monitor_compute_process(process, scope_name, directory, cancelled, deadline)
             continue
         time.sleep(0.05)
     if timed_out:
-        return 124
+        raise ComputeTimedOut
     if not reported:
         raise RuntimeError(f"compute command did not start (launcher exit {process.returncode})")
     return normalize_exit_code(process.returncode)
@@ -329,6 +333,8 @@ def run_job_worker(job_spec, cancelled):
                                               or not 0 < deadline < float("inf")):
                 raise ValueError("Exclusive job requires a finite positive deadline_epoch")
             if deadline is not None and time.time() >= deadline:
+                if launch_dir is not None:
+                    raise ComputeTimedOut
                 return 124
             process = start_job_test_process(job_spec, command, environment, console_log)
             try:
@@ -349,7 +355,7 @@ def run_job_worker(job_spec, cancelled):
                 finally:
                     if exclusive:
                         confirm_scope_stopped(scope_name)
-        except ComputeCancelled:
+        except (ComputeCancelled, ComputeTimedOut):
             raise
         except Exception as error:
             print(f"Job worker: {error}", file=console_log, flush=True)
@@ -373,6 +379,8 @@ def main():
         exit_code = run_job_worker(spec, cancelled)
     except ComputeCancelled:
         exit_code, stopped = 143, True
+    except ComputeTimedOut:
+        exit_code, failure_kind = 124, "timeout"
     except ScopeCleanupError as error:
         # The executor will retry and independently confirm the scope state.
         # No completion event may claim safe release when systemd is uncertain.

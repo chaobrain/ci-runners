@@ -16,6 +16,8 @@ from dataclasses import replace
 from unittest.mock import AsyncMock, patch
 
 from compute_submitter import ComputeSubmitter, pack_source
+from permission_client import PermissionClient
+from permission_test_support import PermissionFixture, compute_policy
 from scheduler import Scheduler, Slurm, encode_message
 from submitter import Submitter
 from submitter_test import config
@@ -42,6 +44,11 @@ class LocalSlurm(Slurm):
             if "--format=%i|%k" in args:
                 return "\n".join(f"{i}|{next(a for a in self.submissions[i-101] if a.startswith('--comment='))[10:]}"
                                  for i in self.states)
+            if any(arg.startswith("--format=%i|%P|") for arg in args):
+                priority = any("%Q" in arg for arg in args)
+                return "\n".join(f"{job}|cpu|{state}|{self.nodes_by_job.get(job, 'node-a') if state == 'RUNNING' else '(null)'}"
+                                 + (f"|{200 - job}" if priority else "") + "|None"
+                                 for job, state in self.states.items())
             return "\n".join(f"{job}|{state}" for job, state in self.states.items())
         if command == "scancel":
             job = int(args[0])
@@ -49,8 +56,17 @@ class LocalSlurm(Slurm):
             del self.states[job]
             return ""
         if command == "scontrol" and args[:2] == ("show", "nodes"):
-            return "\n".join(f"NodeName={node} AvailableFeatures=ci_general ActiveFeatures=ci_general Gres=(null)"
-                             for node in self.config.executor_names)
+            names = self.config.executor_names
+            selectors = [arg for arg in args[2:] if not arg.startswith("-")]
+            if selectors:
+                names = names.intersection(selectors[0].split(","))
+            return "\n".join(f"NodeName={node} AvailableFeatures=ci_general ActiveFeatures=ci_general Gres=(null) "
+                             "State=IDLE+EXTERNAL Partitions=cpu,gpu CPUAlloc=0 CPUTot=16 CPUEfctv=16 "
+                             "RealMemory=16384 AllocMem=0 MemSpecLimit=0" for node in sorted(names))
+        if command == "scontrol" and args[:2] == ("show", "partitions"):
+            nodes = ",".join(sorted(self.config.executor_names))
+            return "\n".join(f"PartitionName={name} State=UP Nodes={nodes} PriorityTier=1 Exclusive=NO MaxTime=UNLIMITED"
+                             for name in ("cpu", "gpu"))
         if command == "scontrol" and args[:2] == ("show", "job"):
             return f"Nodes={self.nodes_by_job.get(int(args[-1]), 'node-a')} CPU_IDs=0 Mem=1024 GRES="
         if command == "scontrol" and args[:2] == ("show", "drainedtres"):
@@ -79,14 +95,18 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
         (self.project / "run.py").write_text("print('ran')\n")
         self.allowed = self.root / "authorized"
         self.allowed.mkdir()
-        self.tokens = {name: secrets.token_hex(32) for name in ("alice", "bob")}
+        self.tokens = {name: secrets.token_hex(32) for name in ("alice", "bob", "admin")}
+        self.permission = PermissionFixture({token: compute_policy(name, self.node_names,
+                                             role="admin" if name == "admin" else "user")
+                                             for name, token in self.tokens.items()})
+        self.addCleanup(self.permission.close)
         self.config = self.root / "compute_submitter.toml"
         self.config.write_text(
-            'default_waiting_limit = 2\n' +
-            '\n'.join(f'[users.{name}]\ntoken_sha256 = "{hashlib.sha256(token.encode()).hexdigest()}"\n'
+            f'default_waiting_limit = 2\npermission_server_url = "{self.permission.url}"\n' +
+            '\n'.join(f'[users.{name}]\n'
                       f'result_roots = [{json.dumps(str(self.allowed))}]\n'
                       + ('waiting_limit = 3\naccount = "research"\n' if name == "alice" else "")
-                      for name, token in self.tokens.items())
+                      for name in self.tokens)
         )
         self.credential = self.root / "credential"
         self.credential.write_text(self.tokens["alice"] + "\n")
@@ -174,10 +194,12 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
         response = json.loads(await asyncio.wait_for(reader.readline(), 5))
         return response, reader, writer
 
-    async def read_result(self, reader):
+    async def read_result(self, reader, *, events=None):
         async with asyncio.timeout(10):
             while line := await reader.readline():
                 event = json.loads(line)
+                if events is not None:
+                    events.append(event)
                 if event.get("type") == "result":
                     return event
         self.fail("connection closed before result")
@@ -225,6 +247,7 @@ class ComputeTest(LocalComputeCase):
         events = [json.loads(line) for line in stdout.splitlines()]
         ack, result = events[0], events[-1]
         self.assertEqual(ack["task_ids"], ["task-0", "task-1"])
+        self.assertEqual(events[1], {"type": "source_received", "workflow_id": ack["workflow_id"]})
         self.assertTrue(result["success"])
         self.assertEqual((result["job_count"], result["report_dir"]), (2, str(result_dir)))
         self.assertEqual({e["job"]["task_id"] for e in events if e.get("job", {}).get("state") == "RUNNING"},
@@ -296,7 +319,10 @@ class ComputeTest(LocalComputeCase):
                 if error == "short":
                     writer.write_eof()
                 await writer.drain()
-                result = await self.read_result(reader)
+                events = []
+                result = await self.read_result(reader, events=events)
+                if error in ("short", "digest"):
+                    self.assertNotIn("source_received", [event["type"] for event in events])
                 self.assertFalse(result["success"])
                 self.assertFalse(result["cancelled"])
                 self.assertEqual([(r["task_id"], r["state"], r["job_id"]) for r in result["job_results"]],
@@ -342,6 +368,74 @@ class ComputeTest(LocalComputeCase):
             self.assertFalse((await self.open_request(extra))[0]["accepted"])
         self.slurm.states[wf.slurm_job_ids[1]] = "RUNNING"
         self.assertTrue((await self.read_result(result_reader))["success"])
+
+    async def test_total_task_limit_and_administrator_cancel(self):
+        self.permission.policies[self.tokens["alice"]]["task_limit"] = 1
+        request, package = self.wire()
+        ack, reader, writer = await self.open_request(request)
+        self.assertTrue(ack["accepted"], ack)
+        workflow = self.core.workflows_by_id[ack["workflow_id"]]
+        self.assertFalse((await self.open_request(request))[0]["accepted"])
+        writer.write(package)
+        await writer.drain()
+        uploaded = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        self.assertEqual(uploaded, {"type": "source_received", "workflow_id": workflow.workflow_id})
+        await wait_for(lambda: bool(workflow.slurm_job_ids))
+        job_id, = workflow.slurm_job_ids
+        with patch.object(self.core, "send_job_to_executor", return_value=None):
+            self.slurm.states[job_id] = "RUNNING"
+            await wait_for(lambda: not self.core.waiting_by_submitter.get("alice"))
+            self.assertFalse((await self.open_request(request))[0]["accepted"])
+            control = {"workflow_id": workflow.workflow_id, "task_id": "task-0"}
+            for user, action in (("bob", "cancel_task"), ("admin", "query_task")):
+                denied, _, _ = await self.open_request({**control, "type": action, "token": self.tokens[user]})
+                self.assertFalse(denied["accepted"])
+            cancelled, _, _ = await self.open_request({**control, "type": "cancel_task", "token": self.tokens["admin"]})
+            self.assertIn(cancelled["state"], {"CANCELLING", "CANCELLED"})
+            result = await self.read_result(reader)
+        self.assertEqual(result["job_results"][0]["state"], "CANCELLED")
+        admitted, _, writer = await self.open_request(request)
+        self.assertTrue(admitted["accepted"], admitted)
+        writer.close()
+
+    async def test_live_sibling_permission_service(self):
+        service = Path(__file__).resolve().parents[3] / "permission_server/server.py"
+        if not service.is_file():
+            self.skipTest("standalone permission service is not present beside this checkout")
+        table = self.root / "test-permissions.json"
+        users = {policy["user"]: {**{k: v for k, v in policy.items() if k not in {"authenticated", "user"}},
+                                  "token_sha256": hashlib.sha256(token.encode()).hexdigest()}
+                 for token, policy in self.permission.policies.items()}
+        table.write_text(json.dumps({"users": users}))
+        process = await asyncio.create_subprocess_exec(sys.executable, str(service), "--permissions", str(table),
+                                                      "--port", "0", stdout=asyncio.subprocess.PIPE,
+                                                      stderr=asyncio.subprocess.PIPE)
+        self.clients.append(process)
+        ready = (await asyncio.wait_for(process.stdout.readline(), 5)).decode().strip()
+        self.assertTrue(ready.startswith("Listening on http://127.0.0.1:"), ready)
+        self.compute.permission_client = PermissionClient(ready.removeprefix("Listening on "))
+        self.slurm.auto_allocate = True
+        request, package = self.wire()
+        ack, reader, writer = await self.open_request(request)
+        self.assertTrue(ack["accepted"], ack)
+        writer.write(package)
+        await writer.drain()
+        self.assertEqual(json.loads(await reader.readline())["type"], "source_received")
+        result = await self.read_result(reader)
+        self.assertTrue(result["success"], result)
+        # A changed permission file takes effect on the very next operation.
+        users["alice"]["compute_enabled"] = False
+        replacement = table.with_suffix(".tmp")
+        replacement.write_text(json.dumps({"users": users}))
+        replacement.replace(table)
+        rejected, _, _ = await self.open_request(request)
+        self.assertFalse(rejected["accepted"])
+        history, _, _ = await self.open_request({"type": "query_history", "token": self.tokens["alice"]})
+        self.assertEqual(history["workflows"][0]["workflow_id"], ack["workflow_id"])
+        personal, _, _ = await self.open_request({"type": "query_user_status", "token": self.tokens["alice"]})
+        self.assertFalse(personal["compute_enabled"])
+        self.assertEqual(personal["nodes"], [])
+        self.assertEqual(personal["user_task_count"], 0)
 
     async def test_wrong_entry_credentials_paths_and_existing_directory_are_rejected(self):
         request, _ = self.wire()

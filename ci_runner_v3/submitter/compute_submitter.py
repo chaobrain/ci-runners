@@ -12,14 +12,18 @@ from pathlib import Path
 import re
 import tarfile
 import tempfile
-import tomllib
 
 # Keep the controller installation's compute_submitter.py CLI and Python entry points.
 from compute_client import CHUNK_SIZE, client_settings, control, main, pack_source, relative_path, submit
 from submission_protocol import socket_path
+from permission_client import PermissionClient, PERMISSION_SERVER_URL, PERMISSION_SERVER_TIMEOUT, read_local_compute_config
+from compute_admission import constrain_tasks
+from compute_queries import (
+    query_compute, query_status, load_history, historical_task_status, query_task_status,
+)
 from scheduler import (
     Scheduler, Workflow, WorkflowContext,
-    path_component, read_message, send_message, slurm_resource_args,
+    path_component, read_message, send_message, slurm_resource_args, collect_resource_status,
 )
 
 LIVE_QUEUE_SIZE = 256
@@ -53,21 +57,20 @@ def waiting_limit(value) -> int:
 def load_users(settings: dict) -> dict[str, ComputeUser]:
     default_limit = waiting_limit(settings["default_waiting_limit"])
     users = {}
-    policies = settings["users"]
+    policies = settings.get("users", {})
     if not isinstance(policies, dict):
         raise ValueError("users must be a table of compute submitters")
     for name, policy in policies.items():
         path_component(name)
         if not isinstance(policy, dict):
             raise ValueError(f"expected a policy table for {name}")
-        digest = policy["token_sha256"]
-        if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest) or digest in users:
-            raise ValueError("expected a unique SHA-256 token digest for each compute user")
+        if set(policy) - {"waiting_limit", "result_roots", "account"}:
+            raise ValueError("local compute user policies may only specify waiting_limit, result_roots and account; migrate credentials to the permission server")
         roots = policy.get("result_roots", [])
         if not isinstance(roots, list) or any(not isinstance(p, str) or not Path(p).is_absolute() for p in roots):
             raise ValueError("result_roots must be a list of absolute directories")
         account = path_component(policy["account"]) if "account" in policy else None
-        users[digest] = ComputeUser(name, waiting_limit(policy.get("waiting_limit", default_limit)),
+        users[name] = ComputeUser(name, waiting_limit(policy.get("waiting_limit", default_limit)),
                                     tuple(Path(p).resolve() for p in roots), account)
     return users
 
@@ -178,16 +181,28 @@ class ComputeSubmission:
             if task_id not in by_task:
                 by_task[task_id] = {
                     "task_id": task_id, "job_id": None, "executor_name": "", "result_dir": None,
-                    "state": "CANCELLED" if record.state == "CANCELLED" or
-                             (workflow.cancelled and record.state != "FAILED") else "FAILED",
+                    "state": record.state if record.state in {"FAILED", "CANCELLED", "TIMEOUT", "INFRA_ERROR"} else "UNKNOWN",
                     "exit_code": None, "error": record.error,
                 }
         index[:] = [by_task[t["task_id"]] for t in workflow.tasks]
+        temporary = None
         try:
             path = workflow.workflow_result_dir / "job_index.json"
-            path.write_text(json.dumps(index, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(json.dumps(index, indent=2, ensure_ascii=False) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            temporary.replace(path)
+            self.scheduler.sync_directory(path.parent)
         except OSError as exc:
             workflow.add_error("report", f"cannot write compute job index: {exc}")
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError as exc:
+                    workflow.add_error("report", f"cannot clean temporary compute job index: {exc}")
 
     async def relay(self, writer) -> None:
         events = self.events
@@ -236,76 +251,77 @@ class ComputeSubmission:
 
 class ComputeSubmitter:
     def __init__(self, scheduler: Scheduler, config_path: Path):
-        with config_path.open("rb") as stream:
-            settings = tomllib.load(stream)
+        settings = read_local_compute_config(config_path.read_bytes())
         self.scheduler = scheduler
         self.socket_path = socket_path(settings, config_path)
+        self.default_waiting_limit = waiting_limit(settings["default_waiting_limit"])
         self.users = load_users(settings)
+        self.permission_client = PermissionClient(settings.get("permission_server_url", PERMISSION_SERVER_URL),
+                                                  settings.get("permission_server_timeout", PERMISSION_SERVER_TIMEOUT))
         self.connections = set()
 
-    def authenticate(self, token):
-        if not isinstance(token, str) or not token:
-            raise ValueError("invalid compute credential")
-        user = self.users.get(hashlib.sha256(token.encode()).hexdigest())
-        if user is None:
-            raise ValueError("invalid compute credential")
-        return user
+    async def authenticate(self, token):
+        return await self.permission_client.query_compute(token)
 
     async def control(self, request, writer):
         action = request["type"]
-        expected = {"type", "token", "workflow_id"}
+        if action == "status":
+            await send_message(writer, await query_status(self.scheduler, self.permission_client, request))
+            return
+        query_actions = {"query_task", "query_workflow", "query_queue", "query_user_status", "query_history"}
+        expected = {"type", "token"}
+        if action in {"query_task", "query_queue", "cancel_task", "attach"}:
+            expected.add("workflow_id")
         if action in {"query_task", "cancel_task"}:
             expected.add("task_id")
-        if action not in {"query_task", "cancel_task", "attach"} or set(request) != expected:
+        if action in {"query_workflow", "query_history"} and "workflow_id" in request:
+            expected.add("workflow_id")
+        if action not in query_actions | {"cancel_task", "attach"} or set(request) != expected:
             raise ValueError("invalid compute control request")
-        user = self.authenticate(request["token"])
+        permission = await self.authenticate(request["token"])
+        if "workflow_id" in request:
+            path_component(request["workflow_id"])
+        if "task_id" in request:
+            path_component(request["task_id"])
+        if action in query_actions:
+            await send_message(writer, await query_compute(self.scheduler, permission, request))
+            return
+        owner = None if action == "cancel_task" and permission.role == "admin" else permission.user
         workflow_id = path_component(request["workflow_id"])
         task_id = path_component(request["task_id"]) if "task_id" in request else None
         workflow = self.scheduler.workflows_by_id.get(workflow_id)
         if workflow is None:
-            # Completed workflows from an earlier controller remain queryable.
-            directory = self.scheduler.config.workflow_result_root / workflow_id
-            try:
-                with (directory / "scheduler.jsonl").open(encoding="utf-8") as journal:
-                    registration = json.loads(journal.readline())
-                    if (registration.get("source"), registration.get("submitter")) != ("compute", user.name):
-                        raise ValueError("unknown compute workflow or task")
-                    final = next((event for line in journal if (event := json.loads(line))["event"] == "finished"), None)
-                if final is None:
-                    raise ValueError("workflow has no confirmed final result")
-                report = Path(registration.get("result_dir", directory))
-                rows = json.loads((report / "job_index.json").read_text(encoding="utf-8"))
-            except FileNotFoundError:
-                raise ValueError("unknown compute workflow or task") from None
+            # Completed workflows are read-only; historical cancellation is
+            # idempotent and never targets an unverified stale Slurm Job ID.
+            history = load_history(self.scheduler, workflow_id, owner)
+            if history is None:
+                raise ValueError("unknown compute workflow or task")
             if action == "attach":
                 await send_message(writer, {"type": "attached", "workflow_id": workflow_id})
-                await send_message(writer, {"type": "result", "workflow_id": workflow_id, "success": final["success"]})
+                await send_message(writer, {"type": "result", "workflow_id": workflow_id, "success": history["success"]})
                 return
-            status = next((row for row in rows if row["task_id"] == task_id), None)
-            if status is None:
-                raise ValueError("unknown compute workflow or task")
-            status = {**status, "workflow_id": workflow_id, "waiting": False,
-                      "submitter_waiting": len(self.scheduler.waiting_by_submitter.get(user.name, ()))}
+            status = historical_task_status(self.scheduler, history, task_id)
         else:
-            if workflow.source != "compute" or workflow.submitter != user.name:
+            if workflow.source != "compute" or (owner is not None and workflow.submitter != owner):
                 raise ValueError("unknown compute workflow or task")
             if action == "attach":
                 await workflow.adapter.attach(workflow, writer)
                 return
             if task_id not in workflow.compute_tasks:
                 raise ValueError("unknown compute workflow or task")
-            if action == "cancel_task":
-                status = await self.scheduler.cancel_compute_task(workflow, task_id)
-            else:
-                status = self.scheduler.compute_task_status(workflow, task_id)
+            await self.scheduler.cancel_compute_task(workflow, task_id)
+            status = await query_task_status(self.scheduler, workflow, task_id)
         await send_message(writer, {"type": "task", **status})
 
-    def admit(self, request, submission) -> tuple[Workflow, dict]:
+    async def admit(self, request, submission) -> tuple[Workflow, dict]:
         if not isinstance(request, dict) or set(request) != {"type", "token", "workflow_context", "task_list"}:
             raise ValueError("expected a compute submission")
         if request["type"] != "submit_compute":
             raise ValueError("expected a compute submission")
-        user = self.authenticate(request["token"])
+        permission = await self.authenticate(request["token"])
+        if not permission.compute_enabled or "local" not in permission.allowed_pools or not permission.allowed_nodes:
+            raise ValueError("compute permission denied")
+        user = self.users.get(permission.user, ComputeUser(permission.user, self.default_waiting_limit, (), None))
         context = request["workflow_context"]
         if not isinstance(context, dict) or set(context) - {"package", "environment", "result_dir"}:
             raise ValueError("invalid compute workflow_context")
@@ -321,10 +337,18 @@ class ComputeSubmitter:
             raise ValueError("invalid package size or SHA-256")
         result_dir = allowed_result_dir(context["result_dir"], user) if "result_dir" in context else None
         tasks = validate_compute_tasks(request["task_list"], self.scheduler, user)
+        try:
+            snapshot = await collect_resource_status(self.scheduler.slurm, admission=True)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            # Submission admission consults a global snapshot internally.
+            # Ordinary users must not receive its private node diagnostics.
+            raise ValueError("Slurm resource status unavailable") from None
+        tasks = constrain_tasks(tasks, self.scheduler.config, permission, snapshot)
         prefix = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-compute")
         workflow = self.scheduler.register_workflow(
             source="compute", submitter=user.name, context=WorkflowContext(prefix, "", python_path=python),
-            tasks=tasks, adapter=submission, waiting_limit=user.waiting_limit, result_dir=result_dir,
+            tasks=tasks, adapter=submission, waiting_limit=user.waiting_limit, task_limit=permission.task_limit,
+            result_dir=result_dir,
         )
         return workflow, package
 
@@ -361,10 +385,13 @@ class ComputeSubmitter:
         try:
             try:
                 request = await read_message(reader)
-                if isinstance(request, dict) and request.get("type") in {"query_task", "cancel_task", "attach"}:
+                if isinstance(request, dict) and request.get("type") in {
+                    "query_task", "query_workflow", "query_queue", "query_user_status", "query_history",
+                    "cancel_task", "attach", "status",
+                }:
                     await self.control(request, writer)
                     return
-                workflow, package = self.admit(request, submission)
+                workflow, package = await self.admit(request, submission)
                 del request
             except (KeyError, ValueError, TypeError, OSError, RuntimeError) as exc:
                 await send_message(writer, {"accepted": False, "error": str(exc)})
@@ -381,6 +408,7 @@ class ComputeSubmitter:
                 # The scheduler owns the complete package, including after client EOF.
                 workflow.workflow_phase = "QUEUED"
                 self.scheduler.pending_workflow_queue.append(workflow.workflow_id)
+                await send_message(writer, {"type": "source_received", "workflow_id": workflow.workflow_id})
             await submission.relay(writer)
         except OSError:
             pass

@@ -1,0 +1,203 @@
+"""Project server-authorized resource candidates onto the existing Slurm request."""
+from __future__ import annotations
+
+from collections import defaultdict
+import re
+
+from permission_client import ComputePermission
+from scheduler import EXCLUSIVE_CLEANUP_GRACE_MINUTES, device_feature, path_component, slurm_resource_args
+
+
+def _memory_mib(value: str) -> int:
+    match = re.fullmatch(r"([0-9]+)([KMGTP]?)", value, re.I)
+    if not match:
+        raise ValueError("invalid Slurm memory request")
+    count = int(match[1])
+    unit = match[2].upper() or "M"
+    if unit == "K":
+        return (count + 1023) // 1024
+    return count * 1024 ** ("MGTP".index(unit))
+
+
+def _minutes(value: str) -> float:
+    if value in {"UNLIMITED", "INFINITE"}:
+        return float("inf")
+    days, separator, remainder = value.partition("-")
+    if separator:
+        if not days.isdecimal():
+            raise ValueError("invalid Slurm partition time limit")
+        day_minutes = int(days) * 1440
+    else:
+        remainder, day_minutes = days, 0
+    if not re.fullmatch(r"(?:\d+:){1,2}\d+", remainder):
+        raise ValueError("invalid Slurm partition time limit")
+    parts = [int(x) for x in remainder.split(":")]
+    if len(parts) == 2:
+        return day_minutes + parts[0] + parts[1] / 60
+    return day_minutes + parts[0] * 60 + parts[1] + parts[2] / 60
+
+
+def _within(value, limit):
+    if limit is None or limit in {"UNLIMITED", "INFINITE", "0"}:
+        return True
+    if not isinstance(limit, str) or not limit.isdecimal():
+        raise ValueError("invalid Slurm partition resource limit")
+    return value <= int(limit)
+
+
+def _constraint_matches(value, features):
+    # Only feature expressions with well-defined membership against the
+    # reported node features are accepted for ordinary compute admission.
+    # Slurm's single-node AND/OR expressions are evaluated left-to-right.
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+(?:[&|][A-Za-z0-9_.-]+)*", value):
+        raise ValueError("unsupported compute constraint expression")
+    tokens = re.split(r"([&|])", value)
+    matched = tokens[0] in features
+    for operator, name in zip(tokens[1::2], tokens[2::2]):
+        matched = (matched and name in features) if operator == "&" else (matched or name in features)
+    return matched
+
+
+def _healthy_node(state):
+    base, *flags = state.split("+")
+    # Allocated/reserved resources may queue compliant requests. EXTERNAL
+    # indicates an external-job allocation; DEGRADED marks individually
+    # drained TRES, which Slurm excludes without draining the entire node.
+    return base in {"IDLE", "MIXED", "ALLOCATED", "COMPLETING"} and set(flags) <= {
+        "EXTERNAL", "COMPLETING", "PLANNED", "RESERVED", "DEGRADED",
+    }
+
+
+def _partition_fits(partition, resources, memory, node):
+    if partition.get("State") != "UP":
+        return False
+    if not resources.get("exclusive") and (
+        partition.get("Exclusive") == "NODE" or partition.get("OverSubscribe") == "EXCLUSIVE"
+    ):
+        return False
+    minimum = partition.get("MinNodes", "0")
+    if not minimum.isdecimal():
+        raise ValueError("invalid Slurm partition resource limit")
+    if int(minimum) > 1:
+        return False
+    cpus = node["cpu"]["total"] if resources.get("exclusive") else resources["cpus"]
+    if not _within(cpus, partition.get("MaxCPUsPerNode")):
+        return False
+    minutes = resources["minutes"] + (EXCLUSIVE_CLEANUP_GRACE_MINUTES if resources.get("exclusive") else 0)
+    if "MaxTime" in partition and minutes > _minutes(partition["MaxTime"]):
+        return False
+    effective_memory = memory or node["memory_mib"]["total"]
+    if not _within(effective_memory, partition.get("MaxMemPerNode")):
+        return False
+    max_per_cpu = partition.get("MaxMemPerCPU")
+    if max_per_cpu not in {None, "0", "UNLIMITED", "INFINITE"} and not _within(
+        (effective_memory + cpus - 1) // cpus, max_per_cpu
+    ):
+        return False
+    return True
+
+
+def constrain_tasks(tasks: list[dict], config, permission: ComputePermission, snapshot: dict) -> list[dict]:
+    """Check the entire batch without reserving any tasks or mutating the original."""
+    if not permission.compute_enabled or "local" not in permission.allowed_pools or not permission.allowed_nodes:
+        raise ValueError("compute permission denied")
+    known_nodes = set(snapshot["_all_node_names"])
+    if not set(config.executor_names) <= known_nodes:
+        raise ValueError("incomplete Slurm resource inventory")
+    for name in known_nodes:
+        path_component(name)
+    allowed_nodes = set(permission.allowed_nodes) & set(config.executor_names)
+    allowed_models = {name.casefold() for name in permission.allowed_gpu_models}
+    limits = {}
+    for model, limit in permission.gpu_model_limits.items():
+        canonical = model.casefold()
+        if canonical in limits:
+            raise ValueError("ambiguous GPU model permission")
+        limits[canonical] = limit
+    partitions = snapshot["_partition_records"]
+    normalized = []
+    for task in tasks:
+        resources = dict(task["resources"])
+        gpus = resources["gpus"]
+        exclusive = resources.get("exclusive") is True
+        if gpus > permission.gpu_limit:
+            raise ValueError("GPU request exceeds permission limit")
+        group, gpu_type = resources.get("gpu_group"), resources.get("gpu_type")
+        for model in (group, gpu_type):
+            if model is not None:
+                path_component(model)
+        if group and gpu_type and group.casefold() != gpu_type.casefold():
+            raise ValueError("conflicting GPU model selectors")
+        requested_model = (group or gpu_type or "").casefold()
+        if requested_model and not gpus:
+            raise ValueError("GPU model specified for CPU-only task")
+        raw_partition = resources.get("partition") or (config.gpu_partitions if gpus else config.cpu_partitions)
+        requested_partitions = raw_partition.split(",")
+        for part in requested_partitions:
+            path_component(part)
+        explicit_node = resources.get("node", "auto")
+        if explicit_node != "auto":
+            path_component(explicit_node)
+        feature = device_feature(resources["device"]) if "device" in resources else None
+        constraint = resources.get("constraint")
+        if constraint is not None:
+            _constraint_matches(constraint, set())  # validate independently of inventory
+        memory = _memory_mib(resources["memory"])
+        # One partition and, for GPU jobs, one concrete GRES type are selected
+        # for the entire job. Keep all feasible nodes for that combination;
+        # Slurm, not the Submitter, decides which candidate actually runs.
+        candidates = defaultdict(dict)
+        for node in snapshot["nodes"]:
+            name = node["node"]
+            if name not in allowed_nodes or explicit_node not in {"auto", name}:
+                continue
+            if not _healthy_node(node["state"]):
+                continue
+            if resources["cpus"] > node["cpu"]["total"] or memory > node["memory_mib"]["total"]:
+                continue
+            features = set(node["features"])
+            if feature is not None and feature not in features:
+                continue
+            if constraint is not None and not _constraint_matches(constraint, features):
+                continue
+            models = node["gpu"]["models"]
+            permitted_models = {
+                model: min(count, limits.get(model.casefold(), 0))
+                for model, count in models.items()
+                if model.casefold() in allowed_models and model != "untyped"
+            }
+            if exclusive and (node["gpu"]["total"] > permission.gpu_limit or any(
+                count > permitted_models.get(model, 0) for model, count in models.items()
+            )):
+                continue
+            if gpus:
+                types = [model for model, count in permitted_models.items()
+                         if count >= gpus and (not requested_model or model.casefold() == requested_model)]
+            else:
+                types = [None]
+            for partition in requested_partitions:
+                if partition not in partitions or partition not in node["partitions"]:
+                    continue
+                if not _partition_fits(partitions[partition], resources, memory, node):
+                    continue
+                for model in types:
+                    allowance = dict(models) if exclusive else ({model: gpus} if model else {})
+                    candidates[(partition, model)][name] = allowance
+        if not candidates:
+            raise ValueError("no authorized Slurm resource satisfies task request")
+        selected_partition, selected_model = min(
+            candidates, key=lambda item: (-len(candidates[item]), requested_partitions.index(item[0]), item[1] or "")
+        )
+        chosen = candidates[(selected_partition, selected_model)]
+        resources["partition"] = selected_partition
+        resources.pop("gpu_group", None)
+        if selected_model is not None:
+            resources["gpu_type"] = path_component(selected_model)
+        resources["_allowed_nodes"] = sorted(chosen)
+        resources["_excluded_nodes"] = sorted(known_nodes - chosen.keys())
+        # Internal limits, not an expanded external request. Recheck actual
+        # allocated node + concrete typed GPU counts before Worker dispatch.
+        resources["_allowed_gpu_models_by_node"] = chosen
+        slurm_resource_args(config, resources)
+        normalized.append({**task, "resources": resources})
+    return normalized

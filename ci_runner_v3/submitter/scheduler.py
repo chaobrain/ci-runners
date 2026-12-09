@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import os
 import re
 import shlex
@@ -33,6 +34,7 @@ TERMINAL_SLURM_STATES = {
     "BOOT_FAIL", "CANCELLED", "COMPLETED", "DEADLINE", "FAILED", "NODE_FAIL",
     "OUT_OF_MEMORY", "PREEMPTED", "REVOKED", "TIMEOUT",
 }
+TERMINAL_TASK_STATES = {"PASSED", "FAILED", "INFRA_ERROR", "TIMEOUT", "CANCELLED"}
 
 
 def path_component(value: str) -> str:
@@ -59,6 +61,8 @@ class SubmitterConfig:
     cpu_partitions: str = ""
     gpu_partitions: str = ""
     executors: dict[str, dict] = field(default_factory=dict)
+    report_retry_attempts: int = 3
+    report_retry_interval: float = 5.0
 
     @property
     def submitter_socket_path(self) -> Path:
@@ -87,6 +91,13 @@ def load_submitter_config(config_path: Path) -> SubmitterConfig:
     poll_interval = float(settings.get("poll_interval", 5))
     if poll_interval <= 0:
         raise ValueError("poll_interval must be positive")
+    report_retry_attempts = settings.get("report_retry_attempts", 3)
+    report_retry_interval = settings.get("report_retry_interval", 5.0)
+    if type(report_retry_attempts) is not int or report_retry_attempts < 1:
+        raise ValueError("report_retry_attempts must be a positive integer")
+    if (type(report_retry_interval) not in {int, float} or not math.isfinite(report_retry_interval)
+            or report_retry_interval < 0):
+        raise ValueError("report_retry_interval must be a finite nonnegative duration")
     names = frozenset(path_component(name) for name in settings["executor_names"])
     if not names:
         raise ValueError("executor_names is empty")
@@ -99,6 +110,8 @@ def load_submitter_config(config_path: Path) -> SubmitterConfig:
         cpu_partitions=settings.get("cpu_partitions", ""),
         gpu_partitions=settings.get("gpu_partitions", ""),
         executors=settings.get("executors", {}),
+        report_retry_attempts=report_retry_attempts,
+        report_retry_interval=float(report_retry_interval),
     )
 
 
@@ -119,7 +132,7 @@ def archive_repository(source: Path, stream) -> None:
     stream.seek(0)
 
 
-def extract_executor_report(stream, destination: Path) -> None:
+def extract_executor_report(stream, destination: Path, expected_jobs: set[int] | None = None) -> None:
     stream.seek(0)
     # Validate the complete archive before replacing any live console files.
     with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
@@ -130,6 +143,8 @@ def extract_executor_report(stream, destination: Path) -> None:
         job_dirs = list(staging.iterdir())
         if any(not job.name.isdecimal() or job.is_symlink() or not job.is_dir() for job in job_dirs):
             raise ValueError("invalid job directory in executor report")
+        if expected_jobs is not None and {job.name for job in job_dirs} != {str(job) for job in expected_jobs}:
+            raise ValueError("executor report does not include exactly the expected jobs")
         if not destination.exists():
             staging.rename(destination)
             return
@@ -213,8 +228,9 @@ def parse_slurm_job_allocation(output: str, requested_resources: dict) -> dict:
     gpus: list[int] = []
     # Entries have the form gpu:TYPE:COUNT(IDX:0,2-3), including their
     # internal commas. Parse each entire entry rather than splitting on comma.
-    gpu_entries = re.findall(r"gpu(?::[^:(), ]+)?:(\d+)(?:\(IDX:([^)]*)\))?", gres)
-    for count_text, indices in gpu_entries:
+    gpu_entries = re.findall(r"gpu(?::([^:(), ]+))?:(\d+)(?:\(IDX:([^)]*)\))?", gres)
+    gpu_models = {}
+    for model, count_text, indices in gpu_entries:
         count = int(count_text)
         if count == 0:
             continue
@@ -224,6 +240,7 @@ def parse_slurm_job_allocation(output: str, requested_resources: dict) -> dict:
         if len(ids) != count:
             raise ValueError(f"GPU allocation count does not match indices: {gres!r}")
         gpus.extend(ids)
+        gpu_models.update({index: model for index in ids})
     requested_gpus = int(requested_resources.get("gpus", 0))
     exclusive = requested_resources.get("exclusive") is True
     if len(gpus) != len(set(gpus)) or (len(gpus) < requested_gpus if exclusive else len(gpus) != requested_gpus):
@@ -236,6 +253,19 @@ def parse_slurm_job_allocation(output: str, requested_resources: dict) -> dict:
         "gpu_ids": gpus,
         "memory": int(memory),
     }
+    if "_allowed_nodes" in requested_resources:
+        # Only controller-normalized compute requests carry these fields.
+        # Do not dispatch on a new/changed node outside the original static
+        # candidate set or if Slurm reports an unexpected GRES model.
+        allowed_models = requested_resources["_allowed_gpu_models_by_node"]
+        if executor_name not in requested_resources["_allowed_nodes"] or executor_name not in allowed_models:
+            raise ValueError("Slurm allocated a node outside compute authorization")
+        allocated_models = Counter(gpu_models.values())
+        if any(not model or count > allowed_models[executor_name].get(model, 0)
+               for model, count in allocated_models.items()):
+            raise ValueError("Slurm allocated a GPU outside compute authorization")
+        allocation["_compute_authorized"] = True
+        allocation["gpu_models"] = gpu_models
     if exclusive:
         if int(memory) <= 0:
             raise ValueError("exclusive allocation has no allocated memory")
@@ -281,6 +311,13 @@ def slurm_resource_args(config: SubmitterConfig, resources: dict) -> list[str]:
     node = resources.get("node")
     if node and node != "auto":
         args.append(f"--nodelist={node}")
+    if "_allowed_nodes" in resources:
+        allowed = {path_component(name) for name in resources["_allowed_nodes"]}
+        excluded = {path_component(name) for name in resources["_excluded_nodes"]}
+        if not allowed or allowed & excluded or node and node != "auto" and node not in allowed:
+            raise ValueError("invalid compute resource candidate set")
+        if excluded:
+            args.append("--exclude=" + ",".join(sorted(excluded)))
     feature = device_feature(resources["device"]) if "device" in resources else GENERAL_FEATURE
     # Our static Slurm node features are parsed left-to-right. Appending an
     # AND applies admission to the entire existing expression, including ORs,
@@ -577,35 +614,48 @@ def owner_exists(path: Path) -> bool:
     return True
 
 
-def parse_queue(output: str) -> list[dict]:
+def parse_queue(output: str, *, with_priority: bool = False) -> list[dict]:
     jobs = []
     for line in output.splitlines():
         if not line.strip():
             continue
-        parts = line.strip().split("|", 4)
-        if len(parts) != 5 or not parts[0] or not parts[2]:
+        parts = line.strip().split("|", 5 if with_priority else 4)
+        if len(parts) != (6 if with_priority else 5) or not parts[0] or not parts[2]:
             raise ValueError("Invalid Slurm queue report")
-        job_id, partitions, state, nodes, reason = parts
+        job_id, partitions, state, nodes = parts[:4]
+        reason = parts[-1]
         # Keep the scheduler reason code, but not free-form operator details.
         reason_code = reason.split(",", 1)[0]
         jobs.append({"job_id": job_id, "partitions": status_labels(partitions), "state": state,
                      "nodes": None if nodes in STATUS_NULL else nodes,
                      "reason": None if reason in STATUS_NULL else (
                          reason_code if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", reason_code) else "Other")})
+        if with_priority:
+            jobs[-1]["priority"] = int(parts[4]) if parts[4].isdecimal() else None
     return jobs
 
 
-async def collect_resource_status(slurm: Slurm) -> dict:
-    """Read a fixed, projected snapshot in the authenticated serve process."""
-    node_output, partition_output, queue_output, drains = await asyncio.gather(
-        slurm.run("scontrol", "show", "nodes", "-d", "-o"),
-        slurm.run("scontrol", "show", "partitions", "-o"),
-        slurm.run("squeue", "--noheader", "--states=all", "--format=%i|%P|%T|%N|%r"),
-        slurm.read_drained_gpus(),
-    )
-    nodes = status_records(node_output, "NodeName")
-    partitions = status_records(partition_output, "PartitionName")
-    names = slurm.config.executor_names
+async def collect_queue_status(slurm: Slurm) -> dict:
+    output = await slurm.run("squeue", "--noheader", "--states=all",
+                             "--format=%i|%P|%T|%N|%Q|%r")
+    jobs = parse_queue(output, with_priority=True)
+    if len({job["job_id"] for job in jobs}) != len(jobs):
+        raise ValueError("Duplicate Slurm queue entry")
+    return {"observed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "jobs": jobs}
+
+
+def queue_positions(snapshot: dict) -> dict[str, int]:
+    pending = [job for job in snapshot["jobs"] if job["state"] == "PENDING"]
+    # Unknown priorities make every relative position uncertain.
+    if any(job["priority"] is None for job in pending):
+        return {}
+    pending.sort(key=lambda job: (-job["priority"],
+                                 int(job["job_id"]) if job["job_id"].isdecimal() else 0,
+                                 job["job_id"]))
+    return {job["job_id"]: index for index, job in enumerate(pending, 1)}
+
+
+def project_node_status(slurm: Slurm, nodes: dict, drains: dict, names) -> list[dict]:
     if not names <= nodes.keys():
         raise ValueError("Slurm has not reported every registered CI node")
     result = []
@@ -620,10 +670,62 @@ async def collect_resource_status(slurm: Slurm) -> dict:
                        "features": features, "cpu": cpu, "memory_mib": memory, "gpu": gpus,
                        "exclusive_owner": owner_exists(slurm.config.exclusive_owner_root / f"{name}.json"),
                        "ci_general": GENERAL_FEATURE in features})
-    return {"version": 1, "observed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    return result
+
+
+async def collect_node_status(slurm: Slurm, names) -> list[dict]:
+    """Read only server-approved controller nodes, never an empty wildcard."""
+    names = frozenset(names)
+    if not names:
+        return []
+    if not names <= slurm.config.executor_names:
+        raise ValueError("Unknown controller node")
+    ordered = sorted(names)
+    # The selector originates only from the authenticated policy intersected
+    # with the controller inventory, not from an arbitrary client command.
+    outputs = await asyncio.gather(*(slurm.run("scontrol", "show", "nodes", name, "-d", "-o")
+                                     for name in ordered), slurm.run(
+        "scontrol", "show", "drainedtres", "TresName=gres/gpu", f"NodeName={','.join(sorted(names))}",
+    ), return_exceptions=True)
+    if isinstance(outputs[-1], BaseException):
+        raise outputs[-1]
+    drains = parse_slurm_drained_gpus(outputs[-1])
+    result = []
+    for name, output in zip(ordered, outputs):
+        if isinstance(output, (OSError, RuntimeError, ValueError, TypeError, KeyError)):
+            continue
+        if isinstance(output, BaseException):
+            raise output
+        try:
+            records = status_records(output, "NodeName")
+            result.extend(project_node_status(slurm, records, drains, {name}))
+        except (ValueError, TypeError, KeyError):
+            # The query layer reports an unknown row for this authorized
+            # node instead of discarding healthy neighbors or inventing data.
+            continue
+    return result
+
+
+async def collect_resource_status(slurm: Slurm, *, admission: bool = False) -> dict:
+    """Read a fixed, projected snapshot after authorization."""
+    node_output, partition_output, queue, drains = await asyncio.gather(
+        slurm.run("scontrol", "show", "nodes", "-d", "-o"),
+        slurm.run("scontrol", "show", "partitions", "-o"),
+        collect_queue_status(slurm),
+        slurm.read_drained_gpus(),
+    )
+    nodes = status_records(node_output, "NodeName")
+    partitions = status_records(partition_output, "PartitionName")
+    result = project_node_status(slurm, nodes, drains, slurm.config.executor_names)
+    snapshot = {"version": 1, "observed_at": queue["observed_at"],
             "partitions": {name: {"state": part["State"], "priority_tier": part.get("PriorityTier"),
                                   "exclusive": part.get("Exclusive")} for name, part in partitions.items()},
-            "nodes": result, "jobs": parse_queue(queue_output)}
+            "nodes": result, "jobs": [{key: val for key, val in job.items() if key != "priority"}
+                                      for job in queue["jobs"]]}
+    if admission:
+        snapshot["_all_node_names"] = sorted(nodes)
+        snapshot["_partition_records"] = partitions
+    return snapshot
 
 
 @dataclass
@@ -646,7 +748,7 @@ class SlurmJob:
     outcome_probe_pending: bool = False
     next_outcome_probe: float = 0.0
     console_offset: int = 0
-    recorded_state: tuple[str, int | None] | None = None
+    recorded_state: tuple[str, int | None, str | None] | None = None
     release_pending: bool = False
     release_in_flight: bool = False
     release_requested: bool = False
@@ -654,6 +756,8 @@ class SlurmJob:
     exclusive_owner_error_recorded: bool = False
     exclusive_channel_lost: bool = False
     exclusive_deadline_expired: bool = False
+    error: str | None = None
+    state_unknown: bool = False
 
     @property
     def exclusive(self) -> bool:
@@ -664,7 +768,8 @@ class SlurmJob:
         requested = self.task["resources"]
         allocated = self.allocated_at is not None or self.dispatched_to_executor
         state = ("CANCELLING" if self.cancel_requested and not (self.finished and self.allocation_released)
-                 else self.conclusion) or ("RUNNING" if self.started or self.latest_progress else
+                 else self.conclusion) or ("UNKNOWN" if self.state_unknown else
+                                    "RUNNING" if self.started or self.latest_progress else
                                     "ALLOCATED" if allocated else "QUEUED")
         return {
             "task_id": self.task["task_id"], "job_id": self.slurm_job_id,
@@ -676,7 +781,7 @@ class SlurmJob:
             } if allocation else {},
             "queue_seconds": round(self.allocated_at - self.submitted_at, 1) if self.allocated_at is not None else None,
             "elapsed_seconds": self.latest_progress.get("elapsed_seconds"),
-            "progress": self.latest_progress, "exit_code": self.execution_exit_code,
+            "progress": self.latest_progress, "exit_code": self.execution_exit_code, "error": self.error,
         }
 
 
@@ -701,6 +806,7 @@ class ComputeTask:
     job_id: int | None = None
     cancel_requested: bool = False
     error: str | None = None
+    quota_released: bool = False
 
 
 @dataclass
@@ -730,6 +836,7 @@ class Workflow:
     finalizing: bool = False
     issues: list[dict] = field(default_factory=list)
     report_states: dict[str, str] = field(default_factory=dict)
+    report_transfers_in_flight: set[str] = field(default_factory=set)
     started_at: float = field(default_factory=time.monotonic)
     last_heartbeat: float = field(default_factory=time.monotonic)
     exclusive: bool = False
@@ -780,16 +887,198 @@ class Scheduler:
         self.executor_transfer_tasks: dict[str, set[asyncio.Task]] = {}
         self.console_barriers = {}
         self.uncertain_submissions = {}
+        # Recovered records are read-only. We cannot prove whether an old
+        # dispatch happened merely by replaying the controller's journal;
+        # reserve its unconfirmed quota without replaying any work.
+        self.recovered_workflows = {}
+        self.legacy_unverified_tasks = {}
+        for record in self.iter_compute_records():
+            workflow_id = record["workflow_id"]
+            if not record["finished"]:
+                self.recovered_workflows[workflow_id] = record
+            else:
+                # Old final records are queryable history, but they did not
+                # guarantee that the Slurm reservation was actually released.
+                for row in record["task_list"]:
+                    if row["task_id"] in record["legacy_unverified_task_ids"]:
+                        self.legacy_unverified_tasks[(workflow_id, row["task_id"])] = (record["user"], row)
+
+    def user_task_count(self, user: str) -> int:
+        live = sum(not task.quota_released
+                   for workflow in self.workflows_by_id.values()
+                   if workflow.source == "compute" and workflow.submitter == user
+                   for task in workflow.compute_tasks.values())
+        recovered = sum(len(record["unreleased_task_ids"])
+                        for record in self.recovered_workflows.values()
+                        if record["user"] == user)
+        legacy = sum(owner == user for owner, _ in self.legacy_unverified_tasks.values())
+        return live + recovered + legacy
+
+    async def verify_legacy_allocations(self):
+        if not self.legacy_unverified_tasks:
+            return
+        jobs = {row["job_id"] for _, row in self.legacy_unverified_tasks.values()
+                if type(row["job_id"]) is int}
+        try:
+            states = await self.slurm.query_slurm_jobs(jobs)
+        except (OSError, RuntimeError, TimeoutError, ValueError):
+            return
+        for key, (_, row) in tuple(self.legacy_unverified_tasks.items()):
+            job_id = row["job_id"]
+            if (type(job_id) is int
+                    and (states.get(job_id) is None or states.get(job_id) in TERMINAL_SLURM_STATES)
+                    and (type(row["exit_code"]) is int or not row["executor_name"])):
+                # A successful queue observation plus a known completion (or
+                # no executor assignment) is sufficient. An unknown worker
+                # exit still needs explicit operational reconciliation.
+                self.legacy_unverified_tasks.pop(key)
+
+    def iter_compute_records(self, *, user=None):
+        root = self.config.workflow_result_root
+        if not root.exists():
+            return
+        for directory in sorted(root.iterdir()):
+            if not directory.is_dir() or directory.is_symlink():
+                continue
+            try:
+                record = self.load_compute_record(directory.name, user=user)
+            except ValueError:
+                continue
+            if record is not None:
+                yield record
+
+    def load_compute_record(self, workflow_id: str, *, user=None) -> dict | None:
+        """Read the existing registration journal and (if final) result index.
+
+        Missing final/index records must not manufacture a successful outcome.
+        A previous daemon's unreleased tasks are reported as UNKNOWN.
+        """
+        directory = self.config.workflow_result_root / path_component(workflow_id)
+        if directory.is_symlink():
+            return None
+        journal_path = directory / "scheduler.jsonl"
+        try:
+            with journal_path.open(encoding="utf-8") as journal:
+                registration = json.loads(journal.readline())
+                if not isinstance(registration, dict) or registration.get("event") != "registered":
+                    return None
+                if registration.get("source") != "compute" or registration.get("workflow_id") != workflow_id:
+                    return None
+                owner = registration.get("submitter")
+                if user is not None and owner != user:
+                    return None
+                task_ids = registration.get("task_ids")
+                if (not isinstance(owner, str) or not owner or not isinstance(task_ids, list)
+                        or any(not isinstance(task_id, str) for task_id in task_ids)
+                        or len(task_ids) != len(set(task_ids))):
+                    raise RuntimeError(f"invalid compute registration: {workflow_id}")
+                report_dir = Path(registration.get("result_dir", directory))
+                rows = {task_id: {"task_id": task_id, "state": "WAITING", "job_id": None,
+                                  "executor_name": "", "exit_code": None, "error": None,
+                                  "result_dir": None} for task_id in task_ids}
+                released = set()
+                recorded_tasks = set()
+                final = None
+                for line in journal:
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        # A torn last fsync record must not free reservations.
+                        break
+                    if not isinstance(event, dict) or event.get("workflow_id") != workflow_id:
+                        continue
+                    kind = event.get("event")
+                    task_id = event.get("task_id")
+                    if kind == "task_state" and isinstance(task_id, str) and task_id in rows:
+                        row = rows[task_id]
+                        recorded_tasks.add(task_id)
+                        row.update({key: event[key] for key in ("state", "job_id", "executor_name",
+                                                                "exit_code", "error") if key in event})
+                        if row["state"] == "SUBMITTED":
+                            row["state"] = "QUEUED"
+                    elif kind == "tasks_failed":
+                        for failed_id in event.get("task_ids", []):
+                            if failed_id in rows:
+                                recorded_tasks.add(failed_id)
+                                rows[failed_id].update(state=event.get("state", "FAILED"), error=event.get("error"))
+                    elif kind == "task_released" and isinstance(task_id, str) and task_id in rows:
+                        released.add(task_id)
+                    elif kind == "finished" and type(event.get("success")) is bool:
+                        final = event
+        except FileNotFoundError:
+            return None
+        except (ValueError, UnicodeError) as exc:
+            raise RuntimeError(f"cannot read compute registration: {workflow_id}") from exc
+        if final is not None:
+            # Final records pre-dating quota release markers remain valid
+            # history. The index adds details; the journal is the fallback.
+            try:
+                index = json.loads((report_dir / "job_index.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                index = []
+            if isinstance(index, list):
+                for row in index:
+                    if isinstance(row, dict) and isinstance(row.get("task_id"), str) and row["task_id"] in rows:
+                        target = rows[row["task_id"]]
+                        target.update({key: row[key] for key in ("requested_resources", "allocation", "queue_seconds",
+                                                                "elapsed_seconds", "progress") if key in row})
+                        if row["task_id"] not in recorded_tasks:
+                            # Legacy indexes can contain terminal states not
+                            # written separately into their old journal.
+                            if isinstance(row.get("state"), str) and row["state"] in TERMINAL_TASK_STATES:
+                                target["state"] = row["state"]
+                            if type(row.get("job_id")) is int:
+                                target["job_id"] = row["job_id"]
+                            if isinstance(row.get("executor_name"), str):
+                                target["executor_name"] = row["executor_name"]
+                            if type(row.get("exit_code")) is int:
+                                target["exit_code"] = row["exit_code"]
+                            if isinstance(row.get("error"), str):
+                                target["error"] = row["error"]
+            for task_id in final.get("unsubmitted_task_ids", []):
+                if task_id in rows and rows[task_id]["state"] not in TERMINAL_TASK_STATES:
+                    rows[task_id]["state"] = "CANCELLED" if final.get("cancelled") else "FAILED"
+            # Old final rows can be incomplete; keep such tasks UNKNOWN.
+            legacy_unreleased = [task_id for task_id in task_ids if task_id not in released and rows[task_id]["job_id"] is not None]
+            released.update(task_ids)
+        else:
+            legacy_unreleased = []
+        for task_id, row in rows.items():
+            if task_id not in released or row["state"] not in TERMINAL_TASK_STATES:
+                row["state"] = "UNKNOWN"
+                row["error"] = row["error"] or "task outcome is not confirmed by the retained controller records"
+            node = row.get("executor_name")
+            job_id = row.get("job_id")
+            if isinstance(node, str) and node and type(job_id) is int:
+                try:
+                    candidate = report_dir / path_component(node) / str(job_id)
+                    row["result_dir"] = str(candidate) if candidate.is_dir() else None
+                except ValueError:
+                    row["result_dir"] = None
+            else:
+                row["result_dir"] = None
+        return {
+            "workflow_id": workflow_id, "user": owner, "source": "compute",
+            "report_dir": str(report_dir), "finished_at": final.get("finished_at") if final else None,
+            "success": final["success"] if final else None, "finished": final is not None,
+            "task_list": list(rows.values()),
+            "unreleased_task_ids": [task_id for task_id in task_ids if task_id not in released],
+            "legacy_unverified_task_ids": legacy_unreleased,
+        }
 
     def register_workflow(
         self, *, source: str, submitter: str, context: WorkflowContext,
         tasks: list[dict], adapter: WorkflowAdapter, waiting_limit: int | None = None,
+        task_limit: int | None = None,
         result_dir: Path | None = None,
     ) -> Workflow:
         """Reserve the ID and persist the complete admitted batch before publishing it."""
         if source == "compute":
             if waiting_limit is None or len(self.waiting_by_submitter.get(submitter, ())) + len(tasks) > waiting_limit:
                 raise ValueError("submitter waiting task limit exceeded")
+            if task_limit is not None and (type(task_limit) is not int or task_limit < 0
+                                           or self.user_task_count(submitter) + len(tasks) > task_limit):
+                raise ValueError("submitter total task limit exceeded")
             tasks = [dict(task, task_id=f"task-{i}") for i, task in enumerate(tasks)]
         prefix = path_component(context.id_prefix)
         result_root = self.config.workflow_result_root
@@ -851,6 +1140,27 @@ class Scheduler:
             if not waiting:
                 del self.waiting_by_submitter[workflow.submitter]
 
+    def release_task_quota(self, workflow: Workflow, task_id: str) -> None:
+        """Release only after durable confirmation of this task's cleanup."""
+        record = workflow.compute_tasks.get(task_id)
+        if record is None or record.quota_released or workflow.journal_failed:
+            return
+        try:
+            self.append_event(workflow, "task_released", task_id=task_id)
+        except OSError as exc:
+            workflow.journal_failed = True
+            workflow.add_error("infrastructure", f"cannot record task cleanup: {exc}")
+            return  # Keep the quota reserved if durable confirmation failed.
+        record.quota_released = True
+
+    def release_job_quota(self, workflow: Workflow, job: SlurmJob) -> None:
+        if (job.finished and job.allocation_released and job.conclusion in TERMINAL_TASK_STATES
+                and (not job.dispatched_to_executor or job.execution_exit_code is not None)
+                and (not job.exclusive
+                     or (job.slurm_job_id not in self.exclusive_node_owners.values()
+                         and (not job.dispatched_to_executor or workflow.exclusive_cleanup_confirmed)))):
+            self.release_task_quota(workflow, job.task["task_id"])
+
     async def fail_unsubmitted_tasks(self, workflow: Workflow, tasks: list[dict], reason: str) -> None:
         ids = [task["task_id"] for task in tasks if workflow.compute_tasks[task["task_id"]].state != "CANCELLED"]
         if not ids:
@@ -863,6 +1173,8 @@ class Scheduler:
         if not workflow.journal_failed:
             try:
                 self.append_event(workflow, "tasks_failed", task_ids=ids, state="FAILED", error=reason)
+                for task_id in ids:
+                    self.release_task_quota(workflow, task_id)
             except OSError as exc:
                 workflow.journal_failed = True
                 await workflow.adapter.infrastructure_failure(workflow, f"could not record task failure: {exc}")
@@ -882,12 +1194,20 @@ class Scheduler:
                 elif record.cancel_requested:
                     state = "CANCELLING"
             status = {"task_id": task_id, "job_id": None, "state": state, "executor_name": "",
-                      "exit_code": None, "error": record.error, "result_dir": None}
+                      "exit_code": None, "error": record.error, "result_dir": None,
+                      "requested_resources": {key: task["resources"][key]
+                                              for task in workflow.tasks if task["task_id"] == task_id
+                                              for key in ("cpus", "memory", "gpus", "minutes", "exclusive")
+                                              if key in task["resources"]},
+                      "allocation": {}, "queue_seconds": None, "elapsed_seconds": None, "progress": {}}
         else:
             job = self.slurm_jobs_by_id[record.job_id]
             status = job.snapshot()
             status["result_dir"] = (str(workflow.workflow_result_dir / status["executor_name"] / str(record.job_id))
                                     if job.dispatched_to_executor else None)
+            if (status["result_dir"] is not None and workflow.workflow_phase == "FINISHED"
+                    and not Path(status["result_dir"]).is_dir()):
+                status["result_dir"] = None
         waiting = self.waiting_by_submitter.get(workflow.submitter, ())
         return {**status, "workflow_id": workflow.workflow_id,
                 "waiting": (workflow.workflow_id, task_id) in waiting, "submitter_waiting": len(waiting)}
@@ -897,6 +1217,21 @@ class Scheduler:
         self.append_event(workflow, "task_state", task_id=task_id, state="CANCELLED", job_id=None, exit_code=None)
         record.state = "CANCELLED"
         self.release_waiting_slot(workflow, task_id)
+        self.release_task_quota(workflow, task_id)
+
+    def cancel_unsubmitted_with_workflow(self, workflow, task_id):
+        # Infrastructure cancellation should still stop in-memory work if
+        # the journal has become unavailable. Never free its durable quota.
+        try:
+            if workflow.journal_failed:
+                raise OSError("workflow journal is unavailable")
+            self.cancel_before_submission(workflow, task_id)
+        except OSError as exc:
+            if not workflow.journal_failed:
+                workflow.add_error("infrastructure", f"cannot record task cancellation: {exc}")
+            workflow.journal_failed = True
+            workflow.compute_tasks[task_id].state = "CANCELLED"
+            self.release_waiting_slot(workflow, task_id)
 
     async def cancel_compute_task(self, workflow, task_id):
         record = workflow.compute_tasks[task_id]
@@ -940,6 +1275,7 @@ class Scheduler:
         job.finished = True
         job.conclusion = job.conclusion or "CANCELLED"
         await self.record_task_state(workflow, job, job.conclusion)
+        self.release_job_quota(workflow, job)
         await self.log_job(workflow, job, f"{job.task['task_id']}: {job.conclusion.lower()}")
         await self.request_workflow_reports(workflow)
 
@@ -981,13 +1317,14 @@ class Scheduler:
     async def record_task_state(self, workflow: Workflow, job: SlurmJob, state: str) -> bool:
         if workflow.journal_failed:
             return False
-        transition = (state, job.execution_exit_code)
+        transition = (state, job.execution_exit_code, job.error)
         if job.recorded_state == transition:
             return True
         try:
+            details = {"error": job.error} if workflow.source == "compute" else {}
             self.append_event(workflow, "task_state", task_id=job.task["task_id"], job_id=job.slurm_job_id,
                               state=state, executor_name=(job.slurm_allocation or {}).get("executor_name"),
-                              exit_code=job.execution_exit_code)
+                              exit_code=job.execution_exit_code, **details)
         except OSError as exc:
             workflow.journal_failed = True
             reason = f"could not record Job {job.slurm_job_id} ({state}): {exc}"
@@ -1103,11 +1440,16 @@ class Scheduler:
             return
         job.exclusive_deadline_expired = True
         reason = f"exclusive Job {job.slurm_job_id} cleanup deadline exceeded on {node}; node remains isolated"
-        if workflow.cancelled:
+        if workflow.cancelled and workflow.source != "compute":
             # Preserve the cleanup failure even if the soft timeout or an
             # earlier Slurm termination had already cancelled the workflow.
             workflow.add_error("infrastructure", reason)
-        job.conclusion = "INFRA_ERROR"
+        if workflow.source == "compute":
+            if job.execution_exit_code is None:
+                job.state_unknown = True
+            workflow.add_error("infrastructure", reason)
+        else:
+            job.conclusion = "INFRA_ERROR"
         # Do not wait for a remote process's EOF or any stalled SSH transfer.
         # Mark the workflow failed ourselves; the durable node owner remains
         # until a human verifies the lost scope has stopped.
@@ -1185,8 +1527,9 @@ class Scheduler:
             if workflow.source == "compute" and workflow.cancelled:
                 submitted = {self.slurm_jobs_by_id[j].task["task_id"] for j in workflow.slurm_job_ids}
                 for task in workflow.tasks:
-                    if task["task_id"] not in submitted and workflow.compute_tasks[task["task_id"]].state != "RECONCILING":
-                        self.release_waiting_slot(workflow, task["task_id"])
+                    task_id = task["task_id"]
+                    if task_id not in submitted and workflow.compute_tasks[task_id].state not in {"RECONCILING", "FAILED", "CANCELLED"}:
+                        self.cancel_unsubmitted_with_workflow(workflow, task_id)
             workflow.submission_complete = True
             await self.request_workflow_reports(workflow)
 
@@ -1411,11 +1754,18 @@ class Scheduler:
 
     async def poll_slurm_allocations(self) -> None:
         await self.reconcile_submissions()
+        await self.verify_legacy_allocations()
         # A failed scancel must not reopen an exclusive device. Retry a
         # confirmed cleanup (including pre-dispatch cancellation) until the
         # reservation release can be established.
         for job in tuple(self.slurm_jobs_by_id.values()):
             workflow = self.workflows_by_id[job.workflow_id]
+            if workflow.source == "compute" and job.finished and job.release_pending and not job.exclusive:
+                if await self.release_confirmed_allocation(workflow, job):
+                    job.release_pending = False
+                    self.release_job_quota(workflow, job)
+                    self.maybe_finalize_workflow(workflow)
+                continue
             if job.cancel_requested and not job.finished:
                 await self.advance_task_cancellation(workflow, job)
                 continue
@@ -1430,8 +1780,14 @@ class Scheduler:
             elif job.finished and not job.dispatched_to_executor:
                 if await self.release_confirmed_allocation(workflow, job):
                     self.forget_undispatched_exclusive_owner(job)
+                    self.release_job_quota(workflow, job)
+                    self.maybe_finalize_workflow(workflow)
 
         def pollable(job):
+            if job.finished and self.workflows_by_id[job.workflow_id].source == "compute" and not job.exclusive:
+                # Finished compute jobs awaiting release are handled above
+                # with the confirmation protocol, never the legacy scancel-only path.
+                return False
             if job.cancel_requested:
                 return False
             if (job.dispatched_to_executor and not job.finished and job.slurm_allocation["executor_name"]
@@ -1463,6 +1819,12 @@ class Scheduler:
                 workflow = self.workflows_by_id[workflow_id]
                 if workflow.source == "ci":
                     await workflow.adapter.infrastructure_failure(workflow, f"Slurm query failed: {exc}")
+                else:
+                    for job_id in workflow.slurm_job_ids:
+                        job = self.slurm_jobs_by_id[job_id]
+                        if job_id in pending and not job.finished and not job.dispatched_to_executor:
+                            job.state_unknown = True
+                            await self.record_task_state(workflow, job, "UNKNOWN")
             return
         for job_id in pending:
             job = self.slurm_jobs_by_id[job_id]
@@ -1472,6 +1834,9 @@ class Scheduler:
                 continue
             workflow = self.workflows_by_id[job.workflow_id]
             state = states.get(job_id)
+            if workflow.source == "compute" and state in ACTIVE_SLURM_STATES and job.state_unknown:
+                job.state_unknown = False
+                await self.record_task_state(workflow, job, job.snapshot()["state"])
             if job.release_pending:
                 if state is None or state in TERMINAL_SLURM_STATES:
                     job.allocation_released = True
@@ -1483,6 +1848,39 @@ class Scheduler:
             # Check running allocations as well as pending ones: a timeout
             # or external release must also stop the real executor process.
             if state not in ACTIVE_SLURM_STATES:
+                if workflow.source == "compute":
+                    # Slurm transitional states and unconfirmed worker
+                    # outcomes must not be mistaken for completed execution.
+                    if state is not None and state not in TERMINAL_SLURM_STATES:
+                        job.state_unknown = True
+                        await self.record_task_state(workflow, job, "UNKNOWN")
+                        continue
+                    job.allocation_released = True
+                    self.release_waiting_slot(workflow, job.task["task_id"])
+                    if job.execution_exit_code is None:
+                        job.error = f"Slurm Job {job_id} ended: {state or 'not in queue'}"
+                        job.conclusion = "TIMEOUT" if state in {"TIMEOUT", "DEADLINE"} else "INFRA_ERROR"
+                    job.state_unknown = False
+                    if job.dispatched_to_executor and job.execution_exit_code is None:
+                        # Request a stop, retaining the quota until its
+                        # exact worker confirms the actual process exit.
+                        job.cancel_requested = True
+                        await self.record_task_state(workflow, job, "CANCELLING")
+                        await self.advance_task_cancellation(workflow, job)
+                    elif not job.dispatched_to_executor:
+                        job.finished = True
+                        if job.exclusive:
+                            self.forget_undispatched_exclusive_owner(job)
+                        workflow.add_error("task", job.error, task_id=job.task["task_id"], state=job.conclusion)
+                        await self.record_task_state(workflow, job, job.conclusion)
+                        self.release_job_quota(workflow, job)
+                        await self.log_job(workflow, job, job.error)
+                        await self.request_workflow_reports(workflow)
+                    elif job.exclusive:
+                        # Report collection may still hold an exclusive
+                        # gate even after a successful computation.
+                        self.arm_exclusive_deadline(job, EXCLUSIVE_CLEANUP_GRACE_MINUTES * 60)
+                    continue
                 if not job.exclusive or state is None or state in TERMINAL_SLURM_STATES:
                     job.allocation_released = True
                     self.release_waiting_slot(workflow, job.task["task_id"])
@@ -1528,6 +1926,9 @@ class Scheduler:
         node = allocation["executor_name"]
         if node not in self.config.executor_names:
             raise ValueError(f"no executor configured for {node}")
+        if workflow.source == "compute" and "_allowed_nodes" in job.task["resources"]:
+            if allocation.get("_compute_authorized") is not True or node not in job.task["resources"]["_allowed_nodes"]:
+                raise ValueError("Slurm allocation is not verified for compute authorization")
         if node in self.stale_exclusive_nodes:
             raise RuntimeError(f"unconfirmed exclusive owner for {node}: {self.exclusive_owner_path(node)}")
         owner = self.exclusive_node_owners.get(node)
@@ -1648,15 +2049,18 @@ class Scheduler:
             node_jobs = [self.slurm_jobs_by_id[i] for i in workflow.slurm_job_ids
                          if self.slurm_jobs_by_id[i].dispatched_to_executor and
                          self.slurm_jobs_by_id[i].slurm_allocation["executor_name"] == executor_name]
-            if workflow.source == "compute" and not workflow.exclusive and any(j.cancel_requested for j in node_jobs):
+            if workflow.source == "compute":
                 # A missing channel cannot confirm a stop. Receipts and the
                 # final archive can still travel on independent SSH transfers.
                 workflow.offline_report_nodes.add(executor_name)
                 for job in node_jobs:
                     if not job.finished and job.execution_exit_code is None:
+                        if not job.cancel_requested:
+                            job.state_unknown = True
+                            await self.record_task_state(workflow, job, "UNKNOWN")
                         self.schedule_outcome_probe(workflow, job, executor_name)
-                if workflow.workflow_phase == "COLLECTING_REPORTS":
-                    self.start_background(self.recover_node_report(workflow, executor_name))
+                if workflow.workflow_phase == "COLLECTING_REPORTS" and not workflow.exclusive_cleanup_confirmed:
+                    self.start_compute_report_recovery(workflow, executor_name)
                 continue
             workflow.received_report_executor_names.add(executor_name)
             workflow.report_states[executor_name] = "FAILED"
@@ -1790,7 +2194,10 @@ class Scheduler:
                 if message.get("error") is not None and not isinstance(message["error"], str):
                     raise ValueError("invalid exclusive workflow report error")
                 workflow.exclusive_report_started = True
-            self.start_executor_transfer(executor_name, self.receive_executor_report(workflow, executor_name, message.get("error")))
+            if workflow.source == "compute":
+                self.start_compute_report_recovery(workflow, executor_name, ready=True, error=message.get("error"))
+            else:
+                self.start_executor_transfer(executor_name, self.receive_executor_report(workflow, executor_name, message.get("error")))
         elif message["type"] == "workflow_cleanup_done":
             workflow = self.assigned_workflow(executor_name, message["workflow_id"], "COLLECTING_REPORTS")
             if not workflow.exclusive or not workflow.exclusive_report_received or workflow.exclusive_cleanup_confirmed:
@@ -1867,6 +2274,9 @@ class Scheduler:
 
     async def receive_executor_report(self, workflow: Workflow, executor_name: str,
                                       collection_error: str | None = None) -> None:
+        if workflow.source == "compute":
+            await self.collect_compute_report(workflow, executor_name, ready=True, error=collection_error)
+            return
         writer = self.executor_channels_by_name.get(executor_name)
         error = collection_error
         if error is None:
@@ -1911,7 +2321,84 @@ class Scheduler:
             stage = "collection" if collection_error is not None else "transfer"
             await workflow.adapter.infrastructure_failure(workflow, f"{executor_name} report {stage} failed: {error}")
 
+    def start_compute_report_recovery(self, workflow: Workflow, node: str, *, ready=False, error=None):
+        if node in workflow.received_report_executor_names or node in workflow.report_transfers_in_flight:
+            return
+        workflow.report_transfers_in_flight.add(node)
+        self.start_executor_transfer(node, self.collect_compute_report(workflow, node, ready=ready, error=error))
+
+    async def collect_compute_report(self, workflow: Workflow, node: str, *, ready=False, error=None):
+        """Retry collection/transfer locally; never submit another Task."""
+        writer = self.executor_channels_by_name.get(node) if ready else None
+        tasks = [(job.task["task_id"], job.slurm_job_id) for i in workflow.slurm_job_ids
+                 if (job := self.slurm_jobs_by_id[i]).dispatched_to_executor
+                 and job.slurm_allocation["executor_name"] == node]
+        from_receipts = not ready or error is not None
+        try:
+            for attempt in range(self.config.report_retry_attempts):
+                if attempt:
+                    await self.log_report(workflow, node, "RETRYING")
+                    await asyncio.sleep(self.config.report_retry_interval)
+                # A report_ready containing an error is the initial failed
+                # collection attempt. Retry via exact completion receipts,
+                # which locate both original and already moved result files.
+                if attempt == 0 and error is not None:
+                    continue
+                try:
+                    with tempfile.TemporaryFile() as request, tempfile.TemporaryFile() as archive:
+                        args = ("send-report", workflow.workflow_id)
+                        if from_receipts:
+                            request.write(json.dumps(tasks).encode("utf-8"))
+                            request.seek(0)
+                            await self.transfer_ssh(node, *args, "--from-receipts", stdin=request, stdout=archive)
+                        else:
+                            await self.transfer_ssh(node, *args, stdout=archive)
+                        await asyncio.to_thread(extract_executor_report, archive, workflow.workflow_result_dir / node,
+                                                {job_id for _, job_id in tasks})
+                    error = None
+                    break
+                except (OSError, ValueError, RuntimeError, tarfile.TarError) as exc:
+                    error = str(exc)
+                    if self.executor_channels_by_name.get(node) is not writer:
+                        from_receipts = True
+            if workflow.exclusive:
+                workflow.exclusive_report_received = True
+                workflow.exclusive_report_error = error
+            if writer is not None and self.executor_channels_by_name.get(node) is writer:
+                try:
+                    await send_message(writer, {"type": "report_received", "workflow_id": workflow.workflow_id,
+                                                "error": error})
+                except (OSError, RuntimeError):
+                    # Verified local files are retained if the remote
+                    # cleanup acknowledgement is lost; do not re-transfer
+                    # a report whose source may already have been deleted.
+                    writer.close()
+            if workflow.exclusive:
+                if self.executor_channels_by_name.get(node) is not writer or writer is None:
+                    # A verified report and a verified executor gate are
+                    # different facts. Record the report, but keep the quota
+                    # and node isolated until cleanup is confirmed.
+                    await self.log_report(workflow, node, "COLLECTED" if error is None else "FAILED")
+                    if error is not None:
+                        workflow.add_error("report", f"{node} report recovery failed: {error}", executor=node)
+                    if workflow.exclusive_cleanup_confirmed:
+                        job = self.slurm_jobs_by_id[workflow.slurm_job_ids[0]]
+                        await self.complete_exclusive_cleanup(workflow, job)
+                return  # existing exclusive cleanup acknowledgement owns finalization
+            if error is None:
+                await self.register_executor_report(workflow.workflow_id, node)
+            else:
+                workflow.add_error("report", f"{node} report recovery failed: {error}", executor=node)
+                workflow.received_report_executor_names.add(node)
+                await self.log_report(workflow, node, "FAILED")
+                self.maybe_finalize_workflow(workflow)
+        finally:
+            workflow.report_transfers_in_flight.discard(node)
+
     async def recover_node_report(self, workflow, node):
+        if workflow.source == "compute":
+            await self.collect_compute_report(workflow, node)
+            return
         tasks = [(job.task["task_id"], job.slurm_job_id) for i in workflow.slurm_job_ids
                  if (job := self.slurm_jobs_by_id[i]).dispatched_to_executor and job.slurm_allocation["executor_name"] == node]
         try:
@@ -1951,26 +2438,37 @@ class Scheduler:
             return
         workflow = self.workflows_by_id[job.workflow_id]
         job.execution_exit_code = execution_exit_code
+        job.state_unknown = False
         if not job.conclusion:
             job.conclusion = (
                 "INFRA_ERROR" if failure_kind == "infrastructure"
+                else "TIMEOUT" if workflow.source == "compute" and failure_kind == "timeout"
                 else "CANCELLED" if job.cancel_requested and cancelled
                 else "PASSED" if execution_exit_code == 0
                 else "CANCELLED" if workflow.cancelled
                 else "FAILED"
             )
+        if execution_exit_code and job.error is None and job.conclusion != "CANCELLED":
+            job.error = f"{job.task['task_id']} exited with {execution_exit_code}"
         # The executor has confirmed the actual child process exited; only
         # now release the allocation, irrespective of its Slurm job state.
         if job.cancel_requested:
+            if workflow.source == "compute" and job.conclusion not in {"PASSED", "CANCELLED"}:
+                workflow.add_error("task", job.error or f"{job.task['task_id']} {job.conclusion.lower()}",
+                                   task_id=job.task["task_id"], state=job.conclusion)
             await self.advance_task_cancellation(workflow, job)
             return
         if not job.exclusive:
-            await self.release_slurm_job(workflow, job)
+            if workflow.source == "compute":
+                job.release_pending = not await self.release_confirmed_allocation(workflow, job)
+            else:
+                await self.release_slurm_job(workflow, job)
         job.finished = True
         if execution_exit_code:
             workflow.add_error("task", f"{job.task['task_id']} exited with {execution_exit_code}",
                                task_id=job.task["task_id"], state=job.conclusion)
         await self.record_task_state(workflow, job, job.conclusion)
+        self.release_job_quota(workflow, job)
         await self.log_job(workflow, job, f"{job.task['task_id']}: exit {execution_exit_code}")
         await self.request_workflow_reports(workflow)
 
@@ -2067,11 +2565,13 @@ class Scheduler:
             # Open controller dispatch only after the executor release was
             # sent. Subsequent task messages on the same channel follow it.
             self.exclusive_node_owners.pop(node)
+            self.release_job_quota(workflow, job)
             if job.exclusive_channel_lost:
                 # The executor already confirmed cleanup before disconnecting.
                 # No new executor acknowledgement is needed for the old gate.
-                self.maybe_finalize_workflow(workflow)
-                return
+                if workflow.source != "compute":
+                    self.maybe_finalize_workflow(workflow)
+                    return
             error = workflow.exclusive_report_error
             cleanup_error = workflow.exclusive_cleanup_error
             if error is None and cleanup_error is None:
@@ -2080,7 +2580,7 @@ class Scheduler:
                 workflow.received_report_executor_names.add(node)
                 await self.log_report(workflow, node, "FAILED")
                 details = "; ".join(value for value in (error, cleanup_error) if value is not None)
-                if workflow.cancelled:
+                if workflow.cancelled or workflow.source == "compute":
                     # A prior timeout/cancellation must not hide failure of
                     # the executor's report or cleanup.
                     workflow.add_error("report", f"{node}: {details}")
@@ -2099,10 +2599,14 @@ class Scheduler:
                 if await self.release_confirmed_allocation(workflow, job):
                     self.forget_undispatched_exclusive_owner(job)
             else:
-                await self.release_slurm_job(workflow, job)
+                if workflow.source == "compute":
+                    job.release_pending = not await self.release_confirmed_allocation(workflow, job)
+                else:
+                    await self.release_slurm_job(workflow, job)
             job.finished = True
             job.conclusion = "CANCELLED"
             await self.record_task_state(workflow, job, job.conclusion)
+            self.release_job_quota(workflow, job)
             await self.log_job(workflow, job, f"{job.task['task_id']}: cancelled before dispatch")
 
     async def cancel_workflow(self, workflow: Workflow, reason: str, *, kind="infrastructure") -> None:
@@ -2115,7 +2619,11 @@ class Scheduler:
             if workflow.workflow_phase in {"QUEUED", "UPLOADING"}:
                 workflow.submission_complete = True
                 for task in workflow.tasks:
-                    self.release_waiting_slot(workflow, task["task_id"])
+                    task_id = task["task_id"]
+                    if workflow.source == "compute" and workflow.compute_tasks[task_id].state not in TERMINAL_TASK_STATES:
+                        self.cancel_unsubmitted_with_workflow(workflow, task_id)
+                    else:
+                        self.release_waiting_slot(workflow, task_id)
             active_nodes = set()
             for job_id in workflow.slurm_job_ids:
                 job = self.slurm_jobs_by_id[job_id]
@@ -2147,7 +2655,9 @@ class Scheduler:
                        nodes=sorted(workflow.participating_executor_names))
         for node in workflow.participating_executor_names - workflow.received_report_executor_names:
             writer = self.executor_channels_by_name.get(node)
-            if node in workflow.offline_report_nodes:
+            if workflow.source == "compute" and (node in workflow.offline_report_nodes or writer is None):
+                self.start_compute_report_recovery(workflow, node)
+            elif node in workflow.offline_report_nodes:
                 self.start_background(self.recover_node_report(workflow, node))
             elif writer is None:
                 workflow.add_error("report", f"no report channel for {node}")
@@ -2158,6 +2668,9 @@ class Scheduler:
                     await send_message(writer, {"type": "finish", "workflow_id": workflow.workflow_id})
                 except OSError:
                     writer.close()
+                    if workflow.source == "compute":
+                        workflow.offline_report_nodes.add(node)
+                        self.start_compute_report_recovery(workflow, node)
         self.maybe_finalize_workflow(workflow)
 
     async def register_executor_report(self, workflow_id: str, executor_name: str) -> None:
@@ -2177,6 +2690,8 @@ class Scheduler:
             and workflow.participating_executor_names <= workflow.received_report_executor_names
             and all(not self.slurm_jobs_by_id[i].cancel_requested or self.slurm_jobs_by_id[i].allocation_released
                     for i in workflow.slurm_job_ids)
+            and (workflow.source != "compute" or workflow.journal_failed
+                 or all(record.quota_released for record in workflow.compute_tasks.values()))
         ):
             workflow.finalizing = True
             self.start_background(self.finalize_workflow(workflow))
@@ -2186,11 +2701,12 @@ class Scheduler:
         for job_id in workflow.slurm_job_ids:
             job = self.slurm_jobs_by_id[job_id]
             node = job.slurm_allocation["executor_name"] if job.dispatched_to_executor else ""
+            result = workflow.workflow_result_dir / node / str(job_id)
             entry = {
                 **job.snapshot(),
                 "executor_name": node,
-                "result_dir": (str(workflow.workflow_result_dir / node / str(job_id))
-                               if node or workflow.source != "compute" else None),
+                "result_dir": (str(result)
+                               if workflow.source != "compute" or (node and result.is_dir()) else None),
             }
             index.append(entry)
         return index
@@ -2212,13 +2728,16 @@ class Scheduler:
             not workflow.cancelled and not workflow.errors
             and len(workflow.slurm_job_ids) == len(workflow.tasks)
             and all(self.slurm_jobs_by_id[job_id].execution_exit_code == 0 for job_id in workflow.slurm_job_ids)
+            and (workflow.source != "compute"
+                 or all(self.slurm_jobs_by_id[job_id].conclusion == "PASSED" for job_id in workflow.slurm_job_ids))
         )
         if not workflow.journal_failed:
             submitted = {self.slurm_jobs_by_id[job_id].task["task_id"] for job_id in workflow.slurm_job_ids}
             try:
+                details = {"finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds")} if workflow.source == "compute" else {}
                 self.append_event(workflow, "finished", success=success, cancelled=workflow.cancelled,
                                   unsubmitted_task_ids=[task["task_id"] for task in workflow.tasks
-                                                        if task["task_id"] not in submitted])
+                                                        if task["task_id"] not in submitted], **details)
             except OSError as exc:
                 workflow.journal_failed = True
                 workflow.add_error("infrastructure", f"could not record workflow completion: {exc}")
@@ -2264,6 +2783,7 @@ class Scheduler:
 
     def remove_expired_workflow_results(self) -> None:
         cutoff = time.time() - 10 * 24 * 3600
+        retained = set(self.recovered_workflows) | {workflow_id for workflow_id, _ in self.legacy_unverified_tasks.copy()}
         for path in self.config.workflow_result_root.iterdir():
             if (
                 not re.match(r"^\d{8}-\d{6}-", path.name)
@@ -2272,7 +2792,8 @@ class Scheduler:
             ):
                 continue
             workflow = self.workflows_by_id.get(path.name)
-            if workflow is None or workflow.workflow_phase == "FINISHED":
+            if (path.name not in retained
+                    and (workflow is None or workflow.workflow_phase == "FINISHED")):
                 shutil.rmtree(path)
 
     async def initialize(self) -> None:
@@ -2286,6 +2807,7 @@ class Scheduler:
             key_dir.mkdir(mode=0o700, exist_ok=True)
             key_dir.chmod(0o700)
         self.initialize_exclusive_owners()
+        await self.verify_legacy_allocations()
         await self.initialize_gpu_occupancy()
         await self.initialize_device_admission()
 

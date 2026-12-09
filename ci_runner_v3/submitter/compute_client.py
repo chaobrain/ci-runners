@@ -54,21 +54,28 @@ def pack_source(source: dict, stream) -> dict:
     return {"size": size, "sha256": digest}
 
 
-def client_settings(config):
+def read_token():
     token_file = os.environ.get("COMPUTE_SUBMITTER_TOKEN_FILE")
     if not token_file:
         raise ValueError("set COMPUTE_SUBMITTER_TOKEN_FILE to the personal credential file")
     token = Path(token_file).read_text(encoding="utf-8").strip()
     if not token:
         raise ValueError("empty compute credential")
+    return token
+
+
+def client_settings(config):
+    token = read_token()
     with config.open("rb") as settings:
         path = socket_path(tomllib.load(settings), config)
     return token, path
 
 
-def control(config, action, workflow_id, task_id=None):
+def control(config, action, workflow_id=None, task_id=None):
     token, path = client_settings(config)
-    request = {"type": action, "token": token, "workflow_id": workflow_id}
+    request = {"type": action, "token": token}
+    if workflow_id is not None:
+        request["workflow_id"] = workflow_id
     if task_id is not None:
         request["task_id"] = task_id
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
@@ -77,6 +84,9 @@ def control(config, action, workflow_id, task_id=None):
         with connection.makefile("rb") as responses:
             for line in responses:
                 message = json.loads(line)
+                if action == "status" and message.get("type") == "status":
+                    print(json.dumps(message, ensure_ascii=False))
+                    return 0 if message.get("success") is True else 1
                 if "error" in message and message.get("type") != "task":
                     raise ValueError(message["error"])
                 if action != "attach":
@@ -135,11 +145,18 @@ def main() -> int:
         command.add_argument("workflow_id")
         if name != "attach":
             command.add_argument("task_id")
+    commands.add_parser("query-workflow", aliases=["query_workflow"]).add_argument("workflow_id", nargs="?")
+    commands.add_parser("query-queue", aliases=["query_queue"]).add_argument("workflow_id")
+    commands.add_parser("user-status", aliases=["query_user_status"])
+    commands.add_parser("history", aliases=["query_history"]).add_argument("workflow_id", nargs="?")
+    commands.add_parser("status")
     args = parser.parse_args()
     try:
         if args.command != "submit":
-            action = {"query": "query_task", "cancel": "cancel_task", "attach": "attach"}[args.command]
-            return control(args.config, action, args.workflow_id, getattr(args, "task_id", None))
+            action = {"query": "query_task", "cancel": "cancel_task", "attach": "attach",
+                      "query-workflow": "query_workflow", "query-queue": "query_queue",
+                      "user-status": "query_user_status", "history": "query_history"}.get(args.command, args.command)
+            return control(args.config, action, getattr(args, "workflow_id", None), getattr(args, "task_id", None))
         return submit(args.config, json.load(sys.stdin))
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, tarfile.TarError) as exc:
         print(f"compute_submitter: {exc}", file=sys.stderr)

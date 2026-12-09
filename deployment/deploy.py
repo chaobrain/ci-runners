@@ -18,6 +18,9 @@ EXECUTOR = REPO / "ci_runner_v3/executor"
 RUNNER_VERSION = "2.338.2"
 SLURM_VERSION = "26.11.0"
 
+sys.path.insert(0, str(SUBMITTER))
+from permission_client import read_local_compute_config
+
 
 def copy_files(source: Path, target: Path, names: tuple[str, ...]) -> None:
     target.mkdir(parents=True, exist_ok=True)
@@ -31,6 +34,7 @@ def copy_local_config(source: Path, target: Path) -> None:
         return
     with source.open("rb") as stream:
         data = stream.read()
+    read_local_compute_config(data)
     try:
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
@@ -41,6 +45,7 @@ def copy_local_config(source: Path, target: Path) -> None:
 
 def copy_controller_programs(bundle: Path) -> None:
     copy_files(SUBMITTER, bundle, ("submitter.py", "scheduler.py", "compute_submitter.py", "compute_client.py",
+                                  "permission_client.py", "compute_admission.py", "compute_queries.py",
                                   "submission_protocol.py", "test_map_store.py", "workflow_report.py", "ci_slurm_output.py"))
     copy_files(EXECUTOR, bundle, ("ci_pytest_progress.py",))
     shutil.copy2(REPO / "deployment/core.py", bundle / "deploy.py")
@@ -61,7 +66,8 @@ def copy_controller_tools(bundle: Path) -> None:
 
 def prepare_core(bundle: Path, config: Path, vendor: Path, map_only: bool) -> None:
     copy_controller_programs(bundle)
-    copy_files(SUBMITTER, bundle, ("submitter_test.py", "scheduler_test.py", "test_map_store_test.py", "workflow_report_test.py"))
+    copy_files(SUBMITTER, bundle, ("submitter_test.py", "scheduler_test.py", "test_map_store_test.py", "workflow_report_test.py",
+                                  "permission_test_support.py", "permission_client_test.py", "compute_admission_test.py", "compute_queries_test.py"))
     if map_only:
         return
     copy_controller_tools(bundle)

@@ -7,6 +7,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -34,6 +35,158 @@ class WorkflowRegistrationTest(unittest.IsolatedAsyncioTestCase):
             adapter.prepare_source.assert_not_awaited()
             adapter.finalize_reports.assert_awaited_once_with(workflow, [])
             self.assertEqual(adapter.send_event.await_args.args[1]["type"], "result")
+
+
+class ComputeQuotaAndReportsTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.settings = replace(config(Path(temporary.name)), report_retry_interval=0)
+        self.slurm = AsyncMock(spec=Slurm)
+        self.slurm.query_slurm_jobs.return_value = {}
+        self.scheduler = Scheduler(self.settings, self.slurm)
+        self.adapter = AsyncMock(spec=WorkflowAdapter)
+
+    def register(self, count=1, limit=4):
+        return self.scheduler.register_workflow(
+            source="compute", submitter="alice", context=WorkflowContext("test-compute", ""),
+            tasks=[{"resources": {"cpus": 1, "gpus": 0, "memory": "1G", "minutes": 1}}
+                   for _ in range(count)], adapter=self.adapter, waiting_limit=10, task_limit=limit,
+        )
+
+    async def drain(self):
+        while self.scheduler.background_tasks:
+            await asyncio.gather(*tuple(self.scheduler.background_tasks))
+
+    async def test_batch_limit_release_and_restart(self):
+        wf = self.register(2, limit=2)
+        self.scheduler.release_waiting_slot(wf, "task-0")
+        self.assertEqual(self.scheduler.user_task_count("alice"), 2)
+        before = set(self.settings.workflow_result_root.iterdir())
+        with self.assertRaisesRegex(ValueError, "total task limit"):
+            self.register(limit=2)
+        self.assertEqual(set(self.settings.workflow_result_root.iterdir()), before)
+        self.scheduler.cancel_before_submission(wf, "task-0")
+        self.assertEqual(self.scheduler.user_task_count("alice"), 1)
+        recovered = Scheduler(self.settings, self.slurm)
+        self.assertEqual(recovered.user_task_count("alice"), 1)
+        self.assertEqual(recovered.user_task_count("bob"), 0)
+        self.assertEqual(list(recovered.pending_workflow_queue), [])
+        old = recovered.recovered_workflows[wf.workflow_id]
+        self.assertEqual([row["state"] for row in old["task_list"]], ["CANCELLED", "UNKNOWN"])
+        await self.scheduler.fail_upload(wf, "incomplete archive")
+        await self.drain()
+        self.assertEqual(self.scheduler.user_task_count("alice"), 0)
+        reopened = Scheduler(self.settings, self.slurm)
+        history = reopened.load_compute_record(wf.workflow_id, user="alice")
+        self.assertTrue(history["finished"])
+        self.assertFalse(history["success"])
+        self.assertIsNotNone(history["finished_at"])
+        self.assertEqual([row["state"] for row in history["task_list"]], ["CANCELLED", "FAILED"])
+        self.assertIsNone(reopened.load_compute_record(wf.workflow_id, user="bob"))
+        self.assertEqual(reopened.user_task_count("alice"), 0)
+
+    async def test_terminal_worker_waits_for_allocation_release(self):
+        wf = self.register(limit=1)
+        await self.scheduler.bind_submitted_job(wf, wf.tasks[0], 101)
+        job = self.scheduler.slurm_jobs_by_id[101]
+        self.slurm.query_slurm_jobs.return_value = {101: "COMPLETING"}
+        wf.submission_complete = True
+        await self.scheduler.record_executor_job_done(job, 0)
+        self.assertEqual(job.conclusion, "PASSED")
+        self.assertEqual(self.scheduler.user_task_count("alice"), 1)
+        self.assertNotEqual(wf.workflow_phase, "FINISHED")
+        await self.scheduler.poll_slurm_allocations()
+        self.assertEqual(self.scheduler.user_task_count("alice"), 1)
+        self.assertFalse(job.allocation_released)
+        self.assertEqual(self.slurm.release_slurm_job.await_count, 1)
+        self.slurm.query_slurm_jobs.return_value = {}
+        await self.scheduler.poll_slurm_allocations()
+        await self.drain()
+        self.assertEqual(self.scheduler.user_task_count("alice"), 0)
+        self.assertEqual(wf.workflow_phase, "FINISHED")
+
+    async def test_unknown_and_actual_slurm_timeout(self):
+        wf = self.register(limit=1)
+        await self.scheduler.bind_submitted_job(wf, wf.tasks[0], 101)
+        job = self.scheduler.slurm_jobs_by_id[101]
+        wf.submission_complete = True
+        self.slurm.query_slurm_jobs.side_effect = OSError("Slurm unavailable")
+        await self.scheduler.poll_slurm_allocations()
+        self.assertEqual(job.snapshot()["state"], "UNKNOWN")
+        self.assertEqual(self.scheduler.user_task_count("alice"), 1)
+        self.slurm.query_slurm_jobs.side_effect = None
+        self.slurm.query_slurm_jobs.return_value = {101: "TIMEOUT"}
+        await self.scheduler.poll_slurm_allocations()
+        await self.drain()
+        self.assertEqual(job.snapshot()["state"], "TIMEOUT")
+        self.assertIn("TIMEOUT", job.error)
+        self.assertEqual(self.scheduler.user_task_count("alice"), 0)
+
+    async def test_legacy_finished_history_does_not_free_live_allocation(self):
+        wf = self.register()
+        await self.scheduler.bind_submitted_job(wf, wf.tasks[0], 101)
+        wf.submission_complete = True
+        await self.scheduler.record_executor_job_done(self.scheduler.slurm_jobs_by_id[101], 0)
+        await self.drain()
+        path = wf.registration_dir / "scheduler.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        rows[-1].pop("finished_at")
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows if row["event"] != "task_released"))
+        recovered = Scheduler(self.settings, self.slurm)
+        self.assertTrue(recovered.load_compute_record(wf.workflow_id)["finished"])
+        self.assertIsNone(recovered.load_compute_record(wf.workflow_id)["finished_at"])
+        self.slurm.query_slurm_jobs.return_value = {101: "COMPLETING"}
+        await recovered.verify_legacy_allocations()
+        self.assertEqual(recovered.user_task_count("alice"), 1)
+        self.slurm.query_slurm_jobs.return_value = {}
+        await recovered.verify_legacy_allocations()
+        self.assertEqual(recovered.user_task_count("alice"), 0)
+
+    async def report_case(self, fail_always):
+        wf = self.register()
+        await self.scheduler.bind_submitted_job(wf, wf.tasks[0], 101)
+        job = self.scheduler.slurm_jobs_by_id[101]
+        job.dispatched_to_executor = True
+        job.slurm_allocation = {"executor_name": "node-a", "cpu_ids": [0], "gpu_ids": [], "memory": 1024}
+        wf.participating_executor_names.add("node-a")
+        wf.submission_complete = True
+        writer = MemoryWriter()
+        self.scheduler.executor_channels_by_name["node-a"] = writer
+        await self.scheduler.record_executor_job_done(job, 0)
+        calls = []
+
+        async def transfer(node, *args, stdout=None, **kwargs):
+            calls.append((node, args))
+            if fail_always or len(calls) == 1:
+                raise OSError("temporary report transfer failure")
+            with tarfile.open(fileobj=stdout, mode="w") as archive:
+                data = b"done\n"
+                entry = tarfile.TarInfo("101/console.log")
+                entry.size = len(data)
+                archive.addfile(entry, io.BytesIO(data))
+
+        self.scheduler.transfer_ssh = transfer
+        await self.scheduler.handle_executor_message("node-a", {"type": "report_ready", "workflow_id": wf.workflow_id})
+        await self.drain()
+        messages = [call.args[1] for call in self.adapter.send_event.await_args_list]
+        self.assertIn("RETRYING", [message["state"] for message in messages if message.get("event") == "report_state"])
+        self.assertEqual(messages[-1]["type"], "result")
+        self.assertEqual(messages[-1]["success"], not fail_always)
+        self.assertEqual(messages[-1]["job_results"][0]["state"], "PASSED")
+        self.assertEqual(len(calls), 3 if fail_always else 2)
+        self.assertEqual(self.slurm.submit_slurm_external_job.await_count, 0)
+        self.assertEqual(wf.report_states["node-a"], "FAILED" if fail_always else "COLLECTED")
+        if not fail_always:
+            self.assertEqual((wf.workflow_result_dir / "node-a/101/console.log").read_text(), "done\n")
+        else:
+            self.assertIsNone(messages[-1]["job_results"][0]["result_dir"])
+
+    async def test_report_retry_recovers_without_reexecution(self):
+        await self.report_case(False)
+
+    async def test_report_retry_exhaustion_preserves_passed_task(self):
+        await self.report_case(True)
 
 
 class SchedulerIntegrationTest(unittest.IsolatedAsyncioTestCase):

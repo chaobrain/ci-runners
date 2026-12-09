@@ -23,8 +23,12 @@ python3 local_server.py --config "$COMPUTE_SUBMITTER_CONFIG"
 
 ```bash
 python3 compute_submitter.py query  "$workflow_id" "$task_id"
+python3 compute_submitter.py query-workflow
+python3 compute_submitter.py query-queue "$workflow_id"
+python3 compute_submitter.py user-status
+python3 compute_submitter.py history
 python3 compute_submitter.py cancel "$workflow_id" "$task_id"
 python3 compute_submitter.py attach "$workflow_id"
 ```
 
-按 Ctrl+C 可关闭本地服务。源码包已收全的算例由控制器继续执行，重新启动本地服务后可按 Workflow ID 接回新产生的输出。完整日志的位置由控制器在提交回执的 `report_dir` 字段中返回。
+按 Ctrl+C 可关闭本地服务。CLI 收到 `source_received` 后可断开，算例由控制器继续执行，重新启动本地服务后可按 Workflow ID 接回新产生的输出。完整日志的位置由控制器在提交回执的 `report_dir` 字段中返回。个人请求由控制器通过独立权限服务认证；持有管理员 Token 才可调用 `status`。

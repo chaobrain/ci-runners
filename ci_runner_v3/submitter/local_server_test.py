@@ -69,6 +69,20 @@ class LocalServerTest(LocalComputeCase):
             self.assertEqual((query["executor_name"], query["state"]), (name, "PASSED"))
             matrices.append(json.loads((Path(query["result_dir"]) / "matrix_result.json").read_bytes())["result"])
         self.assertEqual(matrices, [[[58, 64], [139, 154]], [[116, 128], [278, 308]]])
+        workflow = json.loads(await self.cli("query-workflow", ack["workflow_id"]))["workflows"][0]
+        self.assertEqual([task["state"] for task in workflow["task_list"]], ["PASSED", "PASSED"])
+        self.assertEqual(json.loads(await self.cli("query-workflow"))["workflows"], [])
+        self.assertEqual(json.loads(await self.cli("query-queue", ack["workflow_id"]))["task_count"], 2)
+        status = json.loads(await self.cli("user-status"))
+        self.assertEqual((status["user"], status["user_task_count"]), ("alice", 0))
+        history = json.loads(await self.cli("history", ack["workflow_id"]))["workflows"][0]
+        self.assertEqual(history["report_dir"], ack["report_dir"])
+        self.assertTrue(history["finished_at"])
+        self.assertTrue(all("finished_at" not in task for task in history["task_list"]))
+        denied = json.loads(await self.cli("status", expected=1))
+        self.assertFalse(denied["success"])
+        self.credential.write_text(self.tokens["admin"] + "\n")
+        self.assertTrue(json.loads(await self.cli("status"))["success"])
 
     async def test_half_close_and_restart_preserve_workflow_and_forward_live_controls(self):
         request, package = self.wire(self.plan(2))
@@ -81,7 +95,7 @@ class LocalServerTest(LocalComputeCase):
         await wait_for(lambda: wf.submission_complete)
         # The write-half is closed. The client can still read new controller events.
         event = json.loads(await asyncio.wait_for(original.readline(), 5))
-        self.assertEqual(event["type"], "log")
+        self.assertEqual(event, {"type": "source_received", "workflow_id": workflow_id})
         self.relay.terminate()
         await asyncio.wait_for(self.relay.wait(), 5)
         self.assertFalse(self.listen.exists())

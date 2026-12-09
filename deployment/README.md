@@ -7,7 +7,7 @@
 要分发独立目录，可先执行 `python3 deployment/deploy.py layout --root <交付目录>`。它从本仓库导出 `server/controller/`、`server/executor/`、`user/local_server/`，并在首次导出时初始化 `user/workspace/` 矩阵示例。各端的安装、配置与启动说明附在对应目录。
 
 - `config/submitter.toml`：控制器根路径、执行器 SSH 连接及默认分区。使用 `templates/submitter.toml.example` 作为起点。
-- `config/compute_submitter.toml` 可选。完整部署安装算例配置模板，首次安装可随附本机的用户令牌摘要、等待名额和结果目录授权。再次部署保留运行目录已有的算例配置。算例的客户端调用和节点解释器要求见 [CI 与算例的两个专用提交器](../docs/ci-runners_v3.md#ci-与算例的两个专用提交器)。
+- `config/compute_submitter.toml` 可选。完整部署安装算例配置模板，首次安装可随附权限服务地址、超时、等待名额及结果目录配置。用户令牌和授权表由独立权限服务管理，不随控制器部署。再次部署保留运行目录已有的算例配置；旧版配置须将 `token_sha256` 手动迁移至权限服务并移除本地摘要。算例的客户端调用和节点解释器要求见 [CI 与算例的两个专用提交器](../docs/ci-runners_v3.md#ci-与算例的两个专用提交器)。
 - `config/inventory.toml`：Slurm 节点及分区资源。使用 `templates/inventory.toml.example` 作为起点。
 - `config/nodes/<node>.toml`：该执行器的本地拓扑、Python 路径及部署根目录。使用 `templates/executor.toml.example` 作为起点。
 - `config/runner.conf`、`config/proxy.toml`：可选控制 Runner 和代理设置，模板位于 `templates/`。已有运行配置不覆盖。

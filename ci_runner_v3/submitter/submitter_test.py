@@ -17,6 +17,8 @@ from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID
 
 from submitter import Submitter, prepare_repository_source, query_resource_status, submit_ci_task_list
+from permission_client import PermissionClient
+from permission_test_support import PermissionFixture, compute_policy
 from scheduler import (
     EXCLUSIVE_CLEANUP_GRACE_MINUTES,
     GENERAL_FEATURE,
@@ -79,9 +81,9 @@ class StatusSlurm:
             ("scontrol", "show", "partitions", "-o"):
                 "PartitionName=cpu State=UP PriorityTier=1\n"
                 "PartitionName=pool3090 State=UP PriorityTier=2 Exclusive=NODE\n",
-            ("squeue", "--noheader", "--states=all", "--format=%i|%P|%T|%N|%r"):
-                "11|pool3090|PENDING||Resources\n12|cpu|RUNNING|working|None\n"
-                "13|cpu|PENDING||private /path/reason\n14|cpu|PENDING||ReqNodeNotAvail, UnavailableNodes:idle\n",
+            ("squeue", "--noheader", "--states=all", "--format=%i|%P|%T|%N|%Q|%r"):
+                "11|pool3090|PENDING||100|Resources\n12|cpu|RUNNING|working|60|None\n"
+                "13|cpu|PENDING||30|private /path/reason\n14|cpu|PENDING||50|ReqNodeNotAvail, UnavailableNodes:idle\n",
         }
 
     async def run(self, *command):
@@ -104,6 +106,12 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
         self.settings.exclusive_owner_root.mkdir(parents=True)
         (self.settings.exclusive_owner_root / "owner.json").write_text("")
         self.slurm = StatusSlurm(self.settings)
+        self.permission = PermissionFixture({"admin-fixture": compute_policy("admin", [], role="admin"),
+                                             "user-fixture": compute_policy("alice", [])})
+        self.addCleanup(self.permission.close)
+        self.permission_client = PermissionClient(self.permission.url)
+        self.token_file = self.root / "credential"
+        self.token_file.write_text("admin-fixture\n")
 
     async def test_resource_snapshot_projects_only_scheduler_fields(self):
         result = await collect_resource_status(self.slurm)
@@ -137,11 +145,12 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
             f"slurm_conf_path = {json.dumps(str(settings.slurm_conf_path))}",
             f"executor_names = {json.dumps(sorted(settings.executor_names))}",
         ]))
-        service = Submitter(Scheduler(settings, self.slurm))
+        service = Submitter(Scheduler(settings, self.slurm), self.permission_client)
         server = await asyncio.start_unix_server(service.handle_submitter_connection,
                                                 path=settings.submitter_socket_path)
         async with server:
             env = {k: v for k, v in os.environ.items() if k not in ("SLURM_CONF", "SLURM_SACK_SOCKET")}
+            env["COMPUTE_SUBMITTER_TOKEN_FILE"] = str(self.token_file)
             process = await asyncio.create_subprocess_exec(sys.executable, str(Path(__file__).with_name("submitter.py")),
                 "--config", str(config_path), "status", env=env,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -151,6 +160,7 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.slurm.calls), 4)
             self.assertFalse(service.scheduler.workflows_by_id)
             self.assertFalse(service.scheduler.slurm_jobs_by_id)
+            self.assertEqual(self.permission.requests, [{"type": "query_status_permission", "token": "admin-fixture"}])
             # Extra request parameters are rejected before any scheduler query.
             reader, writer = await asyncio.open_unix_connection(settings.submitter_socket_path)
             writer.write(b'{"type":"status","command":"unexpected"}\n')
@@ -162,10 +172,10 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.slurm.calls), 4)
 
     async def test_status_error_does_not_return_private_details(self):
-        service = Submitter(Scheduler(self.settings, self.slurm))
+        service = Submitter(Scheduler(self.settings, self.slurm), self.permission_client)
         self.slurm.run = AsyncMock(side_effect=RuntimeError("private /path/details"))
         reader = asyncio.StreamReader()
-        reader.feed_data(b'{"type":"status"}\n')
+        reader.feed_data(b'{"type":"status","token":"admin-fixture"}\n')
         reader.feed_eof()
         writer = Mock()
         writer.drain = AsyncMock()
@@ -174,6 +184,34 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
             await service.handle_submitter_connection(reader, writer)
         reply = json.loads(writer.write.call_args.args[0])
         self.assertEqual(reply, {"type": "status", "success": False, "error": "Slurm resource status unavailable"})
+
+    async def test_status_auth_failure_precedes_every_slurm_query(self):
+        service = Submitter(Scheduler(self.settings, self.slurm), self.permission_client)
+        cases = ({"type": "status"}, {"type": "status", "token": "invalid"},
+                 {"type": "status", "token": "user-fixture"})
+        for request in cases:
+            with self.subTest(request=request):
+                reader = asyncio.StreamReader()
+                reader.feed_data((json.dumps(request) + "\n").encode())
+                reader.feed_eof()
+                writer = Mock()
+                writer.drain = AsyncMock()
+                writer.wait_closed = AsyncMock()
+                await service.handle_submitter_connection(reader, writer)
+                reply = json.loads(writer.write.call_args.args[0])
+                self.assertFalse(reply["success"])
+                self.assertNotIn("snapshot", reply)
+                self.assertEqual(self.slurm.calls, [])
+        self.permission.unavailable = True
+        reader = asyncio.StreamReader()
+        reader.feed_data(b'{"type":"status","token":"admin-fixture"}\n')
+        reader.feed_eof()
+        writer = Mock()
+        writer.drain = AsyncMock()
+        writer.wait_closed = AsyncMock()
+        await service.handle_submitter_connection(reader, writer)
+        self.assertFalse(json.loads(writer.write.call_args.args[0])["success"])
+        self.assertEqual(self.slurm.calls, [])
 
     def test_gpu_usage_parses_typed_devices_ranges_and_overlap(self):
         data = dict(Gres="gpu:first:3(S:0,1),gpu:second:2(S:1)",
@@ -187,7 +225,7 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
                 gpu_resources(dict(data, GresUsed=used), set())
 
     def test_older_service_is_not_silently_accepted(self):
-        with patch("submitter.connect_submitter") as connect:
+        with patch("submitter.connect_submitter") as connect, patch("submitter.read_token", return_value="admin-fixture"):
             connection = connect.return_value.__enter__.return_value
             connection.makefile.return_value = io.BytesIO(b'{"type":"result","success":false}\n')
             with self.assertRaisesRegex(RuntimeError, "does not support resource status"):

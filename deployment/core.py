@@ -15,6 +15,7 @@ from pathlib import Path
 import tomllib
 
 from test_map_store import atomic_write
+from permission_client import read_local_compute_config
 
 BUNDLE = Path(__file__).resolve().parent
 
@@ -131,6 +132,7 @@ def install_client_files(root: Path, source: Path) -> None:
     target = root / "runner" / "submitter"
     (root / "persistent" / "test_maps").mkdir(parents=True, exist_ok=True)
     for name in ("test_map_store.py", "ci_pytest_progress.py", "workflow_report.py", "ci_slurm_output.py",
+                 "permission_client.py", "compute_admission.py", "compute_queries.py",
                  "submission_protocol.py", "compute_client.py", "scheduler.py", "compute_submitter.py", "submitter.py"):
         origin = source / name
         if name == "ci_pytest_progress.py" and not origin.is_file():
@@ -194,6 +196,13 @@ def deploy(root: Path, python: str, port: int, jobs: int, deps_prefix: Path | No
     if os.getuid() == 0:
         raise ValueError("deploy as the ordinary CI runner user, not root")
     root = root.expanduser().resolve()
+    # Migration must be explicit. Never replicate an old credential table in
+    # the source snapshot or initialize a controller that will reject it.
+    compute_config = BUNDLE / "compute_submitter.toml"
+    for config in (compute_config if compute_config.is_file() else root / "source/compute_submitter.toml",
+                   root / "runner/submitter/compute_submitter.toml"):
+        if config.is_file():
+            read_local_compute_config(config.read_bytes())
     root.mkdir(parents=True, exist_ok=True)
     source = copy_bundle(root)
     install_submitter(root, source)

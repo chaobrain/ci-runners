@@ -1,0 +1,181 @@
+"""Controller-side JSON client for the independent permission service."""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+import http.client
+import json
+import math
+import re
+import tomllib
+from urllib.parse import urlsplit
+
+PERMISSION_SERVER_URL = "http://127.0.0.1:8765/compute/permission"
+PERMISSION_SERVER_TIMEOUT = 5.0
+MAX_REQUEST_BYTES = 16 * 1024
+MAX_RESPONSE_BYTES = 64 * 1024
+
+
+def read_local_compute_config(data: bytes) -> dict:
+    """Prevent the runtime or deployment from copying obsolete credentials."""
+    try:
+        settings = tomllib.loads(data.decode("utf-8"))
+    except (ValueError, UnicodeError):
+        raise ValueError("invalid controller compute configuration") from None
+    users = settings.get("users", {})
+    if (set(settings) - {"socket_path", "default_waiting_limit", "permission_server_url", "permission_server_timeout", "users"}
+            or not isinstance(users, dict)
+            or any(not isinstance(policy, dict) or set(policy) - {"waiting_limit", "result_roots", "account"}
+                   for policy in users.values())):
+        raise ValueError("controller compute configuration must not contain credentials; migrate old credentials to the permission server")
+    return settings
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate permission JSON field")
+        result[key] = value
+    return result
+
+
+def _reject_constant(value):
+    raise ValueError("invalid permission JSON constant")
+
+
+def _identifier(value):
+    return (isinstance(value, str) and value not in {".", ".."}
+            and re.fullmatch(r"[A-Za-z0-9_.-]+", value) is not None)
+
+
+def _label(value):
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        return False
+    value.encode("utf-8")
+    return True
+
+
+def _nonnegative_integer(value):
+    return type(value) is int and value >= 0
+
+
+@dataclass(frozen=True)
+class ComputePermission:
+    user: str
+    role: str
+    compute_enabled: bool
+    allowed_pools: tuple[str, ...]
+    allowed_gpu_models: tuple[str, ...]
+    allowed_nodes: tuple[str, ...]
+    gpu_limit: int
+    gpu_model_limits: dict[str, int]
+    task_limit: int
+
+
+class PermissionClient:
+    def __init__(self, url=PERMISSION_SERVER_URL, timeout=PERMISSION_SERVER_TIMEOUT):
+        if not isinstance(url, str):
+            raise ValueError("invalid permission server URL")
+        try:
+            endpoint = urlsplit(url)
+            valid = (endpoint.scheme in {"http", "https"} and endpoint.hostname
+                     and endpoint.username is None and endpoint.password is None
+                     and not endpoint.fragment and not endpoint.query and endpoint.path.startswith("/")
+                     and not any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url))
+            port = endpoint.port
+        except ValueError:
+            raise ValueError("invalid permission server URL") from None
+        if not valid or port == 0:
+            raise ValueError("invalid permission server URL")
+        try:
+            valid_timeout = type(timeout) in (int, float) and math.isfinite(timeout) and timeout > 0
+        except OverflowError:
+            valid_timeout = False
+        if not valid_timeout:
+            raise ValueError("permission server timeout must be positive and finite")
+        self.url = url
+        self.timeout = float(timeout)
+        self._endpoint = endpoint
+
+    def _exchange(self, body: bytes):
+        endpoint = self._endpoint
+        connection_type = http.client.HTTPSConnection if endpoint.scheme == "https" else http.client.HTTPConnection
+        # Direct connection only: never follow redirects or use a proxy from
+        # the controller's environment, either of which could disclose Token.
+        connection = connection_type(endpoint.hostname, endpoint.port, timeout=self.timeout)
+        try:
+            connection.request("POST", endpoint.path, body=body, headers={"Content-Type": "application/json"})
+            response = connection.getresponse()
+            if response.status != 200:
+                raise ValueError("permission service unavailable")
+            data = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(data) > MAX_RESPONSE_BYTES:
+                raise ValueError("permission response too large")
+            return json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object,
+                              parse_constant=_reject_constant)
+        finally:
+            connection.close()
+
+    async def _request(self, operation, token):
+        if not isinstance(token, str) or not token:
+            raise ValueError("invalid_token")
+        try:
+            body = json.dumps({"type": operation, "token": token}, ensure_ascii=False).encode("utf-8")
+        except UnicodeError:
+            raise ValueError("invalid_token") from None
+        if len(body) > MAX_REQUEST_BYTES:
+            raise ValueError("invalid_token")
+        try:
+            async with asyncio.timeout(self.timeout):
+                data = await asyncio.to_thread(self._exchange, body)
+        except (OSError, ValueError, http.client.HTTPException, RecursionError):
+            # Never expose HTTP body, endpoint details, credentials, or raw
+            # JSON parsing errors to a terminal or a persistent journal.
+            raise ValueError("permission service unavailable") from None
+        if not isinstance(data, dict):
+            raise ValueError("invalid permission response")
+        return data
+
+    async def query_compute(self, token) -> ComputePermission:
+        response = await self._request("query_compute_permission", token)
+        if set(response) == {"authenticated", "error"} and response["authenticated"] is False and response["error"] == "invalid_token":
+            raise ValueError("invalid_token")
+        list_fields = ("allowed_pools", "allowed_gpu_models", "allowed_nodes")
+        if set(response) != {"authenticated", "user", "role", "compute_enabled",
+                             *list_fields, "gpu_limit", "gpu_model_limits", "task_limit"}:
+            raise ValueError("invalid permission response")
+        limits = response["gpu_model_limits"]
+        try:
+            valid = (
+                response["authenticated"] is True
+                and _identifier(response["user"])
+                and response["role"] in ("user", "admin")
+                and type(response["compute_enabled"]) is bool
+                and all(isinstance(response[field], list) and all(_label(item) for item in response[field])
+                        for field in list_fields)
+                and _nonnegative_integer(response["gpu_limit"])
+                and _nonnegative_integer(response["task_limit"])
+                and isinstance(limits, dict)
+                and all(_label(key) and _nonnegative_integer(value) for key, value in limits.items())
+            )
+        except UnicodeError:
+            valid = False
+        if not valid:
+            raise ValueError("invalid permission response")
+        return ComputePermission(
+            user=response["user"], role=response["role"], compute_enabled=response["compute_enabled"],
+            allowed_pools=tuple(response["allowed_pools"]),
+            allowed_gpu_models=tuple(response["allowed_gpu_models"]),
+            allowed_nodes=tuple(response["allowed_nodes"]),
+            gpu_limit=response["gpu_limit"], gpu_model_limits=dict(limits), task_limit=response["task_limit"],
+        )
+
+    async def query_status(self, token) -> None:
+        response = await self._request("query_status_permission", token)
+        if set(response) == {"accepted"} and response["accepted"] is True:
+            return
+        if (set(response) == {"accepted", "error"} and response["accepted"] is False
+                and response["error"] in ("invalid_token", "permission_denied")):
+            raise ValueError(response["error"])
+        raise ValueError("invalid permission response")

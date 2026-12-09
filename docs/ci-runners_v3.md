@@ -136,7 +136,7 @@ CLI 的 stdin JSON 外层只包含 `ci_task_list` 和 `ci_workflow_context` 两�
 
 ### CI 与算例的两个专用提交器
 
-使用按角色导出的目录时，CI Runner 直接连接控制器的 CI Socket。算例用户的 `workspace/submit.py` 调用 `user/local_server/compute_submitter.py`，由 `local_server.py` 将请求、包体与返回流转发到控制器的算例 Socket。本地服务和 CLI 读取同一份个人配置，`socket_path` 指向本地监听，`controller_socket_path` 指向用户主机可以连接的控制器端点。任务与权限均由控制器持有。
+使用按角色导出的目录时，CI Runner 直接连接控制器的 CI Socket。算例用户的 `workspace/submit.py` 调用 `user/local_server/compute_submitter.py`，由 `local_server.py` 将请求、包体与返回流转发到控制器的算例 Socket。本地服务和 CLI 读取同一份个人配置，`socket_path` 指向本地监听，`controller_socket_path` 指向用户主机可以连接的控制器端点。任务状态由控制器持有，身份和算力授权由独立权限服务管理。
 
 | 提交约定 | CI 提交器 | 算例提交器 |
 |---|---|---|
@@ -166,7 +166,9 @@ print(hashlib.sha256(token.encode()).hexdigest())
 PY
 ```
 
-管理员把摘要填入 `[users.<提交者>].token_sha256`。`default_waiting_limit` 按提交者生效，`users.<提交者>.waiting_limit` 可覆盖默认值。可选的 `account` 由服务端传给 Slurm。`result_roots` 指定该提交者可使用的结果父目录。
+管理员将摘要存入**独立权限服务**的私有 JSON 权限表（不是控制器配置）。本地联调使用同级 `permission_server` 目录的 `server.py`，按照该目录的说明准备测试权限表并启动服务。控制器默认向 `http://127.0.0.1:8765/compute/permission` 发送 `{"type":"query_compute_permission","token":"..."}`；可用 `permission_server_url`、`permission_server_timeout` 调整地址和超时（秒）。每次提交或控制请求都远程认证，服务不可用时拒绝，不使用本地凭据回退。
+
+从旧版本升级时，先在权限服务中配置用户身份和授权，再从控制器 `compute_submitter.toml` 手动移除旧的 `token_sha256` 项。保留非凭据设置：`default_waiting_limit` 按认证后的用户名生效，`users.<提交者>.waiting_limit` 可覆盖默认值。可选的 `account` 由服务端传给 Slurm。`result_roots` 指定提交者可使用的结果父目录。没有本地用户名配置时使用默认等待上限及默认结果目录，不代表认证失败。部署不会覆盖已有配置。
 
 启动用户本地服务后，在含 `run.py` 的项目目录中执行下面的命令。将 CLI 路径换成用户侧安装位置，将解释器路径换成计算节点上已备好依赖的可执行文件。
 
@@ -186,8 +188,8 @@ JSON
 ```
 
 - **源码**　CLI 把 `source.root` 的完整目录打成一份 tar，包括子目录和隐藏文件。提交者负责包内内容。指定 `"include": ["run.py", "data/input.json"]` 可只上传所选相对路径。共享环境和大数据可直接使用节点可见的 NFS 绝对路径。本地测试使用同样可见的普通文件路径。
-- **准入**　CLI 先发送任务、包大小和 SHA-256。服务端按凭据识别提交者，跨其所有 Workflow 原子检查等待 Task 数，整批登记落盘后返回 `accepted`、`workflow_id`、按输入顺序发放的 `task_ids` 及 `report_dir`。超限时整批拒绝。每个 Task 在 Slurm 返回实际节点分配时释放一个等待名额。CI 没有提交数量配额。
-- **上传与断连**　CLI 收到准入回执后上传包体。包未收全、摘要校验失败或解包失败时，整批 Task 记为失败，归还名额，Slurm Job 数为零。收全且校验通过后，断开终端仍继续执行。
+- **准入**　CLI 先发送任务、包大小和 SHA-256。控制器向权限服务认证个人 Token，校验资源授权及 Slurm 实际规格，跨 Workflow 原子检查用户未完成 Task 总量和独立等待上限。整批登记落盘后返回 `accepted`、`workflow_id`、按输入顺序发放的 `task_ids` 及 `report_dir`，任何一项不符则整批拒绝。Slurm 在获准候选节点内选择资源；设备暂时繁忙不拒绝合规请求。Task 获得资源后释放等待名额，确认任务终止并完成必要资源清理才释放总 Task 名额。CI 不经过普通算例权限和 Task 配额检查。
+- **上传与断连**　CLI 收到准入回执后上传包体；完整接收并核对长度和摘要后返回 `source_received` 和 `workflow_id`。包未收全或摘要错误时不发送成功回执。接收或解包失败时，整批 Task 记为失败，归还名额，Slurm Job 数为零。收到 `source_received` 后断开终端不影响执行。
 - **执行与结果**　节点检查指定解释器的可执行权限。命令首项为 `python` 或 `python3` 时使用所填路径，其他命令按参数执行，解释器所在目录排在 `PATH` 首位。Worker 在实际启动命令后报告 `RUNNING`，静默程序也会报告。标准输出与标准错误合并到 `<report_dir>/<节点>/<job_id>/console.log`。程序可向 `CI_JOB_RESULT_DIR` 写入产物。CLI 输出状态和最终结果，进程退出码 0 表示整批成功。
 - **结果目录**　默认使用 `<core_root>/result/<workflow_id>/`。自选 `workflow_context.result_dir` 时，父目录须已存在且位于授权范围内，最终目录由本次登记独占创建。`job_index.json` 按提交顺序记录各 Task 的状态、退出码及结果位置。登记和状态日志始终位于 `<core_root>/result/<workflow_id>/scheduler.jsonl`。
 
@@ -197,11 +199,19 @@ JSON
 
 ```bash
 python3 "$COMPUTE_SUBMITTER_PATH" query  "$workflow_id" task-1
+python3 "$COMPUTE_SUBMITTER_PATH" query-workflow            # 本人活动 Workflow
+python3 "$COMPUTE_SUBMITTER_PATH" query-workflow "$workflow_id"
+python3 "$COMPUTE_SUBMITTER_PATH" query-queue "$workflow_id"
+python3 "$COMPUTE_SUBMITTER_PATH" user-status
+python3 "$COMPUTE_SUBMITTER_PATH" history                   # 本人已结束 Workflow
 python3 "$COMPUTE_SUBMITTER_PATH" cancel "$workflow_id" task-1
 python3 "$COMPUTE_SUBMITTER_PATH" attach "$workflow_id"
+python3 "$COMPUTE_SUBMITTER_PATH" status                    # 管理员
 ```
 
-查询和取消返回一行 JSON，限凭据所属的算例。`state` 是指定 Task 的状态，`job_id` 在拿到 Slurm 回执前为空。`waiting` 表示它是否占用等待名额，`submitter_waiting` 是同一提交者跨 Workflow 仍占用的名额。Task 取得实际分配时归还名额。取消已进入 Slurm 队列、尚未取得分配的 Task 时，要等 Slurm 确认释放后才归还名额。CI 使用自己的提交器，提交数量不限。
+查询和取消返回一行 JSON。本人任务查询和接回终端以权限服务返回的 `user` 校验归属；仅 `cancel_task` 允许已认证管理员取消其他人的普通算例。`state` 区分排队、运行、取消、失败、超时和未知，`job_id` 在拿到 Slurm 回执前为空。`waiting` / `submitter_waiting` 表示等待名额，`user_task_count` / `task_remaining` 表示未完成 Task 总量及余量。`queue_position` 为当前全局 PENDING 队列按优先级排列的一基序号，非排队或未知时为空；它不保证执行顺序。`user-status` 仅查询授权节点并汇总本人并行数量、额度及设备使用状况。`history` 可选 Workflow ID，复用保留的调度日志及结果索引。
+
+管理 `status` 通过独立 `query_status_permission` 校验管理员 Token；原 CI Socket 上的 `status` 也需要该认证，CLI 使用同一 `COMPUTE_SUBMITTER_TOKEN_FILE`。普通算例查询不返回他人 Task 详情。有效 Token 但撤销新算例使用权的用户仍可查看本人既有任务。GPU 额度用于单 Task 规格检查及实际占用展示，本阶段未实现 Slurm GPU 并发硬额度。
 
 投递前可直接取消。等待 `sbatch` 回执时记录取消意图，回执丢失时按原提交标识核实。排队中的 Task 只撤销自己的 Job。已经发给节点的 Task 由对应 Worker 停止进程和子进程。节点完成原因及 Slurm 释放都确认后，查询才从 `CANCELLING` 转为终态。若程序先自然退出，保留原退出结果。重复取消返回当前状态。同批其他 Task 继续执行，其中一个取消会使整批结果为未通过。
 
@@ -210,6 +220,8 @@ python3 "$COMPUTE_SUBMITTER_PATH" attach "$workflow_id"
 `attach` 向每个正在运行的 Task 所在节点取得日志末尾，再把新产生的 stdout 和 stderr 原样写到当前终端。接入边界可以落在同一个 5 秒日志批次中间。接回已结束的 Workflow 时，终端直接按整批结果返回退出码。提交命令的 JSONL 输出保留偏移量和 Base64 编码的原始字节，适合程序读取。
 
 完整日志位于 `<report_dir>/<节点>/<job_id>/console.log`。收尾时以节点原件覆盖流式副本，并按登记顺序汇总到 `<report_dir>/console.log`。投递前取消的 Task 也列入 `job_index.json`，其 `job_id` 和 `result_dir` 为 `null`。
+
+普通算例的结果回收失败由控制器自动重试（`submitter.toml` 的 `report_retry_attempts`、`report_retry_interval`，默认共三次、间隔五秒）。不会重新执行 Task；重试最终失败不改变已确认的执行成功状态。控制器重启后旧活动任务不自动重派，未确认终止和清理的任务仍保守占用额度；已结束 Workflow 可从保留记录查询。
 
 ## 3. SSH 通信与任务触发
 
@@ -484,7 +496,7 @@ ci-runners/
 |---|---|
 | `serve` | 监听 CI Socket，在同一进程运行调度循环 |
 | `submit` | 提交完整 CI 任务列表，返回进度及最终结果 |
-| `status` | 从服务读取 Slurm 集群资源快照 |
+| `status` | 使用管理员 Token 从服务读取 Slurm 集群资源及 Workflow 归属快照 |
 
 #### 提交、执行与结果回收的调用关系
 

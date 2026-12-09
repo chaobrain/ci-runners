@@ -1,5 +1,4 @@
 """Exercise the unified deployment entry without connecting to a cluster."""
-import hashlib
 import importlib.util
 import json
 import os
@@ -14,7 +13,10 @@ import tomllib
 import unittest
 from unittest.mock import Mock, patch
 
-from deploy import REPO, prepare_core, prepare_executor
+from deploy import REPO, copy_local_config, prepare_core, prepare_executor
+
+sys.path.insert(0, str(REPO / "ci_runner_v3/submitter"))
+from permission_test_support import PermissionFixture, compute_policy
 
 
 class DeploymentTest(unittest.TestCase):
@@ -31,6 +33,16 @@ class DeploymentTest(unittest.TestCase):
     def run_deploy(self, *args, env=None, check=True):
         return subprocess.run([sys.executable, str(REPO / "deployment/deploy.py"), *map(str, args)],
                               check=check, capture_output=True, text=True, env=env)
+
+    def test_legacy_credentials_are_not_exported_or_overwritten(self):
+        config = self.config / "compute_submitter.toml"
+        old_config = 'default_waiting_limit = 2\n[users.example]\ntoken_sha256 = "' + "a" * 64 + '"\n'
+        config.write_text(old_config)
+        destination = self.root / "compute_submitter.toml"
+        with self.assertRaisesRegex(ValueError, "migrate old credentials"):
+            copy_local_config(config, destination)
+        self.assertFalse(destination.exists())
+        self.assertEqual(config.read_text(), old_config)
 
     def test_executor_accepts_new_node_name_and_preserves_runtime_state(self):
         node = "new-device"
@@ -137,7 +149,7 @@ class DeploymentTest(unittest.TestCase):
         self.assertFalse(root.exists())
 
     def assert_installed_entries(self, target):
-        for name in ("scheduler.py", "compute_submitter.py"):
+        for name in ("scheduler.py", "compute_submitter.py", "permission_client.py", "compute_admission.py", "compute_queries.py"):
             self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/submitter" / name).read_bytes())
         result = subprocess.run([sys.executable, "-E", str(target / "submitter.py"), "--help"],
                                 cwd=self.root, check=True, capture_output=True, text=True)
@@ -204,7 +216,7 @@ class DeploymentTest(unittest.TestCase):
         (vendor / "slurm-26.11.0.tar.bz2").touch()
         (self.config / "token.txt").write_text("not for installation")
         compute = self.config / "compute_submitter.toml"
-        compute.write_text('default_waiting_limit = 3\n[users.example]\ntoken_sha256 = "' + "a" * 64 + '"\n')
+        compute.write_text('default_waiting_limit = 3\n[users.example]\nwaiting_limit = 4\n')
         bundle = self.root / "bundle"
         prepare_core(bundle, self.config, vendor, False)
         controller = self.root / "controller"
@@ -244,13 +256,19 @@ class DeploymentTest(unittest.TestCase):
         self.run_deploy("core", "--root", core, "--map-store-only")
         self.assertFalse((target / "compute_submitter.toml").exists())
         token = secrets.token_hex(32)
+        permissions = PermissionFixture({token: compute_policy("example", ["node-a"], task_limit=1)})
+        self.addCleanup(permissions.close)
         credential = self.root / "credential"
         credential.write_text(token + "\n")
         (target / "compute_submitter.toml").write_text(
-            'default_waiting_limit = 1\n[users.example]\ntoken_sha256 = "' + hashlib.sha256(token.encode()).hexdigest() + '"\n'
+            f'default_waiting_limit = 1\npermission_server_url = "{permissions.url}"\n'
         )
         (slurm_bin / "scontrol").write_text(
-            "#!/bin/sh\necho 'NodeName=node-a Gres=(null) AvailableFeatures=ci_general ActiveFeatures=ci_general'\n"
+            "#!/bin/sh\ncase \"$2\" in\n"
+            "nodes) echo 'NodeName=node-a Gres=(null) AvailableFeatures=ci_general ActiveFeatures=ci_general "
+            "State=IDLE+EXTERNAL Partitions=cpu,gpu CPUAlloc=0 CPUTot=16 CPUEfctv=16 RealMemory=16384 AllocMem=0 MemSpecLimit=0';;\n"
+            "partitions) echo 'PartitionName=cpu State=UP Nodes=node-a PriorityTier=1 Exclusive=NO MaxTime=UNLIMITED';;\n"
+            "esac\n"
         )
         (slurm_bin / "sbatch").write_text("#!/bin/sh\necho 'fixture rejected job' >&2\nexit 1\n")
         # A failed sbatch may have lost its reply. This cluster accepted no job.
@@ -294,6 +312,7 @@ class DeploymentTest(unittest.TestCase):
                     else:
                         self.assertEqual(messages[0]["type"], "submitted")
                         self.assertEqual((registration["source"], registration["task_ids"]), ("ci", ["ci-shard"]))
+                self.assertEqual(permissions.requests, [{"type": "query_compute_permission", "token": token}])
             finally:
                 daemon.terminate()
                 daemon.wait(timeout=5)

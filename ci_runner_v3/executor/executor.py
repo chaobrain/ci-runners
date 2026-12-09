@@ -576,19 +576,20 @@ class Executor:
                     job.stopped_by_request = job.cancel_requested
                     reason = "cancelled" if exit_code == 143 else "timed out"
                     (job.job_result_dir / "console.log").write_text(f"Task {reason} before job launch.\n")
-                    await self.record_job_completion(job, exit_code)
+                    await self.record_job_completion(job, exit_code,
+                                                     "timeout" if job.python_path is not None and exit_code == 124 else None)
                 else:
                     await self.launch_job_worker(job, self.build_job_spec(job, workflow_paths))
             except Exception as error:
                 if job.job_worker_process is not None:
                     await self.stop_job_worker(job)
-                    if job.exclusive and job.execution_exit_code is None:
+                    if (job.exclusive or job.python_path is not None) and job.execution_exit_code is None:
                         await asyncio.to_thread(confirm_scope_stopped, job_scope_name(
                             job.slurm_job_id, job.job_worker_process.pid))
                         # The worker could have started a launcher before an
                         # IPC failure. Without its completion event the
                         # controller must keep ownership closed.
-                        raise ScopeCleanupError("Exclusive worker launch failed without confirmation") from error
+                        raise ScopeCleanupError("Worker launch failed without confirmation") from error
                 if job.job_result_dir is not None:
                     with (job.job_result_dir / "console.log").open("a", encoding="utf-8") as log:
                         print(f"Executor: {error}", file=log)
@@ -650,7 +651,7 @@ class Executor:
             # Worker monitors run independently of the service coroutines.
             # Any exclusive monitor failure must close the controller channel,
             # not silently strand the workflow waiting for a completion ACK.
-            if job.exclusive and self.fatal_failure is not None and not self.fatal_failure.done():
+            if (job.exclusive or job.python_path is not None) and self.fatal_failure is not None and not self.fatal_failure.done():
                 self.fatal_failure.set_result(error)
             raise
 
@@ -684,14 +685,14 @@ class Executor:
             print(f"Worker {job.slurm_job_id}: {error}", file=sys.stderr, flush=True)
             await self.stop_job_worker(job)
         returncode = await process.wait()
-        if job.exclusive:
+        if job.exclusive or job.python_path is not None:
             # Verify separately from the worker. A signal, worker crash or
             # launcher exit must not give the controller a false done ACK.
             await asyncio.to_thread(confirm_scope_stopped, job_scope_name(job.slurm_job_id, process.pid))
             if exit_code is None:
                 # A worker could die while systemd-run was still creating
                 # its unit. An absent scope alone does not rule that out.
-                raise ScopeCleanupError("Exclusive worker exited without a completion event")
+                raise ScopeCleanupError("Worker exited without a completion event")
         if exit_code is None:
             # If a worker died without reporting completion, its actual test
             # scope may still exist. Release the Slurm job only after stopping it.
@@ -832,7 +833,7 @@ class Executor:
         finally:
             self.report_requests.pop(workflow_id, None)
         exclusive = self.exclusive_workflow_id == workflow_id
-        if collection_error is not None or error is not None:
+        if error is not None or (collection_error is not None and workflow.python_path is None):
             print(f"Report failed for {workflow_id}: {collection_error or error}", file=sys.stderr, flush=True)
             if exclusive:
                 # Keep failed report data for diagnosis. No transfer or cleanup

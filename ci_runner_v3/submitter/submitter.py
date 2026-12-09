@@ -17,11 +17,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ci_slurm_output import SlurmOutput
+from compute_client import read_token
+from compute_queries import query_status
 from compute_submitter import ComputeSubmitter
+from permission_client import PermissionClient
 from submission_protocol import open_submission_socket
 from scheduler import (
     JSON_LINE_LIMIT, Scheduler, SubmitterConfig, Workflow, WorkflowContext,
-    collect_resource_status, device_feature, encode_message, load_submitter_config,
+    device_feature, encode_message, load_submitter_config,
     path_component, read_message, send_message, slurm_resource_args,
 )
 from test_map_store import write_selection
@@ -55,9 +58,10 @@ class CISession:
 class Submitter:
     """CI admission, client connection and reporting for the serve process."""
 
-    def __init__(self, scheduler: Scheduler):
+    def __init__(self, scheduler: Scheduler, permission_client=None):
         self.config = scheduler.config
         self.scheduler = scheduler
+        self.permission_client = permission_client if permission_client is not None else PermissionClient()
         self.sessions: dict[str, CISession] = {}
         self.report_command_lock = asyncio.Lock()
 
@@ -107,18 +111,9 @@ class Submitter:
                     if workflow.workflow_phase != "FINISHED":
                         await self.scheduler.cancel_workflow(workflow, "CI connection closed", kind="cancelled")
             elif kind == "status":
-                # A fixed one-shot read operation, never a caller-supplied
-                # Slurm command, task submission or state transition.
-                if request != {"type": "status"}:
-                    raise ValueError("status does not accept parameters")
-                try:
-                    snapshot = await collect_resource_status(self.scheduler.slurm)
-                except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
-                    print(f"resource status query failed: {exc}", file=sys.stderr)
-                    await send_message(writer, {"type": "status", "success": False,
-                                                "error": "Slurm resource status unavailable"})
-                else:
-                    await send_message(writer, {"type": "status", "success": True, "snapshot": snapshot})
+                # Same management authorization as the ordinary compute
+                # socket; holding the CI socket is not an administrator role.
+                await send_message(writer, await query_status(self.scheduler, self.permission_client, request))
             else:
                 raise ValueError(f"unknown submitter connection: {kind!r}")
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
@@ -242,6 +237,7 @@ class Submitter:
     async def serve_submitter(self, compute: ComputeSubmitter | None = None) -> None:
         endpoints = [(self.config.submitter_socket_path, self.handle_submitter_connection)]
         if compute is not None:
+            self.permission_client = compute.permission_client
             if compute.socket_path.resolve() == self.config.submitter_socket_path.resolve():
                 raise ValueError("compute and CI require separate sockets")
             endpoints.append((compute.socket_path, compute.handle_connection))
@@ -303,9 +299,10 @@ def connect_submitter(config: SubmitterConfig) -> socket.socket:
 
 def query_resource_status(config: SubmitterConfig) -> dict:
     """Request the fixed snapshot through the existing local service socket."""
+    token = read_token()
     with connect_submitter(config) as connection:
         connection.settimeout(60)
-        connection.sendall(encode_message({"type": "status"}))
+        connection.sendall(encode_message({"type": "status", "token": token}))
         with connection.makefile("rb") as stream:
             line = stream.readline(JSON_LINE_LIMIT + 1)
     if not line or len(line) > JSON_LINE_LIMIT:
@@ -437,7 +434,7 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     serve = commands.add_parser("serve")
     serve.add_argument("--compute-config", type=Path, help="enable the compute socket using this configuration")
-    commands.add_parser("status", help="read the resource snapshot from the Submitter service")
+    commands.add_parser("status", help="read the administrator-only resource snapshot (requires personal Token file)")
     submit = commands.add_parser("submit")
     submit.add_argument("--output-format", choices=("jsonl", "actions"), default="jsonl")
     args = parser.parse_args()

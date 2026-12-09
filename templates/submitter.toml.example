@@ -6,6 +6,9 @@ executor_names = ["node-a"]
 cpu_partitions = "cpu"
 gpu_partitions = "gpu"
 poll_interval = 5
+# Ordinary compute result collection: total attempts (including the first).
+report_retry_attempts = 3
+report_retry_interval = 5
 
 [executors.node-a]
 ssh_target = "user@node-a.example.invalid"

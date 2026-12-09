@@ -1,0 +1,504 @@
+"""Local compute CLI, both controller sockets, and the real Executor/Worker protocol."""
+import asyncio
+import errno
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import sys
+import tarfile
+import tempfile
+import unittest
+from dataclasses import replace
+from unittest.mock import AsyncMock, patch
+
+from compute_submitter import ComputeSubmitter, pack_source
+from scheduler import Scheduler, Slurm, encode_message
+from submitter import Submitter
+from submitter_test import config
+
+
+class LocalSlurm(Slurm):
+    def __init__(self, settings):
+        super().__init__(settings)
+        self.submissions = []
+        self.states = {}
+        self.releases = []
+        self.auto_allocate = False
+        self.nodes_by_job = {}
+
+    async def run(self, command, *args):
+        if command == "sbatch":
+            if "--external" not in args or "--parsable" not in args:
+                raise AssertionError(args)
+            job = 101 + len(self.submissions)
+            self.submissions.append(args)
+            self.states[job] = "RUNNING" if self.auto_allocate else "PENDING"
+            return str(job)
+        if command == "squeue":
+            if "--format=%i|%k" in args:
+                return "\n".join(f"{i}|{next(a for a in self.submissions[i-101] if a.startswith('--comment='))[10:]}"
+                                 for i in self.states)
+            return "\n".join(f"{job}|{state}" for job, state in self.states.items())
+        if command == "scancel":
+            job = int(args[0])
+            self.releases.append(job)
+            del self.states[job]
+            return ""
+        if command == "scontrol" and args[:2] == ("show", "nodes"):
+            return "\n".join(f"NodeName={node} AvailableFeatures=ci_general ActiveFeatures=ci_general Gres=(null)"
+                             for node in self.config.executor_names)
+        if command == "scontrol" and args[:2] == ("show", "job"):
+            return f"Nodes={self.nodes_by_job.get(int(args[-1]), 'node-a')} CPU_IDs=0 Mem=1024 GRES="
+        if command == "scontrol" and args[:2] == ("show", "drainedtres"):
+            return ""
+        raise AssertionError((command, args))
+
+
+async def wait_for(predicate):
+    async with asyncio.timeout(10):
+        while not predicate():
+            await asyncio.sleep(0.01)
+
+
+class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
+    node_names = ("node-a",)
+    real_scopes = False
+
+    async def asyncSetUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.project = self.root / "project"
+        (self.project / "nested").mkdir(parents=True)
+        (self.project / "nested/input").write_text("inside")
+        (self.project / ".hidden").write_text("hidden")
+        (self.project / "run.py").write_text("print('ran')\n")
+        self.allowed = self.root / "authorized"
+        self.allowed.mkdir()
+        self.tokens = {name: secrets.token_hex(32) for name in ("alice", "bob")}
+        self.config = self.root / "compute_submitter.toml"
+        self.config.write_text(
+            'default_waiting_limit = 2\n' +
+            '\n'.join(f'[users.{name}]\ntoken_sha256 = "{hashlib.sha256(token.encode()).hexdigest()}"\n'
+                      f'result_roots = [{json.dumps(str(self.allowed))}]\n'
+                      + ('waiting_limit = 3\naccount = "research"\n' if name == "alice" else "")
+                      for name, token in self.tokens.items())
+        )
+        self.credential = self.root / "credential"
+        self.credential.write_text(self.tokens["alice"] + "\n")
+        self.settings = replace(config(self.root / "core"), poll_interval=.015,
+                                executor_names=frozenset(self.node_names),
+                                executors={n: {"ssh_target": "fixture", "executor_root": "/unused"} for n in self.node_names})
+        self.slurm = LocalSlurm(self.settings)
+        self.core = Scheduler(self.settings, self.slurm)
+        self.compute = ComputeSubmitter(self.core, self.config)
+        self.node = self.root / "node"
+        node_configs = {}
+        for name in self.node_names:
+            identity = self.settings.ssh_root / name / "id_ed25519"
+            identity.parent.mkdir(parents=True)
+            identity.touch()
+            node = self.node if name == "node-a" else self.root / name
+            node.mkdir()
+            node_configs[name] = node / "executor.toml"
+            node_configs[name].write_text(
+                f'executor_name="{name}"\nexecutor_root_dir={json.dumps(str(node))}\n'
+                f'base_python_path={json.dumps(sys.executable)}\n[slurm_cpu_to_os_cpu]\n'
+                f'"0"={min(os.sched_getaffinity(0))}\n[slurm_gpu_to_cuda_device]\n'
+            )
+        bin_dir = self.root / "tools"
+        bin_dir.mkdir()
+        if not self.real_scopes:
+            launcher = bin_dir / "systemd-run"
+            launcher.write_text('#!/bin/sh\nwhile [ "$1" != taskset ]; do shift; done\nexec "$@"\n')
+            launcher.chmod(0o755)
+            systemctl = bin_dir / "systemctl"
+            systemctl.write_text('#!/bin/sh\nif [ "$2" = show ]; then echo "LoadState=not-found\\nActiveState=inactive\\nSubState=dead"; fi\n')
+            systemctl.chmod(0o755)
+        self.transfers = []
+
+        def local_ssh(settings, name, command, *args):
+            self.transfers.append((command, *args))
+            program = Path(__file__).resolve().parents[1] / "executor/executor.py"
+            return ["env", f"PATH={bin_dir}:{os.environ['PATH']}", sys.executable, str(program),
+                    "--config", str(node_configs[name]), command, *args]
+
+        self.enterContext(patch("scheduler.executor_ssh_command", side_effect=local_ssh))
+        self.server = asyncio.create_task(Submitter(self.core).serve_submitter(self.compute))
+        self.clients = []
+        self.writers = []
+        await wait_for(lambda: self.server.done() or set(self.node_names) == self.core.executor_channels_by_name.keys())
+        if self.server.done():
+            await self.server
+
+    async def asyncTearDown(self):
+        for client in self.clients:
+            if client.returncode is None:
+                client.terminate()
+                await asyncio.wait_for(client.communicate(), 5)
+        for writer in self.writers:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except ConnectionResetError:
+                pass  # A stopped daemon can reset a partially uploaded request.
+        self.server.cancel()
+        await asyncio.gather(self.server, return_exceptions=True)
+
+    def task(self, command=None):
+        return {"command": command or ["python", "run.py"],
+                "resources": {"cpus": 1, "gpus": 0, "minutes": 1, "memory": "1G"}}
+
+    def plan(self, count=1, **context):
+        return {"workflow_context": {
+            "source": {"root": str(self.project)}, "environment": {"python_path": sys.executable}, **context,
+        }, "task_list": [self.task() for _ in range(count)]}
+
+    def wire(self, plan=None, name="alice"):
+        plan = plan or self.plan()
+        context = dict(plan["workflow_context"])
+        stream = io.BytesIO()
+        context["package"] = pack_source(context.pop("source"), stream)
+        return ({"type": "submit_compute", "token": self.tokens[name],
+                 "workflow_context": context, "task_list": plan["task_list"]}, stream.getvalue())
+
+    async def open_request(self, request, socket_path=None):
+        reader, writer = await asyncio.open_unix_connection(socket_path or self.compute.socket_path)
+        self.writers.append(writer)
+        writer.write(encode_message(request))
+        await writer.drain()
+        response = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        return response, reader, writer
+
+    async def read_result(self, reader):
+        async with asyncio.timeout(10):
+            while line := await reader.readline():
+                event = json.loads(line)
+                if event.get("type") == "result":
+                    return event
+        self.fail("connection closed before result")
+
+    async def start_cli(self, plan, program=None):
+        argv = ([sys.executable, str(Path(__file__).with_name("compute_submitter.py")),
+                 "--config", str(self.config), "submit", "--output-format", "jsonl"] if program is None else program)
+        proc = await asyncio.create_subprocess_exec(
+            *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            cwd=self.project, env={**os.environ, "COMPUTE_SUBMITTER_TOKEN_FILE": str(self.credential),
+                                   "COMPUTE_SUBMITTER_CONFIG": str(self.config),
+                                   "COMPUTE_SUBMITTER_PATH": str(Path(__file__).with_name("compute_submitter.py").resolve())},
+        )
+        self.clients.append(proc)
+        proc.stdin.write(json.dumps(plan).encode())
+        proc.stdin.close()
+        return proc
+
+class ComputeTest(LocalComputeCase):
+    async def test_cli_executes_project_with_selected_python_and_collects_actual_logs(self):
+        managed = self.root / "user env/bin"
+        managed.mkdir(parents=True)
+        python = managed / "custom-python"
+        python.symlink_to(sys.executable)
+        outside = self.root / "external-input"
+        outside.write_text("outside")
+        (self.project / "run.py").write_text(
+            'import json, os, sys\nfrom pathlib import Path\n'
+            'folder = Path(os.environ["CI_JOB_RESULT_DIR"])\n'
+            'inputs = json.loads((folder / "params.json").read_text())\n'
+            'words = [Path("nested/input").read_text(), Path(".hidden").read_text(), Path(inputs).read_text()]\n'
+            '(folder / "answer").write_text(" ".join(words))\nprint(sys.executable)\n'
+            'print("stderr line", file=sys.stderr)\nassert "CI_PYTEST_EVENT_FILE" not in os.environ\n'
+            'assert os.environ["PATH"].split(os.pathsep)[0] == str(Path(sys.executable).parent)\n'
+        )
+        result_dir = self.allowed / "run"
+        plan = self.plan(2, environment={"python_path": str(python)}, result_dir=str(result_dir))
+        plan["task_list"][1]["command"][0] = "python3"
+        for task in plan["task_list"]:
+            task["task_inputs"] = {"params.json": str(outside)}
+        self.slurm.auto_allocate = True
+        client = await self.start_cli(plan)
+        stdout, stderr = await asyncio.wait_for(client.communicate(), 15)
+        self.assertEqual(client.returncode, 0, (stdout, stderr))
+        events = [json.loads(line) for line in stdout.splitlines()]
+        ack, result = events[0], events[-1]
+        self.assertEqual(ack["task_ids"], ["task-0", "task-1"])
+        self.assertTrue(result["success"])
+        self.assertEqual((result["job_count"], result["report_dir"]), (2, str(result_dir)))
+        self.assertEqual({e["job"]["task_id"] for e in events if e.get("job", {}).get("state") == "RUNNING"},
+                         set(ack["task_ids"]))
+        self.assertEqual(json.loads((result_dir / "job_index.json").read_text()), result["job_results"])
+        for row in result["job_results"]:
+            folder = Path(row["result_dir"])
+            self.assertEqual(folder, result_dir / "node-a" / str(row["job_id"]))
+            self.assertEqual(row["exit_code"], 0)
+            self.assertEqual((folder / "answer").read_text(), "inside hidden outside")
+            self.assertCountEqual((folder / "console.log").read_text().splitlines(), [str(python), "stderr line"])
+        self.assertTrue(python.is_file())
+        self.assertFalse((self.node / "ci_task/envs" / ack["workflow_id"]).exists())
+        self.assertEqual(sum(cmd == "receive-source" for cmd, *_ in self.transfers), 1)
+        self.assertTrue(all("--account=research" in args for args in self.slurm.submissions))
+        journal = (self.settings.workflow_result_root / ack["workflow_id"] / "scheduler.jsonl").read_text()
+        self.assertEqual(json.loads(journal.splitlines()[0])["submitter"], "alice")
+        self.assertNotIn(self.tokens["alice"], journal + stdout.decode())
+        self.assertFalse(self.core.waiting_by_submitter)
+
+    async def test_selected_source_and_disconnect_after_last_byte(self):
+        (self.project / "run.py").write_text(
+            'from pathlib import Path\nassert not Path(".hidden").exists()\n'
+            'assert Path("nested/input").read_text() == "inside"\n'
+        )
+        plan = self.plan(source={"root": str(self.project), "include": ["nested", "run.py", "nested/input"]})
+        request, package = self.wire(plan)
+        ack, _, writer = await self.open_request(request)
+        workflow = self.core.workflows_by_id[ack["workflow_id"]]
+        writer.write(package)
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+        await wait_for(lambda: workflow.submission_complete)
+        self.assertEqual(len(self.slurm.submissions), 1)
+        job, = workflow.slurm_job_ids
+        self.slurm.states[job] = "RUNNING"
+        await wait_for(lambda: workflow.workflow_phase == "FINISHED")
+        folder = workflow.workflow_result_dir
+        row, = json.loads((folder / "job_index.json").read_text())
+        self.assertEqual((row["state"], row["exit_code"]), ("PASSED", 0))
+        self.assertEqual((Path(row["result_dir"]) / "console.log").read_bytes(), b"")
+        records = [json.loads(line) for line in (folder / "scheduler.jsonl").read_text().splitlines()]
+        self.assertEqual([r["state"] for r in records if r.get("job_id") == job],
+                         ["SUBMITTED", "ALLOCATED", "RUNNING", "PASSED"])
+        self.assertFalse(workflow.cancelled)
+
+    async def test_upload_failures_release_every_slot_before_slurm(self):
+        for error in ("short", "digest", "tar", "missing_hardlink"):
+            with self.subTest(error=error):
+                request, package = self.wire(self.plan(3))
+                if error == "digest":
+                    request["workflow_context"]["package"]["sha256"] = "0" * 64
+                if error == "tar":
+                    package = b"this is not a tar file"
+                if error == "missing_hardlink":
+                    stream = io.BytesIO()
+                    with tarfile.open(fileobj=stream, mode="w") as archive:
+                        member = tarfile.TarInfo("alias")
+                        member.type, member.linkname = tarfile.LNKTYPE, "missing"
+                        archive.addfile(member)
+                    package = stream.getvalue()
+                if error in ("tar", "missing_hardlink"):
+                    request["workflow_context"]["package"] = {"size": len(package),
+                                                             "sha256": hashlib.sha256(package).hexdigest()}
+                ack, reader, writer = await self.open_request(request)
+                self.assertTrue(ack["accepted"])
+                writer.write(package[:10] if error == "short" else package)
+                if error == "short":
+                    writer.write_eof()
+                await writer.drain()
+                result = await self.read_result(reader)
+                self.assertFalse(result["success"])
+                self.assertFalse(result["cancelled"])
+                self.assertEqual([(r["task_id"], r["state"], r["job_id"]) for r in result["job_results"]],
+                                 [(i, "FAILED", None) for i in ack["task_ids"]])
+                self.assertTrue(all(r["error"] for r in result["job_results"]))
+                self.assertFalse(self.core.waiting_by_submitter)
+                self.assertFalse(self.slurm.submissions)
+
+    async def test_atomic_per_submitter_limit_is_released_on_allocation(self):
+        request, package = self.wire(self.plan(2))
+        replies = await asyncio.gather(self.open_request(request), self.open_request(request))
+        self.assertCountEqual([r[0]["accepted"] for r in replies], [True, False])
+        ack, result_reader, ongoing = next(r for r in replies if r[0]["accepted"])
+        wf = self.core.workflows_by_id[ack["workflow_id"]]
+        extra, _ = self.wire()
+        extra_ack, _, _ = await self.open_request(extra)
+        self.assertTrue(extra_ack["accepted"])
+        bob, _ = self.wire(self.plan(2), "bob")
+        bob_ack, _, _ = await self.open_request(bob)
+        self.assertTrue(bob_ack["accepted"])
+        self.assertFalse((await self.open_request(bob))[0]["accepted"])
+        # A full compute quota cannot consume or restrict CI's admission.
+        ci, _, _ = await self.open_request({
+            "type": "submit", "ci_task_list": [dict(self.task(), task_id="ci-shard")],
+            "ci_workflow_context": {"repository_name": "repo", "workflow_name": "build",
+                                    "workflow_started_at": "20261127-120000", "ci_checkout_dir": str(self.project)},
+        }, self.settings.submitter_socket_path)
+        self.assertEqual(ci["type"], "submitted")
+        self.assertEqual(len(self.core.waiting_by_submitter["alice"]), 3)
+        ongoing.write(package)
+        await ongoing.drain()
+        await wait_for(lambda: len(wf.slurm_job_ids) == 2)
+        self.assertFalse((await self.open_request(extra))[0]["accepted"])
+        # Prevent dispatch so the distinction between allocation and Worker start is observable.
+        with patch.object(self.core, "send_job_to_executor", return_value=None):
+            self.slurm.states[wf.slurm_job_ids[0]] = "RUNNING"
+            await wait_for(lambda: len(self.core.waiting_by_submitter["alice"]) == 2)
+            job = self.core.slurm_jobs_by_id[wf.slurm_job_ids[0]]
+            self.assertFalse(job.dispatched_to_executor)
+            self.assertEqual(job.snapshot()["state"], "ALLOCATED")
+            self.assertTrue((await self.open_request(extra))[0]["accepted"])
+            await self.core.poll_slurm_allocations()
+            self.assertFalse((await self.open_request(extra))[0]["accepted"])
+        self.slurm.states[wf.slurm_job_ids[1]] = "RUNNING"
+        self.assertTrue((await self.read_result(result_reader))["success"])
+
+    async def test_wrong_entry_credentials_paths_and_existing_directory_are_rejected(self):
+        request, _ = self.wire()
+        context = request["workflow_context"]
+        existing = self.allowed / "existing"
+        existing.mkdir()
+        escape = self.allowed / "elsewhere"
+        escape.symlink_to(self.root)
+        for invalid in [
+            {**request, "token": self.tokens["alice"] + "!"},
+            {**request, "workflow_context": {**context, "environment": {"python_path": "relative"}}},
+            {**request, "workflow_context": {**context, "environment": {"requirements": ["package"]}}},
+            {**request, "workflow_context": {**context, "result_dir": str(existing)}},
+            {**request, "workflow_context": {**context, "result_dir": str(escape / "new")}},
+            {**request, "task_list": [dict(self.task(), task_id="chosen")]},
+            {**request, "task_list": [self.task() | {"resources": self.task()["resources"] | {"account": "bob"}}]},
+            {"type": "submit", "ci_task_list": [], "ci_workflow_context": {}},
+        ]:
+            response, _, _ = await self.open_request(invalid)
+            self.assertFalse(response["accepted"])
+        ci, _, _ = await self.open_request(request, self.settings.submitter_socket_path)
+        self.assertFalse(ci["success"])
+        self.assertFalse(self.core.workflows_by_id)
+        self.assertFalse(self.core.waiting_by_submitter)
+        self.assertFalse(list(self.settings.workflow_result_root.iterdir()))
+        self.assertTrue(existing.is_dir())
+        self.assertFalse((self.root / "new").exists())
+
+    async def test_custom_directory_rolls_back_on_disk_error_and_is_reserved_once(self):
+        target = self.allowed / "run"
+        request, _ = self.wire(self.plan(result_dir=str(target)))
+        sync_directory = self.core.sync_directory
+
+        def fail_registration(path):
+            if path.parent == self.settings.workflow_result_root:
+                raise OSError("registration could not be synchronized")
+            sync_directory(path)
+
+        with patch.object(self.core, "sync_directory", side_effect=fail_registration):
+            rejected, _, _ = await self.open_request(request)
+        self.assertFalse(rejected["accepted"])
+        self.assertIn("synchronized", rejected["error"])
+        self.assertFalse(target.exists())
+        self.assertEqual(list(self.settings.workflow_result_root.iterdir()), [])
+        self.assertFalse(self.core.waiting_by_submitter)
+        replies = await asyncio.gather(self.open_request(request), self.open_request(request))
+        self.assertCountEqual([response["accepted"] for response, _, _ in replies], [True, False])
+        accepted, _, writer = next(reply for reply in replies if reply[0]["accepted"])
+        self.assertTrue(target.is_dir())
+        self.assertEqual(len(list(self.settings.workflow_result_root.iterdir())), 1)
+        self.assertEqual(self.core.waiting_by_submitter["alice"], {(accepted["workflow_id"], "task-0")})
+        writer.close()  # Full disconnect before sending any archive bytes.
+        await writer.wait_closed()
+        await wait_for(lambda: (target / "job_index.json").is_file())
+        self.assertEqual(json.loads((target / "job_index.json").read_text())[0]["state"], "FAILED")
+        self.assertFalse(self.core.waiting_by_submitter)
+        self.assertFalse(self.slurm.submissions)
+
+    async def test_sbatch_failure_and_command_exit_do_not_cancel_siblings(self):
+        plan = self.plan(3)
+        plan["task_list"][1] = self.task(["sh", "-c", 'echo "$LABEL" >&2; exit 37'])
+        plan["task_list"][1]["env"] = {"LABEL": "command ran"}
+        request, package = self.wire(plan)
+        submit = self.slurm.submit_slurm_external_job
+
+        async def reject_first(resources, workflow_id, task_id):
+            if task_id == "task-0":
+                raise RuntimeError("sbatch rejected this request")
+            return await submit(resources, workflow_id, task_id)
+
+        with patch.object(self.slurm, "submit_slurm_external_job", side_effect=reject_first):
+            ack, reader, writer = await self.open_request(request)
+            workflow = self.core.workflows_by_id[ack["workflow_id"]]
+            writer.write(package)
+            await writer.drain()
+            await wait_for(lambda: workflow.submission_complete)
+        self.assertEqual(self.core.waiting_by_submitter["alice"], {
+            (workflow.workflow_id, "task-1"), (workflow.workflow_id, "task-2"),
+        })
+        self.slurm.states.update(dict.fromkeys(workflow.slurm_job_ids, "RUNNING"))
+        result = await self.read_result(reader)
+        self.assertFalse(result["success"])
+        self.assertFalse(result["cancelled"])
+        first, second, third = result["job_results"]
+        self.assertEqual([r["task_id"] for r in result["job_results"]], ack["task_ids"])
+        self.assertEqual((first["state"], first["job_id"]), ("FAILED", None))
+        self.assertIn("sbatch rejected", first["error"])
+        self.assertEqual((second["state"], second["exit_code"]), ("FAILED", 37))
+        self.assertEqual((Path(second["result_dir"]) / "console.log").read_text(), "command ran\n")
+        self.assertEqual((third["state"], third["exit_code"]), ("PASSED", 0))
+        self.assertFalse(self.core.waiting_by_submitter)
+
+    async def test_daemon_stops_with_an_idle_ci_connection_and_partial_compute_upload(self):
+        _, idle = await asyncio.open_unix_connection(self.settings.submitter_socket_path)
+        self.writers.append(idle)
+        request, package = self.wire()
+        ack, _, upload = await self.open_request(request)
+        self.assertTrue(ack["accepted"])
+        upload.write(package[:10])
+        await upload.drain()
+        self.server.cancel()
+        done, _ = await asyncio.wait({self.server}, timeout=2)
+        self.assertIn(self.server, done, "daemon waited for an idle client during shutdown")
+        self.assertFalse(self.core.waiting_by_submitter)
+        self.assertFalse(self.slurm.submissions)
+        self.assertFalse(self.compute.socket_path.exists())
+        self.assertFalse(self.settings.submitter_socket_path.exists())
+
+    async def test_second_listener_cannot_replace_a_socket_bound_during_initialization(self):
+        directory = self.root / "second"
+        directory.mkdir()
+        settings = replace(self.settings, core_root=directory)
+        scheduler = Scheduler(settings, LocalSlurm(settings))
+        config = directory / "compute_submitter.toml"
+        config.write_text(self.config.read_text())
+        compute = ComputeSubmitter(scheduler, config)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as other:
+            async def occupy_socket():
+                other.bind(str(compute.socket_path))
+                other.listen()
+
+            with patch.object(scheduler, "initialize", occupy_socket), patch.object(scheduler, "run", new_callable=AsyncMock):
+                with self.assertRaises(OSError) as caught:
+                    await Submitter(scheduler).serve_submitter(compute)
+            self.assertEqual(caught.exception.errno, errno.EADDRINUSE)
+            self.assertFalse(settings.submitter_socket_path.exists())
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.connect(str(compute.socket_path))
+                connection, _ = other.accept()
+                connection.close()
+
+    async def test_node_checks_interpreter_and_only_fails_affected_task(self):
+        python = self.root / "later-python"
+        request, package = self.wire(self.plan(3, environment={"python_path": str(python)}))
+        ack, reader, writer = await self.open_request(request)
+        wf = self.core.workflows_by_id[ack["workflow_id"]]
+        writer.write(package)
+        await writer.drain()
+        await wait_for(lambda: len(wf.slurm_job_ids) == 3)
+        first, second, third = wf.slurm_job_ids
+        self.slurm.states[first] = "RUNNING"
+        await wait_for(lambda: self.core.slurm_jobs_by_id[first].finished)
+        python.touch(mode=0o600)
+        self.slurm.states[second] = "RUNNING"
+        await wait_for(lambda: self.core.slurm_jobs_by_id[second].finished)
+        python.unlink()
+        python.symlink_to(sys.executable)
+        self.slurm.states[third] = "RUNNING"
+        result = await self.read_result(reader)
+        self.assertFalse(result["success"])
+        self.assertFalse(result["cancelled"])
+        self.assertEqual([r["state"] for r in result["job_results"]], ["INFRA_ERROR", "INFRA_ERROR", "PASSED"])
+        for row in result["job_results"][:2]:
+            self.assertFalse(self.core.slurm_jobs_by_id[row["job_id"]].started)
+            self.assertIn("interpreter is not executable", (Path(row["result_dir"]) / "console.log").read_text())
+        self.assertTrue(self.core.slurm_jobs_by_id[third].started)
+
+
+if __name__ == "__main__":
+    unittest.main()

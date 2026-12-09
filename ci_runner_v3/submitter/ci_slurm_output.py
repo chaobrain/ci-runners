@@ -15,6 +15,7 @@
 
 """Render the Slurm event stream as native Actions logs and a job summary."""
 
+import base64
 from contextlib import contextmanager
 from html import escape
 import json
@@ -132,6 +133,8 @@ class SlurmOutput:
         self.context = context
         self.last_progress = {}
         self.nodes = {}
+        self.console_printed = {}
+        self.console_fragments = {}
 
     def node(self, name):
         """A run-local alias of an executor, so a log still shows which tasks shared one."""
@@ -197,6 +200,20 @@ class SlurmOutput:
     def handle(self, event):
         if event["type"] == "submitted":
             print(f"Submitted {event['workflow_id']}", flush=True)
+        elif event["type"] == "console":
+            job = event["job_id"]
+            fragment = self.console_fragments.get(job, b"")
+            printed = self.console_printed.get(job, 0)
+            if fragment is None or event["offset"] != printed + len(fragment):
+                return
+            data = fragment + base64.b64decode(event["data"], validate=True)
+            boundary = data.rfind(b"\n") + 1
+            if boundary:
+                self.raw(data[:boundary].decode("utf-8", errors="replace").splitlines())
+                self.console_printed[job] = printed + boundary
+            tail = data[boundary:]
+            # Leave a very long unterminated line for the final file reader.
+            self.console_fragments[job] = tail if len(tail) <= 1024 * 1024 else None
         elif event["type"] == "progress":
             for job in event["jobs"]:
                 self.progress(job)
@@ -250,8 +267,9 @@ class SlurmOutput:
             lines.append("| " + " | ".join(md(value) for value in columns) + " |")
             with self.group(f"{name} · {state}"):
                 if folder and (folder / "console.log").is_file():
-                    with (folder / "console.log").open(encoding="utf-8", errors="replace") as console:
-                        self.raw(console)
+                    with (folder / "console.log").open("rb") as console:
+                        console.seek(self.console_printed.get(job.get("job_id"), 0))
+                        self.raw(line.decode("utf-8", errors="replace") for line in console)
                 else:
                     print("Console log unavailable.")
             if state in ("FAILED", "INFRA_ERROR"):

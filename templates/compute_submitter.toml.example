@@ -1,0 +1,12 @@
+# With a local compute_submitter.toml beside submitter.toml, serve opens
+# compute_submitter.sock in the same directory. Clients use this socket too.
+# socket_path = "/path/to/compute_submitter.sock"
+default_waiting_limit = 2
+
+[users]
+# Enter the SHA-256 digest of the personal token text (without its newline).
+# [users.example]
+# token_sha256 = "<64 lowercase hex digits>"
+# waiting_limit = 4
+# account = "example"
+# result_roots = ["/path/to/authorized/results"]

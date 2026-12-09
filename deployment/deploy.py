@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import os
 from pathlib import Path
 import shutil
@@ -38,16 +39,34 @@ def copy_local_config(source: Path, target: Path) -> None:
         stream.write(data)
 
 
-def prepare_core(bundle: Path, config: Path, vendor: Path, map_only: bool) -> None:
-    copy_files(SUBMITTER, bundle, ("submitter.py", "test_map_store.py", "workflow_report.py", "ci_slurm_output.py",
-                                  "submitter_test.py", "test_map_store_test.py", "workflow_report_test.py"))
+def copy_controller_programs(bundle: Path) -> None:
+    copy_files(SUBMITTER, bundle, ("submitter.py", "scheduler.py", "compute_submitter.py", "compute_client.py",
+                                  "submission_protocol.py", "test_map_store.py", "workflow_report.py", "ci_slurm_output.py"))
     copy_files(EXECUTOR, bundle, ("ci_pytest_progress.py",))
     shutil.copy2(REPO / "deployment/core.py", bundle / "deploy.py")
+
+
+def copy_controller_tools(bundle: Path) -> None:
+    shutil.copy2(REPO / "deployment/core.md", bundle / "README.md")
+    shutil.copy2(REPO / "templates/compute_submitter.toml.example", bundle)
+    copy_files(REPO / "SLURM", bundle / "SLURM", ("README.md", "SHA256SUMS", "build.sh", "deploy.py", "gpu_topology.py"))
+    copy_files(REPO / "runner", bundle / "runner", (
+        "README.md", "common.sh", "configure-python.sh", "configure-proxy.py", "register.sh", "run-instance.sh",
+        "services.sh", "mask-job-paths.sh",
+    ))
+    shutil.copy2(REPO / "templates/runner.conf.example", bundle / "runner/runner.conf.example")
+    shutil.copy2(REPO / "templates/proxy.toml.example", bundle / "runner/proxy.toml.example")
+    copy_files(REPO / "docs", bundle / "docs", ("ci-runners_v3.md",))
+
+
+def prepare_core(bundle: Path, config: Path, vendor: Path, map_only: bool) -> None:
+    copy_controller_programs(bundle)
+    copy_files(SUBMITTER, bundle, ("submitter_test.py", "scheduler_test.py", "test_map_store_test.py", "workflow_report_test.py"))
     if map_only:
         return
-    shutil.copy2(REPO / "deployment/core.md", bundle / "README.md")
+    copy_controller_tools(bundle)
     shutil.copy2(config / "submitter.toml", bundle / "submitter.toml")
-    copy_files(REPO / "SLURM", bundle / "SLURM", ("README.md", "SHA256SUMS", "build.sh", "deploy.py", "gpu_topology.py"))
+    copy_local_config(config / "compute_submitter.toml", bundle / "compute_submitter.toml")
     shutil.copy2(config / "inventory.toml", bundle / "SLURM/inventory.toml")
     shutil.copy2(vendor / f"slurm-{SLURM_VERSION}.tar.bz2", bundle / "SLURM")
     runner_template = vendor / f"runner-template-{RUNNER_VERSION}"
@@ -58,13 +77,12 @@ def prepare_core(bundle: Path, config: Path, vendor: Path, map_only: bool) -> No
         if (runner_template / name).exists() or (runner_template / name).is_symlink():
             raise ValueError(f"Runner template is not clean: {name}")
     shutil.copytree(runner_template, bundle / runner_template.name, symlinks=True)
-    copy_files(REPO / "runner", bundle / "runner", (
-        "README.md", "common.sh", "configure-python.sh", "configure-proxy.py", "register.sh", "run-instance.sh",
-        "services.sh", "mask-job-paths.sh",
-    ))
-    shutil.copy2(REPO / "templates/runner.conf.example", bundle / "runner/runner.conf.example")
-    shutil.copy2(REPO / "templates/proxy.toml.example", bundle / "runner/proxy.toml.example")
-    copy_files(REPO / "docs", bundle / "docs", ("ci-runners_v3.md",))
+
+
+def copy_executor_programs(bundle: Path) -> None:
+    copy_files(EXECUTOR, bundle, ("executor.py", "job_worker.py", "ci_pytest_progress.py", "gpu_occupancy.py"))
+    shutil.copy2(REPO / "deployment/executor.py", bundle / "deploy.py")
+    shutil.copy2(REPO / "deployment/executor.md", bundle / "README.md")
 
 
 def prepare_executor(bundle: Path, config: Path, node: str) -> None:
@@ -75,11 +93,54 @@ def prepare_executor(bundle: Path, config: Path, node: str) -> None:
         settings = tomllib.load(stream)
     if settings.get("executor_name") != node:
         raise ValueError(f"executor_name in {node_file} must match --node")
-    copy_files(EXECUTOR, bundle, ("executor.py", "job_worker.py", "ci_pytest_progress.py",
-                                 "gpu_occupancy.py", "executor_test.py"))
-    shutil.copy2(REPO / "deployment/executor.py", bundle / "deploy.py")
-    shutil.copy2(REPO / "deployment/executor.md", bundle / "README.md")
+    copy_executor_programs(bundle)
+    copy_files(EXECUTOR, bundle, ("executor_test.py",))
     copy_files(node_file.parent, bundle / "nodes", (node_file.name,))
+
+
+def export_layout(root: Path) -> None:
+    root = root.expanduser().resolve()
+    if root == REPO:
+        raise ValueError("choose an export directory separate from the development checkout")
+    root.mkdir(parents=True, exist_ok=True)
+    workspace = root / "user/workspace"
+    if os.path.lexists(workspace) and not workspace.is_dir():
+        raise ValueError(f"workspace must be a directory: {workspace}")
+    with tempfile.TemporaryDirectory(dir=root, prefix=".export-") as temp:
+        staging = Path(temp)
+        roles = staging / "roles"
+        controller = roles / "server/controller"
+        executor = roles / "server/executor"
+        local = roles / "user/local_server"
+        copy_controller_programs(controller)
+        copy_controller_tools(controller)
+        shutil.copy2(REPO / "templates/submitter.toml.example", controller)
+        shutil.copy2(REPO / "templates/inventory.toml.example", controller / "SLURM")
+        copy_executor_programs(executor)
+        copy_files(REPO / "templates", executor / "nodes", ("executor.toml.example",))
+        copy_files(SUBMITTER, local, ("local_server.py", "submission_protocol.py"))
+        shutil.copy2(SUBMITTER / "compute_client.py", local / "compute_submitter.py")
+        shutil.copy2(REPO / "templates/local_server.toml.example", local / "compute_submitter.toml.example")
+        shutil.copy2(REPO / "deployment/local-server.md", local / "README.md")
+        shutil.copy2(REPO / "deployment/layout.md", roles / "README.md")
+        for file in roles.rglob("*"):
+            if file.is_file():
+                target = root / file.relative_to(roles)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                file.replace(target)
+        if not workspace.exists():
+            # Publish the example once. Future exports never write into user projects.
+            sample = REPO / "examples/workspace"
+            seed = staging / "workspace"
+            copy_files(sample, seed, ("README.md", "submit.py"))
+            copy_files(sample / "cluster_job", seed / "cluster_job", ("run.py",))
+            copy_files(sample / "cluster_job/data", seed / "cluster_job/data", ("matrix_input.json",))
+            copy_files(sample / "tests", seed / "tests", ("test_demo.py",))
+            try:
+                seed.rename(workspace)
+            except OSError as error:
+                if error.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not workspace.is_dir():
+                    raise
 
 
 def deploy(args: argparse.Namespace) -> int:
@@ -120,6 +181,8 @@ def deploy(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     roles = parser.add_subparsers(dest="component", required=True)
+    layout = roles.add_parser("layout", help="export separate controller, executor, local service and user workspace folders")
+    layout.add_argument("--root", type=Path, required=True, help="destination of the server/ and user/ folders")
     core = roles.add_parser("core", help="deploy the controller, Slurm and Runner management")
     executor = roles.add_parser("executor", help="deploy an executor on the current device")
     for role in (core, executor):
@@ -137,6 +200,9 @@ def main() -> int:
     executor.add_argument("--root", type=Path, help="override the local executor root")
     args = parser.parse_args()
     try:
+        if args.component == "layout":
+            export_layout(args.root)
+            return 0
         if os.getuid() == 0:
             raise ValueError("deploy with the ordinary CI user, not root")
         return deploy(args)

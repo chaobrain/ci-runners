@@ -6,12 +6,13 @@ V3 使用 External Slurm 分配资源，由普通用户运行的提交器协调�
 
 ```text
 ci_runner_v3/
-├── submitter/     # 提交、调度、SSH、报告和 test map
+├── submitter/     # CI 与算例提交器、用户本地服务、调度、SSH、报告和 test map
 └── executor/      # 执行器、Job worker 和 pytest 进度
 SLURM/             # 用户态 Slurm 构建及配置
 runner/            # GitHub 控制 Runner 管理
 deployment/       # 唯一部署入口及安装实现
 templates/        # 通用配置模板
+examples/workspace/ # 用户工作区模板，包含矩阵算例、输入和测试
 docs/             # V3 架构文档
 config/           # 本地实际配置（Git 忽略）
 vendor/           # 上游固定版本分发材料（Git 忽略）
@@ -31,6 +32,29 @@ python3 deployment/deploy.py executor --node node-a --root /path/to/ci_runner --
 详细步骤见 [部署说明](deployment/README.md)、[计算模块说明](ci_runner_v3/README.md) 和 [V3 架构](docs/ci-runners_v3.md)。
 
 ## 本地验证
+
+从开发源码根目录生成服务器与用户的四个交付目录。从本工作区的源码检出位置，以下命令将它们放到 `compute_test/working_dir/`。
+
+```bash
+python3 deployment/deploy.py layout --root ../../working_dir
+```
+
+控制器和执行器各自带有独立的安装入口。用户的本地服务提供可运行的 Unix Socket 转发和算例 CLI，工作区可单独编辑。重复导出保留已有工作区和实际配置。
+
+第四阶段可以在当前目录独立验收。下面的命令启动两个本地 Executor 进程、CI 与算例的 Unix socket，并在临时目录里运行真实 Worker 和测试命令。测试按原生 Slurm 的提交、查询和取消接口模拟分配，结束时清理临时数据。
+
+```bash
+python3 -B ci_runner_v3/submitter/stage4_test.py -v
+```
+
+在已运行用户级 systemd 的 Linux 主机，可复验同节点 A、B 的进程隔离。此项会为测试 Job 创建临时 scope，并检查 B 的子进程所属 cgroup。
+
+```bash
+RUNNER_TEST_REAL_SCOPES=1 python3 -B ci_runner_v3/submitter/stage4_test.py \
+  TaskControlTest.test_running_cancel_stops_only_b_and_its_child -v
+```
+
+算例 CLI 的单 Task 查询、取消、终端接回和结果文件见[使用说明](docs/ci-runners_v3.md#算例的查询取消与实时终端)。
 
 仓库自身的 GitHub Actions `test` 工作流在 GitHub 托管的 Linux Runner 上使用 Python 3.13 和 3.14 并行运行提交器和执行器的离线单元测试，不需要真实 Slurm、GPU 或设备配置。为兼容 `main` 的现有必需检查，汇总 Job 暂时保留 `unit (3.12)` 名称；只有两种 Python 版本的提交器和执行器测试全部通过，该检查才通过。
 

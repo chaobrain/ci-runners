@@ -798,6 +798,54 @@ class ExecutorTests(unittest.TestCase):
             self.assertFalse(device.executor_jobs_by_slurm_id[2].cancel_requested)
             self.assert_workflow_resources(device, "two", present=True)
 
+    def test_compute_cancel_checks_all_ids_and_waits_for_worker_ready(self):
+        async def exercise(root):
+            device = executor.Executor(self.config(root))
+            device.send_to_submitter = AsyncMock()
+            for job_id in (1, 2):
+                device.accept_assigned_job(assigned_job(job_id, "one", "repo") |
+                                           {"source": "compute", "python_path": sys.executable})
+            device.accept_assigned_job(assigned_job(3, "ci", "repo"))
+            target = device.executor_jobs_by_slurm_id[2]
+            target.job_worker_process = Mock(returncode=None)
+            reader = device.submitter_read_stream = asyncio.StreamReader()
+            for workflow, task, job in [("one", "test-1", 2), ("other", "test-2", 2),
+                                        ("ci", "test-3", 3), ("one", "test-2", 2)]:
+                reader.feed_data((json.dumps({"type": "cancel_task", "workflow_id": workflow, "task_id": task,
+                                              "job_id": job}) + "\n").encode())
+            reader.feed_eof()
+            await device.receive_submitter_messages()
+            self.assertEqual([args.args[0]["type"] for args in device.send_to_submitter.await_args_list],
+                             ["cancel_task_error"] * 3)
+            self.assertEqual([job.cancel_requested for job in device.executor_jobs_by_slurm_id.values()],
+                             [False, True, False])
+            target.job_worker_process.terminate.assert_not_called()
+            self.assertEqual(target.startup_exit_code(), 143)
+            target.worker_ready = True
+            device.stop_requested_job(target)
+            target.job_worker_process.terminate.assert_called_once_with()
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory)))
+
+    def test_completion_receipt_survives_a_failed_final_console_write(self):
+        async def exercise(root):
+            device = executor.Executor(self.config(root))
+            device.accept_assigned_job(assigned_job(17, "one", "repo") |
+                                       {"source": "compute", "python_path": sys.executable, "stream_console": True})
+            job = device.executor_jobs_by_slurm_id[17]
+            device.create_job_result_dir(job)
+            (job.job_result_dir / "console.log").write_bytes(b"last\n")
+            device.send_to_submitter = AsyncMock(side_effect=BrokenPipeError)
+            with self.assertRaises(BrokenPipeError):
+                await device.record_job_completion(job, 143)
+            self.assertEqual(device.send_to_submitter.await_args.args[0]["type"], "console")
+            report = executor.read_task_outcome(device.paths, "one", "test-17", 17)
+            self.assertEqual((report["exit_code"], report["cancelled"]), (143, False))
+            with self.assertRaises(ValueError):
+                executor.read_task_outcome(device.paths, "one", "other", 17)
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory)))
+
     def test_report_transfer_keeps_progress_running(self):
         async def exercise(root):
             device = executor.Executor(self.config(root))
@@ -1130,6 +1178,20 @@ print(json.dumps({
 
 
 class WorkerTests(unittest.TestCase):
+    def test_ci_worker_uses_only_the_declared_pytest_events(self):
+        for filename in (None, "artifacts/custom.jsonl"):
+            with self.subTest(filename=filename), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                command = [sys.executable, "-c",
+                           'import os,pathlib; path=os.environ.get("CI_PYTEST_EVENT_FILE"); '
+                           'print(pathlib.Path(path).relative_to(os.environ["CI_JOB_RESULT_DIR"]) if path else "plain")']
+                spec = self.job_spec(root, command) | {"pytest_event_file": filename}
+                run = subprocess.run([sys.executable, job_worker.__file__], input=json.dumps(spec), text=True,
+                                     capture_output=True, env=self.worker_environment(root), check=True)
+                messages = [json.loads(line)["type"] for line in run.stdout.splitlines()]
+                self.assertEqual(messages, ["progress", "progress", "done"] if filename else ["started", "done"])
+                self.assertEqual((root / "job/console.log").read_text().strip(), filename or "plain")
+
     def test_subtest_failure_and_native_session_counts(self):
         progress = job_worker.PytestProgress()
         for outcome in ("passed", "failed", "passed"):

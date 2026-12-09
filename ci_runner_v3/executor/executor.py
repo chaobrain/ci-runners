@@ -3,11 +3,13 @@
 
 import argparse
 import asyncio
+import base64
 import fcntl
 import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -74,6 +76,9 @@ class ExecutorPaths:
     def workflow_source(self, workflow_id) -> Path:
         return self.workflow_source_root / checked_path_segment(workflow_id)
 
+    def outcome_path(self, workflow_id, job_id):
+        return self.ci_task_root / "outcomes" / checked_path_segment(workflow_id) / str(int(job_id))
+
     def workflow_source_lock(self, workflow_id) -> Path:
         return self.workflow_source_root / ".locks" / f"{checked_path_segment(workflow_id)}.lock"
 
@@ -108,6 +113,13 @@ class JobState:
     failure_kind: str | None = None
     exclusive: bool = False
     deadline_epoch: float | None = None
+    python_path: str | None = None
+    worker_ready: bool = False
+    stopped_by_request: bool = False
+    stream_console: bool = False
+    pytest_event_file: str | None = "results/pytest-events.jsonl"
+    console_offset: int = 0
+    console_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def startup_exit_code(self):
         if self.cancel_requested:
@@ -115,6 +127,15 @@ class JobState:
         if self.deadline_epoch is not None and time() >= self.deadline_epoch:
             return 124
         return None
+
+    def console_end(self):
+        if self.job_result_dir is None:
+            return 0
+        try:
+            info = (self.job_result_dir / "console.log").lstat()
+        except FileNotFoundError:
+            return 0
+        return info.st_size if stat.S_ISREG(info.st_mode) else 0
 
 
 @dataclass
@@ -126,6 +147,7 @@ class DeviceWorkflow:
     source_ready: bool = False
     environment_ready: bool = False
     closed: bool = False
+    python_path: str | None = None
 
 
 class AdmissionQueue:
@@ -274,9 +296,26 @@ def ensure_shared_venv(config: ExecutorConfig, paths: WorkflowEnvironmentPaths, 
     return paths.venv_python
 
 
-def send_device_workflow_report(config, workflow_id, output_stream):
-    device_workflow_result_dir = (ExecutorPaths.from_config(config).device_workflow_result_root /
-                                  checked_path_segment(workflow_id))
+def read_task_outcome(paths, workflow_id, task_id, job_id):
+    report = json.loads(paths.outcome_path(workflow_id, job_id).read_text())
+    if (report["workflow_id"], report["task_id"], report["job_id"]) != (workflow_id, task_id, job_id):
+        raise ValueError("completion receipt does not match this task")
+    return report
+
+
+def send_device_workflow_report(config, workflow_id, output_stream, completed_tasks=None):
+    paths = ExecutorPaths.from_config(config)
+    device_workflow_result_dir = paths.device_workflow_result_root / checked_path_segment(workflow_id)
+    if completed_tasks is None:
+        directories = sorted(device_workflow_result_dir.iterdir())
+    else:
+        # The control stream closed before finish/report_ready. Each receipt
+        # identifies a completed job, whose files may already have been moved.
+        directories = []
+        for task_id, job_id in completed_tasks:
+            read_task_outcome(paths, workflow_id, task_id, job_id)
+            collected = device_workflow_result_dir / str(job_id)
+            directories.append(collected if collected.is_dir() else paths.ci_task_root / str(job_id))
 
     def report_files(member):
         parts = Path(member.name).parts
@@ -286,7 +325,7 @@ def send_device_workflow_report(config, workflow_id, output_stream):
         return None if len(parts) > 1 and parts[1] == "scratch" else member
 
     with tarfile.open(fileobj=output_stream, mode="w|") as archive:
-        for job_dir in sorted(device_workflow_result_dir.iterdir()):
+        for job_dir in directories:
             archive.add(job_dir, arcname=job_dir.name, filter=report_files)
 
 
@@ -353,6 +392,20 @@ class Executor:
                 self.accept_assigned_job(message)
             elif message_type == "cancel":
                 self.stop_cancelled_workflow_jobs(message["workflow_id"])
+            elif message_type == "cancel_task":
+                job = self.executor_jobs_by_slurm_id.get(message["job_id"])
+                if (job is None or job.python_path is None or
+                        (job.workflow_id, job.ci_task_id) != (message["workflow_id"], message["task_id"])):
+                    await self.send_to_submitter({**message, "type": "cancel_task_error"})
+                elif job.execution_exit_code is None:
+                    self.stop_requested_job(job)
+                # The original done is already on this reliable stream, or is
+                # waiting behind its last console bytes. Never send it early.
+            elif message_type == "console_boundary":
+                ends = {str(job_id): job.console_end() for job_id in message["job_ids"]
+                        if (job := self.executor_jobs_by_slurm_id.get(job_id)) and job.workflow_id == message["workflow_id"]}
+                await self.send_to_submitter({"type": "console_boundary", "subscription_id": message["subscription_id"],
+                                              "ends": ends})
             elif message_type == "finish":
                 self.queue_workflow_report(message["workflow_id"])
             elif message_type == "source_ready":
@@ -374,6 +427,11 @@ class Executor:
         if workflow_id in self.finished_workflow_ids:
             raise ValueError(f"Workflow has already finished: {workflow_id}")
         workflow = self.device_workflows_by_id.get(workflow_id)
+        python_path = None
+        if assigned_job.get("source") == "compute":
+            python_path = assigned_job["python_path"]
+            if not isinstance(python_path, str) or not Path(python_path).is_absolute():
+                raise ValueError("invalid compute interpreter path")
         exclusive = assigned_job.get("exclusive", False)
         if type(exclusive) is not bool:
             raise ValueError("Task exclusive must be a boolean")
@@ -388,6 +446,8 @@ class Executor:
         if workflow is not None:
             if workflow.closed:
                 raise ValueError(f"Workflow has already finished: {workflow_id}")
+            if workflow.python_path != python_path:
+                raise ValueError(f"Workflow interpreter changed: {workflow_id}")
             if workflow.repository_name != repository_name:
                 raise ValueError(f"Workflow repository changed: {workflow_id}")
         job = JobState(
@@ -399,10 +459,13 @@ class Executor:
             task_environment=assigned_job["env"],
             task_inputs=assigned_job.get("task_inputs", {}),
             slurm_allocation=assigned_job["allocation"],
-            exclusive=exclusive, deadline_epoch=deadline_epoch,
+            exclusive=exclusive, deadline_epoch=deadline_epoch, python_path=python_path,
+            stream_console=assigned_job.get("stream_console") is True,
+            pytest_event_file=assigned_job.get("pytest_event_file", "results/pytest-events.jsonl"),
         )
         if workflow is None:
-            workflow = DeviceWorkflow(repository_name, [], self.paths.device_workflow_result_root / workflow_id)
+            workflow = DeviceWorkflow(repository_name, [], self.paths.device_workflow_result_root / workflow_id,
+                                      python_path=python_path)
             self.device_workflows_by_id[workflow_id] = workflow
         workflow.slurm_job_ids.append(slurm_job_id)
         self.executor_jobs_by_slurm_id[slurm_job_id] = job
@@ -426,14 +489,19 @@ class Executor:
             return
         for slurm_job_id in workflow.slurm_job_ids:
             job = self.executor_jobs_by_slurm_id[slurm_job_id]
-            if job.execution_exit_code is not None:
-                continue
-            job.cancel_requested = True
-            if job.job_worker_process is not None and job.job_worker_process.returncode is None:
-                try:
-                    job.job_worker_process.terminate()
-                except ProcessLookupError:
-                    pass
+            self.stop_requested_job(job)
+
+    def stop_requested_job(self, job):
+        if job.execution_exit_code is not None:
+            return
+        job.cancel_requested = True
+        if job.python_path is not None and not job.worker_ready:
+            return
+        if job.job_worker_process is not None and job.job_worker_process.returncode is None:
+            try:
+                job.job_worker_process.terminate()
+            except ProcessLookupError:
+                pass
 
     def create_job_result_dir(self, job):
         job.job_result_dir = self.paths.ci_task_root / str(job.slurm_job_id)
@@ -469,14 +537,17 @@ class Executor:
             "workflow_id": job.workflow_id,
             "repository_source_dir": str(job.repository_source_dir),
             "job_result_dir": str(job.job_result_dir),
-            "shared_venv_python": str(workflow_paths.venv_python),
-            "pip_lock_path": str(workflow_paths.pip_lock_path),
-            "venv_scope": "workflow",
             "task_command": job.task_command,
             "task_environment": job.task_environment,
             "task_inputs": job.task_inputs,
             "local_job_resources": job.local_job_resources,
         }
+        if job.python_path is not None:
+            spec.update(source="compute", python_path=job.python_path)
+        else:
+            spec.update(shared_venv_python=str(workflow_paths.venv_python),
+                        pip_lock_path=str(workflow_paths.pip_lock_path), venv_scope="workflow",
+                        pytest_event_file=job.pytest_event_file)
         if job.exclusive:
             spec.update(exclusive=True, deadline_epoch=job.deadline_epoch)
         return spec
@@ -492,14 +563,19 @@ class Executor:
                 if job.startup_exit_code() is None:
                     await self.ensure_local_repository_source(job)
                     if job.startup_exit_code() is None:
-                        await asyncio.to_thread(ensure_shared_venv, self.config, workflow_paths,
-                                                already_ready=workflow.environment_ready)
-                        workflow.environment_ready = True
+                        if job.python_path is not None:
+                            if not Path(job.python_path).is_file() or not os.access(job.python_path, os.X_OK):
+                                raise ValueError(f"compute interpreter is not executable: {job.python_path}")
+                        else:
+                            await asyncio.to_thread(ensure_shared_venv, self.config, workflow_paths,
+                                                    already_ready=workflow.environment_ready)
+                            workflow.environment_ready = True
                         job.local_job_resources = resolve_local_job_resources(job.slurm_allocation, self.config)
                 exit_code = job.startup_exit_code()
                 if exit_code is not None:
+                    job.stopped_by_request = job.cancel_requested
                     reason = "cancelled" if exit_code == 143 else "timed out"
-                    (job.job_result_dir / "console.log").write_text(f"CI workflow {reason} before job launch.\n")
+                    (job.job_result_dir / "console.log").write_text(f"Task {reason} before job launch.\n")
                     await self.record_job_completion(job, exit_code)
                 else:
                     await self.launch_job_worker(job, self.build_job_spec(job, workflow_paths))
@@ -517,8 +593,13 @@ class Executor:
                     with (job.job_result_dir / "console.log").open("a", encoding="utf-8") as log:
                         print(f"Executor: {error}", file=log)
                 if job.execution_exit_code is None:
-                    await self.record_job_completion(job, 143 if job.cancel_requested else 1,
-                                                     None if job.cancel_requested else "infrastructure")
+                    if job.cancel_requested and job.python_path is None:
+                        await self.record_job_completion(job, 143)
+                    else:
+                        if job.python_path is not None and job.job_worker_process is not None:
+                            await asyncio.to_thread(confirm_scope_stopped, job_scope_name(
+                                job.slurm_job_id, job.job_worker_process.pid))
+                        await self.record_job_completion(job, 1, "infrastructure")
             finally:
                 self.pending_job_queue.task_done()
 
@@ -536,10 +617,7 @@ class Executor:
         await self.send_job_spec_to_worker(job.job_worker_process, job_spec)
         job.worker_monitor = asyncio.create_task(self.receive_job_worker_messages(job))
         if job.cancel_requested:
-            try:
-                job.job_worker_process.terminate()
-            except ProcessLookupError:
-                pass
+            self.stop_requested_job(job)
 
     async def stop_job_worker(self, job):
         process = job.job_worker_process
@@ -583,7 +661,13 @@ class Executor:
         try:
             async for line in process.stdout:
                 message = json.loads(line)
-                if message["type"] == "progress":
+                if message["type"] == "worker_ready" and job.python_path is not None:
+                    job.worker_ready = True
+                    if job.cancel_requested:
+                        self.stop_requested_job(job)
+                elif message["type"] == "started":
+                    await self.send_to_submitter({"type": "started", "job_id": job.slurm_job_id})
+                elif message["type"] == "progress":
                     first = not job.latest_pytest_progress
                     self.record_job_progress(job, message["progress"])
                     if first:
@@ -593,6 +677,7 @@ class Executor:
                 elif message["type"] == "done":
                     exit_code = int(message["exit_code"])
                     failure_kind = message.get("failure_kind")
+                    job.stopped_by_request = message.get("cancelled") is True
                 else:
                     raise ValueError(f"Unknown worker message: {message['type']}")
         except Exception as error:
@@ -615,30 +700,75 @@ class Executor:
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
             exit_code = (128 - returncode if returncode < 0 else returncode) or 1
             failure_kind = "infrastructure"
-        if job.cancel_requested:
+        if job.cancel_requested and job.python_path is not None:
+            # Loss of contact with systemd is not proof that descendants
+            # stopped. Keep the allocation until this exact scope is dead.
+            while True:
+                try:
+                    await asyncio.to_thread(confirm_scope_stopped, job_scope_name(job.slurm_job_id, process.pid))
+                    break
+                except ScopeCleanupError:
+                    await asyncio.sleep(PROGRESS_INTERVAL)
+        if job.cancel_requested and job.python_path is None:
             exit_code = 143
             failure_kind = None
         await self.record_job_completion(job, exit_code, failure_kind)
 
-    async def send_job_done_to_submitter(self, job):
-        message = {"type": "done", "job_id": job.slurm_job_id, "exit_code": job.execution_exit_code}
-        if job.failure_kind:
-            message["failure_kind"] = job.failure_kind
-        await self.send_to_submitter(message)
+    async def flush_console(self, job):
+        if not job.stream_console:
+            return
+        async with job.console_lock:
+            end = job.console_end()
+            if end <= job.console_offset:
+                return
+            target = job.job_result_dir / "console.log"
+            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    return
+                stream.seek(job.console_offset)
+                while job.console_offset < end:
+                    data = stream.read(min(48 * 1024, end - job.console_offset))
+                    if not data:
+                        break
+                    await self.send_to_submitter({"type": "console", "job_id": job.slurm_job_id,
+                                                  "offset": job.console_offset,
+                                                  "data": base64.b64encode(data).decode("ascii")})
+                    job.console_offset += len(data)
+                    await asyncio.sleep(0)  # Allow cancel and boundary messages during a large flush.
 
     async def record_job_completion(self, job, exit_code, failure_kind=None):
         job.execution_exit_code = exit_code
         job.failure_kind = failure_kind
+        message = {"type": "done", "job_id": job.slurm_job_id, "exit_code": exit_code}
+        if failure_kind:
+            message["failure_kind"] = failure_kind
+        if job.python_path is not None:
+            message["cancelled"] = job.stopped_by_request
+            # A failed final console/control write must still leave independent
+            # evidence for an outstanding cancellation of this exact task.
+            receipt = self.paths.outcome_path(job.workflow_id, job.slurm_job_id)
+            try:
+                receipt.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                temp = receipt.with_suffix(".tmp")
+                temp.write_text(json.dumps({**message, "workflow_id": job.workflow_id, "task_id": job.ci_task_id}))
+                temp.replace(receipt)
+            except OSError as error:
+                print(f"Could not save completion receipt for job {job.slurm_job_id}: {error}", file=sys.stderr)
+        await self.flush_console(job)
         if job.latest_pytest_progress:
             await self.send_to_submitter({"type": "progress", "jobs": [
                 {"job_id": job.slurm_job_id, "progress": job.latest_pytest_progress},
             ]})
-        await self.send_job_done_to_submitter(job)
+        await self.send_to_submitter(message)
         self.admission_changed()
 
     async def report_executor_progress(self):
         while True:
             await asyncio.sleep(PROGRESS_INTERVAL)
+            for job in tuple(self.executor_jobs_by_slurm_id.values()):
+                if job.execution_exit_code is None:
+                    await self.flush_console(job)
             jobs = [
                 {"job_id": job.slurm_job_id, "progress": job.latest_pytest_progress}
                 for job in self.executor_jobs_by_slurm_id.values()
@@ -742,11 +872,12 @@ class Executor:
         # Only called after all jobs have stopped and this report is acknowledged.
         # Cleanup is independent of other workflows and never removes ci_task/.
         errors = []
-        for path in (
-            self.paths.workflow_source(workflow_id),
-            self.paths.workflow_environment(workflow_id).venv_dir.parent,
-            workflow.device_workflow_result_dir,
-        ):
+        directories = [self.paths.workflow_source(workflow_id), workflow.device_workflow_result_dir]
+        if workflow.python_path is None:
+            directories.append(self.paths.workflow_environment(workflow_id).venv_dir.parent)
+        else:
+            directories.append(self.paths.ci_task_root / "outcomes" / workflow_id)
+        for path in directories:
             try:
                 shutil.rmtree(path)
             except FileNotFoundError:
@@ -813,13 +944,21 @@ def main():
     receive_source.add_argument("workflow_id")
     send_report = commands.add_parser("send-report", help="Write a completed workflow report tar stream to stdout")
     send_report.add_argument("workflow_id")
+    send_report.add_argument("--from-receipts", action="store_true")
+    outcome = commands.add_parser("task-outcome")
+    outcome.add_argument("workflow_id")
+    outcome.add_argument("task_id")
+    outcome.add_argument("job_id", type=int)
     args = parser.parse_args()
     try:
         config = load_executor_config(args.config)
         if args.command == "receive-source":
             receive_repository_source(config, args.repository, args.workflow_id, sys.stdin.buffer)
         elif args.command == "send-report":
-            send_device_workflow_report(config, args.workflow_id, sys.stdout.buffer)
+            tasks = json.load(sys.stdin) if args.from_receipts else None
+            send_device_workflow_report(config, args.workflow_id, sys.stdout.buffer, tasks)
+        elif args.command == "task-outcome":
+            print(json.dumps(read_task_outcome(ExecutorPaths.from_config(config), args.workflow_id, args.task_id, args.job_id)))
         else:
             asyncio.run(run_executor(config))
     except (OSError, ValueError, KeyError, ConnectionError, tarfile.TarError, subprocess.CalledProcessError,

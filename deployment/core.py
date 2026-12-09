@@ -130,7 +130,8 @@ def install_client_files(root: Path, source: Path) -> None:
     """Install the V3 map store and compatible CLI without touching the daemon."""
     target = root / "runner" / "submitter"
     (root / "persistent" / "test_maps").mkdir(parents=True, exist_ok=True)
-    for name in ("test_map_store.py", "ci_pytest_progress.py", "workflow_report.py", "ci_slurm_output.py", "submitter.py"):
+    for name in ("test_map_store.py", "ci_pytest_progress.py", "workflow_report.py", "ci_slurm_output.py",
+                 "submission_protocol.py", "compute_client.py", "scheduler.py", "compute_submitter.py", "submitter.py"):
         origin = source / name
         if name == "ci_pytest_progress.py" and not origin.is_file():
             # In a source checkout this module is shared with the executor;
@@ -158,6 +159,17 @@ def install_submitter(root: Path, source: Path) -> None:
     # imports a partially copied module and the deploying user owns the copy.
     install_client_files(root, source)
     config_path.write_text(config_text, encoding="utf-8")
+    shutil.copy2(source / "compute_submitter.toml.example", target)
+    compute_config = source / "compute_submitter.toml"
+    if compute_config.is_file():
+        contents = compute_config.read_bytes()
+        try:
+            fd = os.open(target / "compute_submitter.toml", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(contents)
 
 
 def create_launcher(path: Path, body: str) -> None:

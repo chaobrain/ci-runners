@@ -1,0 +1,4 @@
+# Copy to the user's compute_submitter.toml.
+# By default, the local listener and CLI use compute_submitter.sock next to this file.
+# socket_path = "/absolute/path/to/user/compute_submitter.sock"
+controller_socket_path = "/path/to/ci_runner_core/runner/submitter/compute_submitter.sock"

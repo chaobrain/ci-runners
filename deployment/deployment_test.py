@@ -1,11 +1,15 @@
 """Exercise the unified deployment entry without connecting to a cluster."""
+import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 from unittest.mock import Mock, patch
@@ -132,16 +136,58 @@ class DeploymentTest(unittest.TestCase):
         self.assertIn("Missing executor bundle file: gpu_occupancy.py", result.stderr)
         self.assertFalse(root.exists())
 
+    def assert_installed_entries(self, target):
+        for name in ("scheduler.py", "compute_submitter.py"):
+            self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/submitter" / name).read_bytes())
+        result = subprocess.run([sys.executable, "-E", str(target / "submitter.py"), "--help"],
+                                cwd=self.root, check=True, capture_output=True, text=True)
+        self.assertIn("{serve,status,submit}", result.stdout)
+        result = subprocess.run([sys.executable, "-E", str(target / "compute_submitter.py"), "submit", "--help"],
+                                cwd=self.root, check=True, capture_output=True, text=True)
+        self.assertIn("--output-format {jsonl}", result.stdout)
+
+    def test_role_layout_installs_independently_and_preserves_user_workspace(self):
+        layout = self.root / "layout"
+        self.run_deploy("layout", "--root", layout)
+        self.assertEqual(sorted(p.name for p in layout.iterdir() if p.is_dir()), ["server", "user"])
+        self.assertEqual(sorted(p.name for p in (layout / "server").iterdir()), ["controller", "executor"])
+        self.assertEqual(sorted(p.name for p in (layout / "user").iterdir()), ["local_server", "workspace"])
+        controller = layout / "server/controller"
+        node = layout / "server/executor"
+        local = layout / "user/local_server"
+        workspace = layout / "user/workspace"
+        self.assertEqual({p.name for p in local.glob("*.py")}, {"local_server.py", "compute_submitter.py", "submission_protocol.py"})
+        self.assertTrue((workspace / "cluster_job/data/matrix_input.json").is_file())
+        (workspace / "submit.py").write_text("# customized\n")
+        (workspace / "cluster_job/run.py").unlink()
+        (local / "compute_submitter.toml").write_text('socket_path = "/example/user.sock"\n')
+        shutil.copy2(self.config / "submitter.toml", controller)
+        shutil.copy2(self.config / "inventory.toml", controller / "SLURM")
+        shutil.copy2(self.config / "nodes/node-a.toml", node / "nodes")
+        self.run_deploy("layout", "--root", layout)
+        self.assertEqual((workspace / "submit.py").read_text(), "# customized\n")
+        self.assertFalse((workspace / "cluster_job/run.py").exists())
+        self.assertEqual((local / "compute_submitter.toml").read_text(), 'socket_path = "/example/user.sock"\n')
+        for source, args in [(controller, ["--root", str(self.root / "core"), "--layout-only"]),
+                             (node, ["--root", str(self.root / "node"), "--node", "node-a"])]:
+            subprocess.run([sys.executable, "-E", str(source / "deploy.py"), *args, "--python", sys.executable],
+                           cwd=self.root, check=True, capture_output=True, text=True)
+        self.assert_installed_entries(self.root / "core/runner/submitter")
+        self.assertTrue((self.root / "node/executor/run.sh").is_file())
+
     def test_map_only_requires_no_vendor_and_preserves_existing_configuration(self):
         root = self.root / "core"
         target = root / "runner/submitter"
         target.mkdir(parents=True)
         (target / "submitter.toml").write_text("existing = true\n")
+        (target / "compute_submitter.toml").write_text("default_waiting_limit = 7\n[users]\n")
         self.run_deploy("core", "--root", root, "--map-store-only",
                         "--config-dir", self.root / "missing-config", "--vendor-dir", self.root / "missing-vendor")
         self.assertEqual((target / "submitter.toml").read_text(), "existing = true\n")
+        self.assertEqual((target / "compute_submitter.toml").read_text(), "default_waiting_limit = 7\n[users]\n")
         self.assertTrue((root / "persistent/test_maps").is_dir())
         self.assertFalse((root / "slurm").exists())
+        self.assert_installed_entries(target)
         for name in ("submitter.py", "test_map_store.py", "workflow_report.py", "ci_slurm_output.py"):
             self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/submitter" / name).read_bytes())
         self.assertEqual((target / "ci_pytest_progress.py").read_bytes(),
@@ -157,8 +203,24 @@ class DeploymentTest(unittest.TestCase):
         (runner / "link").symlink_to("run.sh")
         (vendor / "slurm-26.11.0.tar.bz2").touch()
         (self.config / "token.txt").write_text("not for installation")
+        compute = self.config / "compute_submitter.toml"
+        compute.write_text('default_waiting_limit = 3\n[users.example]\ntoken_sha256 = "' + "a" * 64 + '"\n')
         bundle = self.root / "bundle"
         prepare_core(bundle, self.config, vendor, False)
+        controller = self.root / "controller"
+        subprocess.run([sys.executable, str(bundle / "deploy.py"), "--root", str(controller), "--layout-only"],
+                       cwd=self.root, check=True, capture_output=True, text=True)
+        target = controller / "runner/submitter"
+        self.assert_installed_entries(target)
+        self.assertEqual((target / "compute_submitter.toml.example").read_bytes(),
+                         (REPO / "templates/compute_submitter.toml.example").read_bytes())
+        installed = target / "compute_submitter.toml"
+        self.assertEqual(installed.read_bytes(), compute.read_bytes())
+        self.assertEqual(installed.stat().st_mode & 0o777, 0o600)
+        installed.write_text("default_waiting_limit = 8\n[users]\n")
+        subprocess.run([sys.executable, str(bundle / "deploy.py"), "--root", str(controller), "--layout-only"],
+                       cwd=self.root, check=True, capture_output=True, text=True)
+        self.assertEqual(installed.read_text(), "default_waiting_limit = 8\n[users]\n")
         self.assertEqual((bundle / "submitter.toml").read_bytes(), (self.config / "submitter.toml").read_bytes())
         self.assertEqual((bundle / "SLURM/inventory.toml").read_bytes(), (self.config / "inventory.toml").read_bytes())
         self.assertFalse((bundle / "token.txt").exists())
@@ -170,6 +232,71 @@ class DeploymentTest(unittest.TestCase):
         (runner / ".credentials").touch()
         with self.assertRaisesRegex(ValueError, "not clean"):
             prepare_core(self.root / "dirty-bundle", self.config, vendor, False)
+
+    def test_installed_daemon_admits_both_installed_clients_through_separate_sockets(self):
+        core = self.root / "core"
+        target = core / "runner/submitter"
+        target.mkdir(parents=True)
+        slurm_bin = core / "slurm/bin"
+        slurm_bin.mkdir(parents=True)
+        settings = (self.config / "submitter.toml").read_text().replace("/path/to/ci_runner_core", str(core))
+        (target / "submitter.toml").write_text(settings.replace("poll_interval = 5", "poll_interval = 0.02"))
+        self.run_deploy("core", "--root", core, "--map-store-only")
+        self.assertFalse((target / "compute_submitter.toml").exists())
+        token = secrets.token_hex(32)
+        credential = self.root / "credential"
+        credential.write_text(token + "\n")
+        (target / "compute_submitter.toml").write_text(
+            'default_waiting_limit = 1\n[users.example]\ntoken_sha256 = "' + hashlib.sha256(token.encode()).hexdigest() + '"\n'
+        )
+        (slurm_bin / "scontrol").write_text(
+            "#!/bin/sh\necho 'NodeName=node-a Gres=(null) AvailableFeatures=ci_general ActiveFeatures=ci_general'\n"
+        )
+        (slurm_bin / "sbatch").write_text("#!/bin/sh\necho 'fixture rejected job' >&2\nexit 1\n")
+        # A failed sbatch may have lost its reply. This cluster accepted no job.
+        (slurm_bin / "squeue").write_text("#!/bin/sh\nexit 0\n")
+        for binary in slurm_bin.iterdir():
+            binary.chmod(0o755)
+        project = self.root / "project"
+        project.mkdir()
+        task = {"command": ["true"], "resources": {"cpus": 1, "gpus": 0, "memory": "1G", "minutes": 1}}
+        plans = {
+            "compute_submitter.py": {"workflow_context": {"source": {"root": str(project)},
+                                                          "environment": {"python_path": sys.executable}}, "task_list": [task]},
+            "submitter.py": {"ci_workflow_context": {"ci_checkout_dir": str(project), "repository_name": "repo",
+                                                     "workflow_name": "build", "workflow_started_at": "20261127-120000"},
+                             "ci_task_list": [dict(task, task_id="ci-shard")]},
+        }
+        with subprocess.Popen([sys.executable, "-E", str(target / "submitter.py"), "serve"],
+                              cwd=project, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as daemon:
+            try:
+                deadline = time.monotonic() + 5
+                while not all((target / name).is_socket() for name in ("submitter.sock", "compute_submitter.sock")):
+                    if daemon.poll() is not None:
+                        self.fail(daemon.stderr.read())
+                    if time.monotonic() >= deadline:
+                        self.fail("installed daemon did not open both entry points")
+                    time.sleep(.02)
+                for name, plan in plans.items():
+                    env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPUTE_SUBMITTER_", "GITHUB_"))}
+                    if name.startswith("compute"):
+                        env["COMPUTE_SUBMITTER_TOKEN_FILE"] = str(credential)
+                    result = subprocess.run([sys.executable, "-E", str(target / name), "submit"], input=json.dumps(plan),
+                                            cwd=project, env=env, text=True, capture_output=True, timeout=8)
+                    messages = list(map(json.loads, result.stdout.splitlines()))
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertTrue(any("fixture rejected job" in error for error in messages[-1]["errors"]))
+                    journal = Path(messages[0]["report_dir"]) / "scheduler.jsonl"
+                    registration = json.loads(journal.read_text().splitlines()[0])
+                    if name.startswith("compute"):
+                        self.assertTrue(messages[0]["accepted"])
+                        self.assertEqual((registration["source"], registration["task_ids"]), ("compute", ["task-0"]))
+                    else:
+                        self.assertEqual(messages[0]["type"], "submitted")
+                        self.assertEqual((registration["source"], registration["task_ids"]), ("ci", ["ci-shard"]))
+            finally:
+                daemon.terminate()
+                daemon.wait(timeout=5)
 
     def test_executor_rejects_config_name_mismatch(self):
         shutil.copy2(self.config / "nodes/node-a.toml", self.config / "nodes/other.toml")

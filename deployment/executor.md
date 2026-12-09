@@ -2,6 +2,12 @@
 
 此文件也随执行器安装到 `<executor_root>/source/README.md`。实际安装由 `deployment/deploy.py executor` 完成。
 
+使用导出的 `server/executor/` 时，在节点上复制 `nodes/executor.toml.example` 为 `nodes/<节点名>.toml`。填写本机节点名、解释器和资源映射，在本目录执行
+
+```bash
+python3 deploy.py --node node-a --root /path/to/ci_runner --python /path/to/python3.13
+```
+
 ```text
 ci_runner/
 ├── source/                    # 执行器源码快照和本机节点配置

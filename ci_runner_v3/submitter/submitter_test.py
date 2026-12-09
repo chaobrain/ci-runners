@@ -16,27 +16,25 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID
 
-from submitter import (
+from submitter import Submitter, prepare_repository_source, query_resource_status, submit_ci_task_list
+from scheduler import (
     EXCLUSIVE_CLEANUP_GRACE_MINUTES,
     GENERAL_FEATURE,
     GPU_DRAIN_REASON,
     GPU_STATUS_TTL,
     NodeFeatures,
+    Scheduler,
     Slurm,
     SlurmJob,
-    Submitter,
     SubmitterConfig,
     collect_resource_status,
     executor_ssh_command,
     gpu_resources,
-    query_resource_status,
     parse_slurm_drained_gpus,
     parse_slurm_gpu_indices,
     parse_slurm_job_allocation,
     parse_slurm_node_features,
-    prepare_repository_source,
     slurm_resource_args,
-    submit_ci_task_list,
 )
 
 
@@ -139,7 +137,7 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
             f"slurm_conf_path = {json.dumps(str(settings.slurm_conf_path))}",
             f"executor_names = {json.dumps(sorted(settings.executor_names))}",
         ]))
-        service = Submitter(settings, self.slurm)
+        service = Submitter(Scheduler(settings, self.slurm))
         server = await asyncio.start_unix_server(service.handle_submitter_connection,
                                                 path=settings.submitter_socket_path)
         async with server:
@@ -151,8 +149,8 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(process.returncode, 0, stderr.decode())
             self.assertEqual(json.loads(stdout)["version"], 1)
             self.assertEqual(len(self.slurm.calls), 4)
-            self.assertFalse(service.workflows_by_id)
-            self.assertFalse(service.slurm_jobs_by_id)
+            self.assertFalse(service.scheduler.workflows_by_id)
+            self.assertFalse(service.scheduler.slurm_jobs_by_id)
             # Extra request parameters are rejected before any scheduler query.
             reader, writer = await asyncio.open_unix_connection(settings.submitter_socket_path)
             writer.write(b'{"type":"status","command":"unexpected"}\n')
@@ -164,7 +162,7 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.slurm.calls), 4)
 
     async def test_status_error_does_not_return_private_details(self):
-        service = Submitter(self.settings, self.slurm)
+        service = Submitter(Scheduler(self.settings, self.slurm))
         self.slurm.run = AsyncMock(side_effect=RuntimeError("private /path/details"))
         reader = asyncio.StreamReader()
         reader.feed_data(b'{"type":"status"}\n')
@@ -437,18 +435,19 @@ class SubmitterGpuOccupancyTest(unittest.IsolatedAsyncioTestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.slurm = GpuOccupancySlurm()
-        self.submitter = Submitter(config(Path(temporary.name)), self.slurm)
+        self.scheduler = Scheduler(config(Path(temporary.name)), self.slurm)
+        self.submitter = Submitter(self.scheduler)
 
     async def report(self, states):
         # Simulate the authenticated connection; no GPU management call
         # happens synchronously in the message handler.
-        self.submitter.executor_channels_by_name["node-a"] = MemoryWriter()
-        await self.submitter.handle_executor_message("node-a", {
+        self.scheduler.executor_channels_by_name["node-a"] = MemoryWriter()
+        await self.scheduler.handle_executor_message("node-a", {
             "type": "gpu_status", "gpus": states, "executor_name": "untrusted",
         })
 
     async def test_startup_unknown_drains_before_opening_submission_socket(self):
-        self.submitter.initialize_device_admission = AsyncMock()
+        self.scheduler.initialize_device_admission = AsyncMock()
 
         async def listen(*args, **kwargs):
             self.assertEqual(self.slurm.drained, {
@@ -470,142 +469,142 @@ class SubmitterGpuOccupancyTest(unittest.IsolatedAsyncioTestCase):
         listen.assert_not_awaited()
 
     async def test_busy_free_unknown_and_manual_drain_are_reconciled_without_duplicate_writes(self):
-        await self.submitter.initialize_gpu_occupancy()
+        await self.scheduler.initialize_gpu_occupancy()
         self.slurm.updates.clear()
         await self.report({"0": "busy", "1": "free", "2": "unknown", "3": "free"})
         self.assertFalse(self.slurm.updates)
-        await self.submitter.reconcile_gpu_occupancy()
+        await self.scheduler.reconcile_gpu_occupancy()
         self.assertEqual(self.slurm.updates, [("node-a", 3, False)])
-        await self.submitter.reconcile_gpu_occupancy()
+        await self.scheduler.reconcile_gpu_occupancy()
         self.assertEqual(self.slurm.updates, [("node-a", 3, False)])
         self.slurm.updates.clear()
         # An administrator changed a reason after the previous scan.
         self.slurm.drained[("node-a", 2)] = "ci_gpu_occupancy manual repair"
         await self.report({"0": "free", "1": "free", "2": "free", "3": "busy"})
-        await self.submitter.reconcile_gpu_occupancy()
+        await self.scheduler.reconcile_gpu_occupancy()
         self.assertEqual(self.slurm.updates, [("node-a", 0, False), ("node-a", 3, True)])
         self.assertEqual(self.slurm.drained[("node-a", 2)], "ci_gpu_occupancy manual repair")
         self.assertEqual(self.slurm.drained[("node-a", 1)], "manual")
 
     async def test_invalid_or_unreported_gpu_is_unknown_and_no_foreign_selectors_are_used(self):
-        await self.submitter.initialize_gpu_occupancy()
+        await self.scheduler.initialize_gpu_occupancy()
         await self.report({"0": "free", "1": [], "2": "incorrect"})
-        await self.submitter.reconcile_gpu_occupancy()
+        await self.scheduler.reconcile_gpu_occupancy()
         self.assertNotIn(("node-a", 0), self.slurm.drained)
         self.assertIn(("node-a", 3), self.slurm.drained)
         self.slurm.updates.clear()
         await self.report({"0": "free", "99": "free"})
-        await self.submitter.reconcile_gpu_occupancy()
+        await self.scheduler.reconcile_gpu_occupancy()
         self.assertEqual(self.slurm.updates, [("node-a", 0, True)])
-        self.assertEqual(self.submitter.gpu_status["node-a"][1], dict.fromkeys(range(4), "unknown"))
+        self.assertEqual(self.scheduler.gpu_status["node-a"][1], dict.fromkeys(range(4), "unknown"))
 
     async def test_disabled_report_releases_only_owned_drains_and_does_not_fake_free(self):
         self.slurm.drained[("node-a", 2)] = "hardware"
-        await self.submitter.initialize_gpu_occupancy()
+        await self.scheduler.initialize_gpu_occupancy()
         self.slurm.updates.clear()
         disabled = dict.fromkeys(map(str, range(4)), "disabled")
         await self.report(disabled)
-        self.assertEqual(self.submitter.gpu_status["node-a"][1], dict.fromkeys(range(4), "disabled"))
-        await self.submitter.reconcile_gpu_occupancy()
+        self.assertEqual(self.scheduler.gpu_status["node-a"][1], dict.fromkeys(range(4), "disabled"))
+        await self.scheduler.reconcile_gpu_occupancy()
         self.assertEqual(self.slurm.updates, [("node-a", 0, False), ("node-a", 3, False)])
         self.assertEqual(self.slurm.drained, {("node-a", 1): "manual", ("node-a", 2): "hardware"})
         self.slurm.updates.clear()
         await self.report(disabled)
-        await self.submitter.reconcile_gpu_occupancy()
+        await self.scheduler.reconcile_gpu_occupancy()
         self.assertEqual(self.slurm.updates, [])
         # An opt-out must be explicit for each index; omitted resources still
         # fail closed and a later enabled monitor can drain busy GPUs again.
         await self.report({"0": "disabled"})
-        await self.submitter.reconcile_gpu_occupancy()
+        await self.scheduler.reconcile_gpu_occupancy()
         self.assertEqual(self.slurm.updates, [("node-a", 3, True)])
         self.slurm.updates.clear()
         await self.report({"0": "busy", "1": "free", "2": "free", "3": "free"})
-        await self.submitter.reconcile_gpu_occupancy()
+        await self.scheduler.reconcile_gpu_occupancy()
         self.assertEqual(self.slurm.updates, [("node-a", 0, True), ("node-a", 3, False)])
         self.assertEqual(self.slurm.drained[("node-a", 1)], "manual")
         self.assertEqual(self.slurm.drained[("node-a", 2)], "hardware")
 
     async def test_stale_report_and_disconnection_drain_again_until_fresh_state(self):
         self.assertEqual(GPU_STATUS_TTL, 9.0)
-        await self.submitter.initialize_gpu_occupancy()
+        await self.scheduler.initialize_gpu_occupancy()
         for state in ("free", "disabled"):
             with self.subTest(state=state):
                 report = dict.fromkeys(map(str, range(4)), state)
                 await self.report(report)
-                await self.submitter.reconcile_gpu_occupancy()
+                await self.scheduler.reconcile_gpu_occupancy()
                 self.slurm.updates.clear()
-                timestamp, states = self.submitter.gpu_status["node-a"]
-                self.submitter.gpu_status["node-a"] = (timestamp - GPU_STATUS_TTL, states)
-                await self.submitter.reconcile_gpu_occupancy()
+                timestamp, states = self.scheduler.gpu_status["node-a"]
+                self.scheduler.gpu_status["node-a"] = (timestamp - GPU_STATUS_TTL, states)
+                await self.scheduler.reconcile_gpu_occupancy()
                 self.assertEqual(self.slurm.updates, [
                     ("node-a", 0, True), ("node-a", 2, True), ("node-a", 3, True),
                 ])
                 await self.report(report)
-                await self.submitter.reconcile_gpu_occupancy()
+                await self.scheduler.reconcile_gpu_occupancy()
                 self.slurm.updates.clear()
                 reader = asyncio.StreamReader()
                 reader.feed_eof()
-                self.submitter.executor_channels_by_name.clear()
-                await self.submitter.accept_executor_channel("node-a", reader, MemoryWriter())
-                self.assertNotIn("node-a", self.submitter.gpu_status)
-                await self.submitter.reconcile_gpu_occupancy()
+                self.scheduler.executor_channels_by_name.clear()
+                await self.scheduler.accept_executor_channel("node-a", reader, MemoryWriter())
+                self.assertNotIn("node-a", self.scheduler.gpu_status)
+                await self.scheduler.reconcile_gpu_occupancy()
                 self.assertEqual(self.slurm.updates, [
                     ("node-a", 0, True), ("node-a", 2, True), ("node-a", 3, True),
                 ])
 
     async def test_failed_updates_are_retried_from_actual_native_state(self):
-        await self.submitter.initialize_gpu_occupancy()
+        await self.scheduler.initialize_gpu_occupancy()
         self.slurm.updates.clear()
         await self.report(dict.fromkeys(map(str, range(4)), "free"))
         self.slurm.fail_after_update = ("node-a", 0)
         with redirect_stderr(io.StringIO()):
-            await self.submitter.reconcile_gpu_occupancy()
+            await self.scheduler.reconcile_gpu_occupancy()
         self.assertEqual(self.slurm.updates, [
             ("node-a", 0, False), ("node-a", 2, False), ("node-a", 3, False),
         ])
-        await self.submitter.reconcile_gpu_occupancy()
+        await self.scheduler.reconcile_gpu_occupancy()
         self.assertEqual(len(self.slurm.updates), 3)  # the interrupted command did apply
         # A stale read is never used to issue further commands.
         self.slurm.fail_read = True
         await self.report(dict.fromkeys(map(str, range(4)), "busy"))
         with self.assertRaises(RuntimeError):
-            await self.submitter.reconcile_gpu_occupancy()
+            await self.scheduler.reconcile_gpu_occupancy()
         self.assertEqual(len(self.slurm.updates), 3)
         self.slurm.fail_read = False
         self.slurm.fail_before_update = ("node-a", 0)
         with redirect_stderr(io.StringIO()):
-            await self.submitter.reconcile_gpu_occupancy()
+            await self.scheduler.reconcile_gpu_occupancy()
         self.assertNotIn(("node-a", 0), self.slurm.drained)
-        await self.submitter.reconcile_gpu_occupancy()
+        await self.scheduler.reconcile_gpu_occupancy()
         self.assertEqual(self.slurm.updates[-4:], [
             ("node-a", 0, True), ("node-a", 2, True), ("node-a", 3, True), ("node-a", 0, True),
         ])
 
     async def test_monitor_wakes_on_changed_report_and_has_its_own_interval(self):
-        await self.submitter.initialize_gpu_occupancy()
-        with patch("submitter.time", SimpleNamespace(monotonic=lambda: 100.0)), \
-                patch.object(self.submitter, "reconcile_gpu_occupancy", new_callable=AsyncMock), \
-                patch("submitter.asyncio.wait_for", new_callable=AsyncMock) as wait:
+        await self.scheduler.initialize_gpu_occupancy()
+        with patch("scheduler.time", SimpleNamespace(monotonic=lambda: 100.0)), \
+                patch.object(self.scheduler, "reconcile_gpu_occupancy", new_callable=AsyncMock), \
+                patch("scheduler.asyncio.wait_for", new_callable=AsyncMock) as wait:
             async def stop(waitable, timeout):
                 waitable.close()
                 self.assertEqual(timeout, 3.0)
                 raise asyncio.CancelledError
             wait.side_effect = stop
             with self.assertRaises(asyncio.CancelledError):
-                await self.submitter.monitor_gpu_occupancy()
-        self.assertFalse(self.submitter.gpu_status_changed.is_set())
+                await self.scheduler.monitor_gpu_occupancy()
+        self.assertFalse(self.scheduler.gpu_status_changed.is_set())
         await self.report({"0": "free", "1": "unknown", "2": "unknown", "3": "unknown"})
-        self.assertTrue(self.submitter.gpu_status_changed.is_set())
-        self.submitter.gpu_status_changed.clear()
+        self.assertTrue(self.scheduler.gpu_status_changed.is_set())
+        self.scheduler.gpu_status_changed.clear()
         await self.report({"0": "free", "1": "unknown", "2": "unknown", "3": "unknown"})
-        self.assertFalse(self.submitter.gpu_status_changed.is_set())
+        self.assertFalse(self.scheduler.gpu_status_changed.is_set())
 
     async def test_shutdown_does_not_resume_monitored_or_manual_resources(self):
-        await self.submitter.initialize_gpu_occupancy()
+        await self.scheduler.initialize_gpu_occupancy()
         await self.report(dict.fromkeys(map(str, range(4)), "free"))
-        await self.submitter.reconcile_gpu_occupancy()
+        await self.scheduler.reconcile_gpu_occupancy()
         self.slurm.updates.clear()
-        await self.submitter.cleanup_gpu_occupancy()
+        await self.scheduler.cleanup_gpu_occupancy()
         self.assertEqual(self.slurm.updates, [
             ("node-a", 0, True), ("node-a", 2, True), ("node-a", 3, True),
         ])
@@ -795,8 +794,10 @@ class WorkflowDeviceFilterTest(unittest.IsolatedAsyncioTestCase):
         checkout = root / "checkout"
         checkout.mkdir()
         (checkout / "file").touch()
+        self.writers = {}
         self.slurm = DeviceFilterSlurm()
-        self.submitter = Submitter(replace(config(root), executor_names=frozenset(self.slurm.nodes)), self.slurm)
+        self.scheduler = Scheduler(replace(config(root), executor_names=frozenset(self.slurm.nodes)), self.slurm)
+        self.submitter = Submitter(self.scheduler)
         self.tasks = [{"task_id": "test", "command": ["true"],
                        "resources": {"cpus": 1, "gpus": 0, "memory": "1G", "minutes": 5}}]
         self.context = {"repository_name": "repo", "workflow_name": "CI",
@@ -806,11 +807,14 @@ class WorkflowDeviceFilterTest(unittest.IsolatedAsyncioTestCase):
         context = dict(self.context)
         if labels is not None:
             context["device_filter"] = labels
-        return await self.submitter.enqueue_ci_task_list(self.tasks, context, MemoryWriter())
+        writer = MemoryWriter()
+        workflow = await self.submitter.enqueue_ci_task_list(self.tasks, context, writer)
+        self.writers[workflow.workflow_id] = writer
+        return workflow
 
     async def wait_background(self):
-        while self.submitter.background_tasks:
-            await asyncio.gather(*self.submitter.background_tasks)
+        while self.scheduler.background_tasks:
+            await asyncio.gather(*self.scheduler.background_tasks)
 
     def is_general(self, node):
         features = self.slurm.nodes[node]
@@ -821,51 +825,51 @@ class WorkflowDeviceFilterTest(unittest.IsolatedAsyncioTestCase):
         second = await self.enqueue(["beta", "beta"])
         third = await self.enqueue(["other-gpu"])
         ordinary = await self.enqueue()
-        await self.submitter.acquire_device_filter(first)
-        await self.submitter.acquire_device_filter(second)
-        await self.submitter.acquire_device_filter(third)
+        await self.scheduler.acquire_device_filter(first)
+        await self.scheduler.acquire_device_filter(second)
+        await self.scheduler.acquire_device_filter(third)
         reads = self.slurm.reads
-        await self.submitter.acquire_device_filter(ordinary)
-        await self.submitter.release_device_filter(ordinary)
+        await self.scheduler.acquire_device_filter(ordinary)
+        await self.scheduler.release_device_filter(ordinary)
         self.assertEqual(self.slurm.reads, reads)
         self.assertEqual(self.slurm.events, [("node-a", False), ("node-b", False), ("node-c", False)])
-        self.assertEqual(self.submitter.device_filter_tokens, {
+        self.assertEqual(self.scheduler.device_filter_tokens, {
             "node-a": {first.workflow_id}, "node-b": {first.workflow_id, second.workflow_id},
             "node-c": {third.workflow_id},
         })
-        await self.submitter.release_device_filter(first)
+        await self.scheduler.release_device_filter(first)
         self.assertTrue(self.is_general("node-a"))
         self.assertFalse(self.is_general("node-b"))
         self.assertFalse(self.is_general("node-c"))
-        await self.submitter.release_device_filter(second)
+        await self.scheduler.release_device_filter(second)
         self.assertTrue(self.is_general("node-b"))
         self.assertFalse(self.is_general("node-c"))
-        await self.submitter.release_device_filter(third)
+        await self.scheduler.release_device_filter(third)
         self.assertTrue(all(self.is_general(node) for node in self.slurm.nodes))
-        self.assertEqual(self.submitter.device_filter_tokens, {})
+        self.assertEqual(self.scheduler.device_filter_tokens, {})
         self.assertEqual(self.slurm.events[-3:], [("node-a", True), ("node-b", True), ("node-c", True)])
 
     async def test_concurrent_workflows_toggle_each_feature_once(self):
         first, second = await self.enqueue(["alpha"]), await self.enqueue(["alpha"])
-        await asyncio.gather(self.submitter.acquire_device_filter(first), self.submitter.acquire_device_filter(second))
+        await asyncio.gather(self.scheduler.acquire_device_filter(first), self.scheduler.acquire_device_filter(second))
         self.assertEqual(self.slurm.events, [("node-a", False)])
-        self.assertEqual(self.submitter.device_filter_tokens["node-a"], {first.workflow_id, second.workflow_id})
-        await asyncio.gather(self.submitter.release_device_filter(first), self.submitter.release_device_filter(second))
+        self.assertEqual(self.scheduler.device_filter_tokens["node-a"], {first.workflow_id, second.workflow_id})
+        await asyncio.gather(self.scheduler.release_device_filter(first), self.scheduler.release_device_filter(second))
         self.assertEqual(self.slurm.events[-1], ("node-a", True))
         self.assertEqual(len(self.slurm.events), 2)
 
     async def test_filter_does_not_require_matching_task_labels(self):
         # The ordinary task list deliberately contains no device selectors.
         workflow = await self.enqueue(["alpha"])
-        self.assertNotIn("device", workflow.ci_task_list[0]["resources"])
-        await self.submitter.acquire_device_filter(workflow)
+        self.assertNotIn("device", workflow.tasks[0]["resources"])
+        await self.scheduler.acquire_device_filter(workflow)
         self.assertFalse(self.is_general("node-a"))
-        await self.submitter.release_device_filter(workflow)
+        await self.scheduler.release_device_filter(workflow)
         self.assertTrue(self.is_general("node-a"))
         unmatched = await self.enqueue(["unconfigured-feature"])
         self.slurm.events.clear()
-        await self.submitter.acquire_device_filter(unmatched)
-        await self.submitter.release_device_filter(unmatched)
+        await self.scheduler.acquire_device_filter(unmatched)
+        await self.scheduler.release_device_filter(unmatched)
         self.assertFalse(self.slurm.events)
         for invalid in ("alpha", [1], ["alpha|beta"], ["ci_general"]):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
@@ -873,84 +877,84 @@ class WorkflowDeviceFilterTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_partial_acquire_rolls_back_without_releasing_another_workflow(self):
         holder = await self.enqueue(["alpha"])
-        await self.submitter.acquire_device_filter(holder)
+        await self.scheduler.acquire_device_filter(holder)
         self.slurm.fail_remove = "node-c"
         failing = await self.enqueue(["example-gpu", "other-gpu"])
         with self.assertRaisesRegex(RuntimeError, "feature removal failure"):
-            await self.submitter.acquire_device_filter(failing)
+            await self.scheduler.acquire_device_filter(failing)
         self.assertFalse(self.is_general("node-a"))
         self.assertTrue(self.is_general("node-b"))
         self.assertTrue(self.is_general("node-c"))
-        self.assertEqual(self.submitter.device_filter_tokens, {"node-a": {holder.workflow_id}})
+        self.assertEqual(self.scheduler.device_filter_tokens, {"node-a": {holder.workflow_id}})
         self.assertFalse(failing.device_filter_nodes)
-        self.assertFalse(self.submitter.device_filter_restore_pending)
+        self.assertFalse(self.scheduler.device_filter_restore_pending)
 
     async def test_acquire_precedes_sbatch_and_finalize_restores_before_result(self):
         workflow = await self.enqueue(["alpha"])
         workflow.workflow_phase = "EXECUTING"
-        await self.submitter.prepare_and_submit_workflow(workflow)
+        await self.scheduler.prepare_and_submit_workflow(workflow)
         self.assertEqual(self.slurm.events[:2], [("node-a", False), ("sbatch", workflow.workflow_id, "test")])
         self.assertFalse(self.is_general("node-a"))
-        job = self.submitter.slurm_jobs_by_id[workflow.slurm_job_ids[0]]
-        await self.submitter.record_executor_job_done(job, 0)
+        job = self.scheduler.slurm_jobs_by_id[workflow.slurm_job_ids[0]]
+        await self.scheduler.record_executor_job_done(job, 0)
         await self.wait_background()
         self.assertEqual(self.slurm.events[-1], ("node-a", True))
         self.assertTrue(self.is_general("node-a"))
-        self.assertEqual(workflow.ci_return_stream.messages[-1]["type"], "result")
-        self.assertTrue(workflow.ci_return_stream.messages[-1]["success"])
+        self.assertEqual(self.writers[workflow.workflow_id].messages[-1]["type"], "result")
+        self.assertTrue(self.writers[workflow.workflow_id].messages[-1]["success"])
 
     async def test_cancellation_and_submission_failure_release_tokens(self):
         queued = await self.enqueue(["alpha"])
-        await self.submitter.cancel_ci_workflow(queued, "cancel before execution", kind="cancelled")
+        await self.scheduler.cancel_workflow(queued, "cancel before execution", kind="cancelled")
         await self.wait_background()
         self.assertFalse(self.slurm.events)
 
         workflow = await self.enqueue(["alpha"])
         workflow.workflow_phase = "EXECUTING"
-        await self.submitter.prepare_and_submit_workflow(workflow)
-        await self.submitter.cancel_ci_workflow(workflow, "cancel after submission", kind="cancelled")
+        await self.scheduler.prepare_and_submit_workflow(workflow)
+        await self.scheduler.cancel_workflow(workflow, "cancel after submission", kind="cancelled")
         await self.wait_background()
         self.assertTrue(self.is_general("node-a"))
-        self.assertFalse(workflow.ci_return_stream.messages[-1]["success"])
-        self.assertEqual(self.submitter.device_filter_tokens, {})
+        self.assertFalse(self.writers[workflow.workflow_id].messages[-1]["success"])
+        self.assertEqual(self.scheduler.device_filter_tokens, {})
 
         failed = await self.enqueue(["alpha"])
         failed.workflow_phase = "EXECUTING"
         self.slurm.submit_failure = True
-        await self.submitter.prepare_and_submit_workflow(failed)
+        await self.scheduler.prepare_and_submit_workflow(failed)
         await self.wait_background()
         self.assertTrue(self.is_general("node-a"))
-        self.assertFalse(failed.ci_return_stream.messages[-1]["success"])
-        self.assertEqual(self.submitter.device_filter_tokens, {})
+        self.assertFalse(self.writers[failed.workflow_id].messages[-1]["success"])
+        self.assertEqual(self.scheduler.device_filter_tokens, {})
 
     async def test_restoration_failure_marks_result_failed_and_is_retried(self):
         workflow = await self.enqueue(["alpha"])
         workflow.workflow_phase = "EXECUTING"
-        await self.submitter.prepare_and_submit_workflow(workflow)
+        await self.scheduler.prepare_and_submit_workflow(workflow)
         self.slurm.fail_restore = "node-a"
-        job = self.submitter.slurm_jobs_by_id[workflow.slurm_job_ids[0]]
-        await self.submitter.record_executor_job_done(job, 0)
+        job = self.scheduler.slurm_jobs_by_id[workflow.slurm_job_ids[0]]
+        await self.scheduler.record_executor_job_done(job, 0)
         await self.wait_background()
-        result = workflow.ci_return_stream.messages[-1]
+        result = self.writers[workflow.workflow_id].messages[-1]
         self.assertFalse(result["success"])
         self.assertIn("could not restore device admission", result["errors"][0])
         self.assertEqual(self.slurm.events[-2:], [("node-a", True), ("node-a", True)])
-        self.assertEqual(self.submitter.device_filter_restore_pending, {"node-a"})
+        self.assertEqual(self.scheduler.device_filter_restore_pending, {"node-a"})
         self.slurm.fail_restore = None
         other = await self.enqueue(["beta"])
-        await self.submitter.acquire_device_filter(other)
-        await self.submitter.retry_device_admission_restorations()
+        await self.scheduler.acquire_device_filter(other)
+        await self.scheduler.retry_device_admission_restorations()
         self.assertTrue(self.is_general("node-a"))
         self.assertFalse(self.is_general("node-b"))
-        self.assertFalse(self.submitter.device_filter_restore_pending)
+        self.assertFalse(self.scheduler.device_filter_restore_pending)
         # Shutdown restores active tokens even when the originating workflow
         # cannot finish, and cleans up interrupted transitions.
         await self.slurm.set_node_general("node-c", False)
-        self.submitter.device_filter_restore_pending.add("node-c")
-        await self.submitter.cleanup_device_admission()
+        self.scheduler.device_filter_restore_pending.add("node-c")
+        await self.scheduler.cleanup_device_admission()
         self.assertTrue(all(self.is_general(node) for node in self.slurm.nodes))
-        self.assertFalse(self.submitter.device_filter_restore_pending)
-        self.assertFalse(self.submitter.device_filter_tokens)
+        self.assertFalse(self.scheduler.device_filter_restore_pending)
+        self.assertFalse(self.scheduler.device_filter_tokens)
         self.assertFalse(other.device_filter_nodes)
 
     async def test_startup_restores_features_before_opening_the_socket(self):
@@ -963,7 +967,7 @@ class WorkflowDeviceFilterTest(unittest.IsolatedAsyncioTestCase):
         with patch("submitter.asyncio.start_unix_server", side_effect=listen):
             with self.assertRaisesRegex(RuntimeError, "stop before listening"):
                 await self.submitter.serve_submitter()
-        self.assertEqual(self.submitter.device_filter_tokens, {})
+        self.assertEqual(self.scheduler.device_filter_tokens, {})
 
 
 class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):
@@ -973,7 +977,8 @@ class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):
         root = Path(temporary.name)
         checkout = root / "checkout"
         checkout.mkdir()
-        self.submitter = Submitter(config(root))
+        self.scheduler = Scheduler(config(root))
+        self.submitter = Submitter(self.scheduler)
         self.tasks = [{"task_id": "test", "command": ["python3", "-m", "pytest"],
                        "resources": {"cpus": 1, "gpus": 0, "memory": "1G", "minutes": 5}}]
         self.context = {"repository_name": "repo", "workflow_name": "Main CI",
@@ -997,12 +1002,12 @@ class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):
             job.dispatched_to_executor = job.finished = True
             job.execution_exit_code = 0
             job.conclusion = "PASSED"
-            self.submitter.slurm_jobs_by_id[job_id] = job
+            self.scheduler.slurm_jobs_by_id[job_id] = job
             directory = workflow.workflow_result_dir / "node-a" / str(job_id) / "temp"
             directory.mkdir(parents=True)
             if present:
                 (directory / "db").write_bytes(b"opaque")
-            await self.submitter.finalize_workflow(workflow)
+            await self.scheduler.finalize_workflow(workflow)
             result = writer.messages[-1]
             self.assertEqual(result["success"], present)
             self.assertEqual(result["job_results"][0]["group"], "reference")
@@ -1018,7 +1023,7 @@ class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):
         for workflow, writer in zip((first, second), writers):
             self.assertRegex(workflow.workflow_id, rf"^{self.prefix}[0-9a-f]{{32}}$")
             self.assertTrue(workflow.workflow_result_dir.is_dir())
-            self.assertIs(self.submitter.workflows_by_id[workflow.workflow_id], workflow)
+            self.assertIs(self.scheduler.workflows_by_id[workflow.workflow_id], workflow)
             self.assertEqual(writer.messages[0]["workflow_id"], workflow.workflow_id)
             self.assertEqual(writer.messages[0]["report_dir"], str(workflow.workflow_result_dir))
         self.assertNotEqual(first.workflow_result_dir, second.workflow_result_dir)
@@ -1026,7 +1031,7 @@ class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):
         for workflow in (first, second):
             self.assertEqual(workflow.repository_source_dir,
                              self.submitter.config.repository_source_root / workflow.workflow_id)
-        self.assertEqual(list(self.submitter.pending_workflow_queue), [first.workflow_id, second.workflow_id])
+        self.assertEqual(list(self.scheduler.pending_workflow_queue), [first.workflow_id, second.workflow_id])
 
     async def test_same_repository_workflows_prepare_and_submit_independently(self):
         checkout = Path(self.context["ci_checkout_dir"])
@@ -1038,40 +1043,40 @@ class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):
         second = await self.submitter.enqueue_ci_task_list(
             self.tasks, {**self.context, "ci_checkout_dir": str(other_checkout)}, MemoryWriter(),
         )
-        self.submitter.slurm.submit_slurm_external_job = AsyncMock(side_effect=[101, 102])
-        await self.submitter.submit_queued_ci_workflows()
-        await asyncio.gather(*self.submitter.background_tasks)
-        self.assertEqual(list(self.submitter.pending_workflow_queue), [])
+        self.scheduler.slurm.submit_slurm_external_job = AsyncMock(side_effect=[101, 102])
+        await self.scheduler.submit_queued_workflows()
+        await asyncio.gather(*self.scheduler.background_tasks)
+        self.assertEqual(list(self.scheduler.pending_workflow_queue), [])
         for workflow, version in ((first, "first"), (second, "second")):
             self.assertEqual(workflow.workflow_phase, "EXECUTING")
             self.assertTrue(workflow.source_prepared)
             self.assertEqual((workflow.repository_source_dir / "version").read_text(), version)
             self.assertEqual(len(workflow.slurm_job_ids), 1)
-            self.assertEqual(self.submitter.slurm_jobs_by_id[workflow.slurm_job_ids[0]].workflow_id,
+            self.assertEqual(self.scheduler.slurm_jobs_by_id[workflow.slurm_job_ids[0]].workflow_id,
                              workflow.workflow_id)
-        job = self.submitter.slurm_jobs_by_id[first.slurm_job_ids[0]]
+        job = self.scheduler.slurm_jobs_by_id[first.slurm_job_ids[0]]
         job.finished = True
         job.execution_exit_code = 0
         first.workflow_phase = "COLLECTING_REPORTS"
-        await self.submitter.finalize_workflow(first)
+        await self.scheduler.finalize_workflow(first)
         self.assertFalse(first.repository_source_dir.exists())
         self.assertEqual((second.repository_source_dir / "version").read_text(), "second")
         self.assertEqual(second.workflow_phase, "EXECUTING")
 
     async def test_cancellation_releases_only_the_selected_workflow(self):
         first, second = await self.enqueue(), await self.enqueue()
-        self.submitter.slurm.submit_slurm_external_job = AsyncMock(side_effect=[101, 102])
-        self.submitter.slurm.release_slurm_job = AsyncMock()
-        await self.submitter.submit_queued_ci_workflows()
-        await asyncio.gather(*self.submitter.background_tasks)
-        await self.submitter.cancel_ci_workflow(first, "cancelled by client", kind="cancelled")
-        await asyncio.gather(*self.submitter.background_tasks)
-        self.submitter.slurm.release_slurm_job.assert_awaited_once_with(first.slurm_job_ids[0])
+        self.scheduler.slurm.submit_slurm_external_job = AsyncMock(side_effect=[101, 102])
+        self.scheduler.slurm.release_slurm_job = AsyncMock()
+        await self.scheduler.submit_queued_workflows()
+        await asyncio.gather(*self.scheduler.background_tasks)
+        await self.scheduler.cancel_workflow(first, "cancelled by client", kind="cancelled")
+        await asyncio.gather(*self.scheduler.background_tasks)
+        self.scheduler.slurm.release_slurm_job.assert_awaited_once_with(first.slurm_job_ids[0])
         self.assertTrue(first.cancelled)
         self.assertEqual(first.workflow_phase, "FINISHED")
         self.assertFalse(second.cancelled)
         self.assertEqual(second.workflow_phase, "EXECUTING")
-        self.assertFalse(self.submitter.slurm_jobs_by_id[second.slurm_job_ids[0]].finished)
+        self.assertFalse(self.scheduler.slurm_jobs_by_id[second.slurm_job_ids[0]].finished)
         self.assertTrue(second.repository_source_dir.is_dir())
 
     async def test_report_commands_serialize_without_blocking_workflow_submission(self):
@@ -1099,10 +1104,10 @@ class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):
         await second_waiting.wait()
         try:
             self.assertEqual(events, [(first.workflow_id, "start")])
-            self.submitter.prepare_and_submit_workflow = AsyncMock()
-            await self.submitter.submit_queued_ci_workflows()
-            await asyncio.gather(*self.submitter.background_tasks)
-            self.assertEqual(self.submitter.prepare_and_submit_workflow.await_count, 2)
+            self.scheduler.prepare_and_submit_workflow = AsyncMock()
+            await self.scheduler.submit_queued_workflows()
+            await asyncio.gather(*self.scheduler.background_tasks)
+            self.assertEqual(self.scheduler.prepare_and_submit_workflow.await_count, 2)
             self.assertEqual((first.workflow_phase, second.workflow_phase), ("EXECUTING", "EXECUTING"))
             self.assertFalse(pending_report.done())
         finally:
@@ -1129,7 +1134,7 @@ class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):
         old_result = self.submitter.config.workflow_result_root / (self.prefix + previous.hex)
         old_result.mkdir(parents=True)
         (old_result / "summary.json").write_text("previous report")
-        with patch("submitter.uuid4", side_effect=[previous, fresh]):
+        with patch("scheduler.uuid4", side_effect=[previous, fresh]):
             workflow = await self.enqueue()
         self.assertEqual(workflow.workflow_id, self.prefix + fresh.hex)
         self.assertTrue(workflow.workflow_result_dir.is_dir())
@@ -1137,11 +1142,12 @@ class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_id_remains_reserved_in_memory(self):
         previous, fresh = UUID(int=3), UUID(int=4)
-        with patch("submitter.uuid4", side_effect=[previous, previous, fresh]):
+        with patch("scheduler.uuid4", side_effect=[previous, previous, fresh]):
             first = await self.enqueue()
+            (first.workflow_result_dir / "scheduler.jsonl").unlink()
             first.workflow_result_dir.rmdir()
             second = await self.enqueue()
-        self.assertIs(self.submitter.workflows_by_id[first.workflow_id], first)
+        self.assertIs(self.scheduler.workflows_by_id[first.workflow_id], first)
         self.assertEqual(second.workflow_id, self.prefix + fresh.hex)
 
 
@@ -1154,9 +1160,10 @@ class SubmitterLifecycleTest(unittest.IsolatedAsyncioTestCase):
         checkout.mkdir()
         self.slurm = Slurm(config(root))
         self.slurm.release_slurm_job = AsyncMock()
-        self.submitter = Submitter(config(root), self.slurm)
+        self.scheduler = Scheduler(config(root), self.slurm)
+        self.submitter = Submitter(self.scheduler)
         self.ci_writer, self.executor_writer = MemoryWriter(), MemoryWriter()
-        self.submitter.executor_channels_by_name["node-a"] = self.executor_writer
+        self.scheduler.executor_channels_by_name["node-a"] = self.executor_writer
         ci_task = {
             "task_id": "test", "command": ["python3", "-m", "pytest"],
             "resources": {"cpus": 2, "gpus": 0, "memory": "16G", "minutes": 30},
@@ -1172,8 +1179,8 @@ class SubmitterLifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.job = SlurmJob(42, self.workflow.workflow_id, ci_task, {
             "executor_name": "node-a", "cpu_ids": [0, 1], "gpu_ids": [], "memory": 16384,
         })
-        self.submitter.slurm_jobs_by_id[42] = self.job
-        await self.submitter.send_job_to_executor(self.workflow, self.job)
+        self.scheduler.slurm_jobs_by_id[42] = self.job
+        await self.scheduler.send_job_to_executor(self.workflow, self.job)
 
     async def test_structured_lifecycle_retains_legacy_protocol(self):
         event = self.ci_writer.messages[-1]
@@ -1181,24 +1188,24 @@ class SubmitterLifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event["job"]["state"], "ALLOCATED")
         self.assertEqual(event["job"]["allocation"], {"cpus": 2, "gpus": 0, "memory_mib": 16384})
         progress = {"passed": 3, "failed": 1, "skipped": 0, "elapsed_seconds": 5.2}
-        await self.submitter.handle_executor_message("node-a", {"type": "progress", "jobs": [
+        await self.scheduler.handle_executor_message("node-a", {"type": "progress", "jobs": [
             {"job_id": 42, "progress": progress},
         ]})
         job = self.ci_writer.messages[-1]["jobs"][0]
         self.assertEqual((job["executor_name"], job["state"], job["progress"]), ("node-a", "RUNNING", progress))
-        await self.submitter.handle_executor_message("node-a", {"type": "done", "job_id": 42, "exit_code": 1})
-        final = self.submitter.job_index(self.workflow)[0]
+        await self.scheduler.handle_executor_message("node-a", {"type": "done", "job_id": 42, "exit_code": 1})
+        final = self.scheduler.job_index(self.workflow)[0]
         self.assertEqual((final["state"], final["exit_code"], final["elapsed_seconds"]), ("FAILED", 1, 5.2))
         self.assertEqual(self.workflow.issues[0]["kind"], "task")
 
     async def test_infrastructure_failure_and_heartbeat(self):
         self.workflow.last_heartbeat = time.monotonic() - 61
-        await self.submitter.report_workflow_status()
+        await self.scheduler.report_workflow_status()
         self.assertEqual((self.ci_writer.messages[-1]["type"], self.ci_writer.messages[-1]["event"]),
                          ("log", "workflow_status"))
-        await self.submitter.handle_executor_message("node-a", {"type": "done", "job_id": 42,
+        await self.scheduler.handle_executor_message("node-a", {"type": "done", "job_id": 42,
                                                             "exit_code": 1, "failure_kind": "infrastructure"})
-        self.assertEqual(self.submitter.job_index(self.workflow)[0]["state"], "INFRA_ERROR")
+        self.assertEqual(self.scheduler.job_index(self.workflow)[0]["state"], "INFRA_ERROR")
 
     async def test_done_during_queue_query_is_not_slurm_failure(self):
         queried, finish_query = asyncio.Event(), asyncio.Event()
@@ -1209,9 +1216,9 @@ class SubmitterLifecycleTest(unittest.IsolatedAsyncioTestCase):
             return {}
 
         self.slurm.query_slurm_jobs = query
-        poll = asyncio.create_task(self.submitter.poll_slurm_allocations())
+        poll = asyncio.create_task(self.scheduler.poll_slurm_allocations())
         await queried.wait()
-        await self.submitter.record_executor_job_done(self.job, 0)
+        await self.scheduler.record_executor_job_done(self.job, 0)
         finish_query.set()
         await poll
         self.slurm.release_slurm_job.assert_awaited_once_with(42)
@@ -1221,18 +1228,18 @@ class SubmitterLifecycleTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_slurm_timeout_stops_executor_and_waits_for_done(self):
         self.slurm.query_slurm_jobs = AsyncMock(return_value={42: "TIMEOUT"})
-        await self.submitter.poll_slurm_allocations()
+        await self.scheduler.poll_slurm_allocations()
         self.assertTrue(self.workflow.cancelled)
         self.assertFalse(self.job.finished)
         self.assertEqual(self.workflow.workflow_phase, "EXECUTING")
         self.assertEqual(self.executor_writer.messages[-1]["type"], "cancel")
-        await self.submitter.record_executor_job_done(self.job, 143)
+        await self.scheduler.record_executor_job_done(self.job, 143)
         self.slurm.release_slurm_job.assert_not_awaited()
         self.assertEqual(self.executor_writer.messages[-1]["type"], "finish")
 
     async def wait_for_background(self):
-        while self.submitter.background_tasks:
-            await asyncio.gather(*self.submitter.background_tasks)
+        while self.scheduler.background_tasks:
+            await asyncio.gather(*self.scheduler.background_tasks)
 
     async def test_source_requested_then_report_pulled_by_submitter(self):
         source = self.workflow.repository_source_dir
@@ -1255,16 +1262,16 @@ class SubmitterLifecycleTest(unittest.IsolatedAsyncioTestCase):
                     fixture.size = len(b"result")
                     archive.addfile(fixture, io.BytesIO(b"result"))
 
-        self.submitter.transfer_ssh = transfer
-        await self.submitter.handle_executor_message("node-a", {
+        self.scheduler.transfer_ssh = transfer
+        await self.scheduler.handle_executor_message("node-a", {
             "type": "source_request", "workflow_id": workflow_id, "repository": "repo",
         })
         await self.wait_for_background()
         self.assertEqual(self.executor_writer.messages[-1], {
             "type": "source_ready", "workflow_id": workflow_id, "repository": "repo", "error": None,
         })
-        await self.submitter.record_executor_job_done(self.job, 0)
-        await self.submitter.handle_executor_message("node-a", {"type": "report_ready", "workflow_id": workflow_id})
+        await self.scheduler.record_executor_job_done(self.job, 0)
+        await self.scheduler.handle_executor_message("node-a", {"type": "report_ready", "workflow_id": workflow_id})
         await self.wait_for_background()
         self.assertEqual(self.executor_writer.messages[-1], {
             "type": "report_received", "workflow_id": workflow_id, "error": None,
@@ -1284,17 +1291,17 @@ class SubmitterLifecycleTest(unittest.IsolatedAsyncioTestCase):
             started.set()
             await release.wait()
 
-        self.submitter.transfer_ssh = AsyncMock(side_effect=transfer)
+        self.scheduler.transfer_ssh = AsyncMock(side_effect=transfer)
         message = {"type": "source_request", "workflow_id": self.workflow.workflow_id, "repository": "repo"}
-        await self.submitter.handle_executor_message("node-a", message)
+        await self.scheduler.handle_executor_message("node-a", message)
         await started.wait()
         try:
-            await self.submitter.handle_executor_message("node-a", message)
+            await self.scheduler.handle_executor_message("node-a", message)
             self.assertEqual(self.workflow.source_transfers_in_flight, {"node-a"})
         finally:
             release.set()
             await self.wait_for_background()
-        self.assertEqual(self.submitter.transfer_ssh.await_count, 1)
+        self.assertEqual(self.scheduler.transfer_ssh.await_count, 1)
         self.assertEqual(self.workflow.source_transfers_in_flight, set())
 
     async def test_finalization_retains_snapshot_with_outstanding_transfer(self):
@@ -1305,18 +1312,18 @@ class SubmitterLifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.workflow.cancelled = True
         self.job.finished = True
         self.job.execution_exit_code = 1
-        await self.submitter.finalize_workflow(self.workflow)
+        await self.scheduler.finalize_workflow(self.workflow)
         self.assertTrue(source.is_dir())
         self.assertFalse(self.ci_writer.messages[-1]["success"])
 
     async def test_report_collection_error_does_not_pull_incomplete_report(self):
-        await self.submitter.record_executor_job_done(self.job, 0)
-        self.submitter.transfer_ssh = AsyncMock()
-        await self.submitter.handle_executor_message("node-a", {
+        await self.scheduler.record_executor_job_done(self.job, 0)
+        self.scheduler.transfer_ssh = AsyncMock()
+        await self.scheduler.handle_executor_message("node-a", {
             "type": "report_ready", "workflow_id": self.workflow.workflow_id, "error": "cannot collect report",
         })
         await self.wait_for_background()
-        self.submitter.transfer_ssh.assert_not_awaited()
+        self.scheduler.transfer_ssh.assert_not_awaited()
         self.assertEqual(self.executor_writer.messages[-1], {
             "type": "report_received", "workflow_id": self.workflow.workflow_id, "error": "cannot collect report",
         })
@@ -1325,9 +1332,9 @@ class SubmitterLifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ci_writer.messages[-1]["report_states"], {"node-a": "FAILED"})
 
     async def test_report_ssh_error_returns_failure(self):
-        await self.submitter.record_executor_job_done(self.job, 0)
-        self.submitter.transfer_ssh = AsyncMock(side_effect=RuntimeError("SSH failed"))
-        await self.submitter.handle_executor_message("node-a", {
+        await self.scheduler.record_executor_job_done(self.job, 0)
+        self.scheduler.transfer_ssh = AsyncMock(side_effect=RuntimeError("SSH failed"))
+        await self.scheduler.handle_executor_message("node-a", {
             "type": "report_ready", "workflow_id": self.workflow.workflow_id,
         })
         await self.wait_for_background()
@@ -1347,9 +1354,10 @@ class ExclusiveWorkflowTest(unittest.IsolatedAsyncioTestCase):
         self.slurm = Slurm(config(self.root))
         self.slurm.release_slurm_job = AsyncMock()
         self.slurm.query_slurm_jobs = AsyncMock(return_value={})
-        self.submitter = Submitter(config(self.root), self.slurm)
+        self.scheduler = Scheduler(config(self.root), self.slurm)
+        self.submitter = Submitter(self.scheduler)
         self.executor_writer = MemoryWriter()
-        self.submitter.executor_channels_by_name["node-a"] = self.executor_writer
+        self.scheduler.executor_channels_by_name["node-a"] = self.executor_writer
         self.context = {"repository_name": "repo", "workflow_name": "Pool",
                         "workflow_started_at": "20261202-120000", "ci_checkout_dir": str(self.checkout)}
 
@@ -1372,15 +1380,15 @@ class ExclusiveWorkflowTest(unittest.IsolatedAsyncioTestCase):
         if exclusive:
             allocation["deadline_epoch"] = time.time() + 1800
         job = SlurmJob(job_id, workflow.workflow_id, task, allocation)
-        self.submitter.slurm_jobs_by_id[job_id] = job
+        self.scheduler.slurm_jobs_by_id[job_id] = job
         return workflow, job, writer
 
     async def wait_for_background(self):
-        while self.submitter.background_tasks:
-            await asyncio.gather(*self.submitter.background_tasks)
+        while self.scheduler.background_tasks:
+            await asyncio.gather(*self.scheduler.background_tasks)
 
     async def report(self, workflow, job, error=None):
-        await self.submitter.record_executor_job_done(job, 0)
+        await self.scheduler.record_executor_job_done(job, 0)
         async def transfer(_node, action, *_args, **streams):
             self.assertEqual(action, "send-report")
             with tarfile.open(fileobj=streams["stdout"], mode="w") as archive:
@@ -1388,18 +1396,18 @@ class ExclusiveWorkflowTest(unittest.IsolatedAsyncioTestCase):
                 data = b"completed"
                 member.size = len(data)
                 archive.addfile(member, io.BytesIO(data))
-        self.submitter.transfer_ssh = transfer
+        self.scheduler.transfer_ssh = transfer
         message = {"type": "report_ready", "workflow_id": workflow.workflow_id}
         if error:
             message["error"] = error
-        await self.submitter.handle_executor_message("node-a", message)
+        await self.scheduler.handle_executor_message("node-a", message)
         await self.wait_for_background()
 
     async def cleanup(self, workflow, error=None):
         message = {"type": "workflow_cleanup_done", "workflow_id": workflow.workflow_id}
         if error:
             message["error"] = error
-        await self.submitter.handle_executor_message("node-a", message)
+        await self.scheduler.handle_executor_message("node-a", message)
         await self.wait_for_background()
 
     async def wait_finished(self, workflow):
@@ -1410,7 +1418,7 @@ class ExclusiveWorkflowTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_hard_deadline_fails_without_waiting_for_source_transfer_or_eof(self):
         workflow, job, result = await self.new_workflow(42)
-        await self.submitter.send_job_to_executor(workflow, job)
+        await self.scheduler.send_job_to_executor(workflow, job)
         workflow.repository_source_dir.mkdir(parents=True)
         workflow.source_prepared = True
         started, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -1425,31 +1433,31 @@ class ExclusiveWorkflowTest(unittest.IsolatedAsyncioTestCase):
                 # failure result must not wait for it or for an EOF.
                 await release.wait()
 
-        self.submitter.transfer_ssh = hanging_transfer
+        self.scheduler.transfer_ssh = hanging_transfer
         self.executor_writer.close = Mock()
-        await self.submitter.handle_executor_message("node-a", {
+        await self.scheduler.handle_executor_message("node-a", {
             "type": "source_request", "workflow_id": workflow.workflow_id, "repository": "repo",
         })
         await asyncio.wait_for(started.wait(), timeout=2)
         try:
-            self.submitter.arm_exclusive_deadline(job, 0)
+            self.scheduler.arm_exclusive_deadline(job, 0)
             await asyncio.wait_for(cancelled.wait(), timeout=2)
             await self.wait_finished(workflow)
             self.assertFalse(result.messages[-1]["success"])
             self.assertIn("cleanup deadline exceeded", " ".join(result.messages[-1]["errors"]))
-            self.assertNotIn("node-a", self.submitter.executor_channels_by_name)
+            self.assertNotIn("node-a", self.scheduler.executor_channels_by_name)
             self.executor_writer.close.assert_called_once()
-            self.assertTrue(self.submitter.exclusive_owner_path("node-a").exists())
-            self.assertEqual(self.submitter.exclusive_node_owners, {"node-a": 42})
+            self.assertTrue(self.scheduler.exclusive_owner_path("node-a").exists())
+            self.assertEqual(self.scheduler.exclusive_node_owners, {"node-a": 42})
             self.slurm.release_slurm_job.assert_not_awaited()
         finally:
             release.set()
-            await asyncio.gather(*self.submitter.background_tasks, return_exceptions=True)
+            await asyncio.gather(*self.scheduler.background_tasks, return_exceptions=True)
 
     async def test_pool_deadline_aborts_preceding_hung_report_on_same_node_only(self):
         old, old_job, old_result = await self.new_workflow(41, exclusive=False)
-        await self.submitter.send_job_to_executor(old, old_job)
-        await self.submitter.record_executor_job_done(old_job, 0)
+        await self.scheduler.send_job_to_executor(old, old_job)
+        await self.scheduler.record_executor_job_done(old_job, 0)
         started, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
         async def hanging_report(*_args, **_kwargs):
@@ -1460,37 +1468,37 @@ class ExclusiveWorkflowTest(unittest.IsolatedAsyncioTestCase):
                 cancelled.set()
                 await release.wait()
 
-        self.submitter.transfer_ssh = hanging_report
-        await self.submitter.handle_executor_message("node-a", {"type": "report_ready", "workflow_id": old.workflow_id})
+        self.scheduler.transfer_ssh = hanging_report
+        await self.scheduler.handle_executor_message("node-a", {"type": "report_ready", "workflow_id": old.workflow_id})
         await asyncio.wait_for(started.wait(), timeout=2)
         workflow, job, result = await self.new_workflow(42)
-        await self.submitter.send_job_to_executor(workflow, job)
-        self.submitter.executor_channels_by_name["node-b"] = MemoryWriter()
+        await self.scheduler.send_job_to_executor(workflow, job)
+        self.scheduler.executor_channels_by_name["node-b"] = MemoryWriter()
         try:
-            self.submitter.arm_exclusive_deadline(job, 0)
+            self.scheduler.arm_exclusive_deadline(job, 0)
             await asyncio.wait_for(cancelled.wait(), timeout=2)
             await self.wait_finished(workflow)
             await self.wait_finished(old)
             self.assertFalse(result.messages[-1]["success"])
             self.assertFalse(old_result.messages[-1]["success"])
-            self.assertIn("node-b", self.submitter.executor_channels_by_name)
-            self.assertTrue(self.submitter.exclusive_owner_path("node-a").exists())
+            self.assertIn("node-b", self.scheduler.executor_channels_by_name)
+            self.assertTrue(self.scheduler.exclusive_owner_path("node-a").exists())
             self.slurm.release_slurm_job.assert_awaited_once_with(41)
         finally:
             release.set()
-            await asyncio.gather(*self.submitter.background_tasks, return_exceptions=True)
+            await asyncio.gather(*self.scheduler.background_tasks, return_exceptions=True)
 
     async def test_earlier_slurm_termination_bounds_cleanup_wait(self):
         workflow, job, result = await self.new_workflow(42)
-        await self.submitter.send_job_to_executor(workflow, job)
+        await self.scheduler.send_job_to_executor(workflow, job)
         self.slurm.query_slurm_jobs.return_value = {42: "TIMEOUT"}
-        with patch("submitter.EXCLUSIVE_CLEANUP_GRACE_MINUTES", 0.001):
-            await self.submitter.poll_slurm_allocations()
+        with patch("scheduler.EXCLUSIVE_CLEANUP_GRACE_MINUTES", 0.001):
+            await self.scheduler.poll_slurm_allocations()
         self.assertTrue(workflow.cancelled)
         await self.wait_finished(workflow)
         self.assertFalse(result.messages[-1]["success"])
         self.assertIn("cleanup deadline exceeded", " ".join(result.messages[-1]["errors"]))
-        self.assertTrue(self.submitter.exclusive_owner_path("node-a").exists())
+        self.assertTrue(self.scheduler.exclusive_owner_path("node-a").exists())
         self.slurm.release_slurm_job.assert_not_awaited()
 
     async def test_cancelling_transfer_stops_ssh_child(self):
@@ -1502,10 +1510,10 @@ class ExclusiveWorkflowTest(unittest.IsolatedAsyncioTestCase):
 
         process = SimpleNamespace(returncode=None, communicate=communicate,
                                   terminate=Mock(), wait=AsyncMock(return_value=-15))
-        with patch("submitter.executor_ssh_command", return_value=["ssh"]), patch(
-            "submitter.asyncio.create_subprocess_exec", new=AsyncMock(return_value=process),
+        with patch("scheduler.executor_ssh_command", return_value=["ssh"]), patch(
+            "scheduler.asyncio.create_subprocess_exec", new=AsyncMock(return_value=process),
         ):
-            transfer = asyncio.create_task(self.submitter.transfer_ssh("node-a", "send-report", "old"))
+            transfer = asyncio.create_task(self.scheduler.transfer_ssh("node-a", "send-report", "old"))
             await asyncio.wait_for(started.wait(), timeout=2)
             transfer.cancel()
             with self.assertRaises(asyncio.CancelledError):
@@ -1522,16 +1530,16 @@ class ExclusiveWorkflowTest(unittest.IsolatedAsyncioTestCase):
     async def test_exclusive_gate_holds_for_report_and_cleanup(self):
         workflow, job, result = await self.new_workflow(42)
         other, other_job, _ = await self.new_workflow(43, exclusive=False)
-        await self.submitter.send_job_to_executor(workflow, job)
+        await self.scheduler.send_job_to_executor(workflow, job)
         self.assertEqual(self.executor_writer.messages[-1]["exclusive"], True)
         self.assertEqual(self.executor_writer.messages[-1]["deadline_epoch"], job.slurm_allocation["deadline_epoch"])
-        marker = self.submitter.exclusive_owner_path("node-a")
+        marker = self.scheduler.exclusive_owner_path("node-a")
         self.assertEqual(json.loads(marker.read_text())["job_id"], 42)
-        await self.submitter.send_job_to_executor(other, other_job)
+        await self.scheduler.send_job_to_executor(other, other_job)
         self.assertFalse(other_job.dispatched_to_executor)
         with self.assertRaisesRegex(ValueError, "cleanup acknowledgement"):
             # Even a collecting workflow cannot be released without a report.
-            await self.submitter.record_executor_job_done(job, 0)
+            await self.scheduler.record_executor_job_done(job, 0)
             await self.cleanup(workflow)
         await self.report(workflow, job)
         self.assertEqual(self.executor_writer.messages[-1]["type"], "report_received")
@@ -1540,88 +1548,88 @@ class ExclusiveWorkflowTest(unittest.IsolatedAsyncioTestCase):
         self.slurm.release_slurm_job.assert_not_awaited()
         self.assertEqual(workflow.workflow_phase, "COLLECTING_REPORTS")
         self.assertTrue(marker.is_file())
-        await self.submitter.send_job_to_executor(other, other_job)
+        await self.scheduler.send_job_to_executor(other, other_job)
         self.assertFalse(other_job.dispatched_to_executor)
         await self.cleanup(workflow)
         self.slurm.release_slurm_job.assert_awaited_once_with(42)
         self.assertEqual(self.executor_writer.messages[-1], {"type": "exclusive_released", "workflow_id": workflow.workflow_id})
         self.assertFalse(marker.exists())
-        self.assertEqual(self.submitter.exclusive_node_owners, {})
+        self.assertEqual(self.scheduler.exclusive_node_owners, {})
         self.assertTrue(result.messages[-1]["success"])
-        await self.submitter.send_job_to_executor(other, other_job)
+        await self.scheduler.send_job_to_executor(other, other_job)
         self.assertTrue(other_job.dispatched_to_executor)
         self.assertNotIn("exclusive", self.executor_writer.messages[-1])
 
     async def test_timeout_during_report_still_blocks_other_jobs(self):
         workflow, job, result = await self.new_workflow(42)
-        await self.submitter.send_job_to_executor(workflow, job)
+        await self.scheduler.send_job_to_executor(workflow, job)
         await self.report(workflow, job)
         self.slurm.query_slurm_jobs.return_value = {42: "TIMEOUT"}
-        await self.submitter.poll_slurm_allocations()
+        await self.scheduler.poll_slurm_allocations()
         self.assertTrue(workflow.cancelled)
         self.assertTrue(job.allocation_released)
-        self.assertEqual(self.submitter.exclusive_node_owners, {"node-a": 42})
+        self.assertEqual(self.scheduler.exclusive_node_owners, {"node-a": 42})
         other, other_job, _ = await self.new_workflow(43, exclusive=False)
-        await self.submitter.send_job_to_executor(other, other_job)
+        await self.scheduler.send_job_to_executor(other, other_job)
         self.assertFalse(other_job.dispatched_to_executor)
         await self.cleanup(workflow)
         self.slurm.release_slurm_job.assert_not_awaited()
         self.assertFalse(result.messages[-1]["success"])
-        self.assertEqual(self.submitter.exclusive_node_owners, {})
+        self.assertEqual(self.scheduler.exclusive_node_owners, {})
 
     async def test_failed_release_is_retried_without_opening_gate(self):
         workflow, job, result = await self.new_workflow(42)
-        await self.submitter.send_job_to_executor(workflow, job)
+        await self.scheduler.send_job_to_executor(workflow, job)
         await self.report(workflow, job, error="report collection failed")
         self.slurm.release_slurm_job.side_effect = [RuntimeError("cancel failed"), None]
         self.slurm.query_slurm_jobs.return_value = {42: "RUNNING"}
         await self.cleanup(workflow, error="cleanup failed")
-        self.assertEqual(self.submitter.exclusive_node_owners, {"node-a": 42})
-        self.assertTrue(self.submitter.exclusive_owner_path("node-a").exists())
+        self.assertEqual(self.scheduler.exclusive_node_owners, {"node-a": 42})
+        self.assertTrue(self.scheduler.exclusive_owner_path("node-a").exists())
         self.assertFalse(job.allocation_released)
         self.slurm.query_slurm_jobs.return_value = {}
-        await self.submitter.poll_slurm_allocations()
+        await self.scheduler.poll_slurm_allocations()
         await self.wait_for_background()
-        self.assertEqual(self.submitter.exclusive_node_owners, {})
+        self.assertEqual(self.scheduler.exclusive_node_owners, {})
         self.assertFalse(result.messages[-1]["success"])
         self.assertEqual(result.messages[-1]["report_states"], {"node-a": "FAILED"})
         self.assertIn("cleanup failed", " ".join(result.messages[-1]["errors"]))
 
     async def test_accepted_cancel_must_be_confirmed_before_reopening_gate(self):
         workflow, job, result = await self.new_workflow(42)
-        await self.submitter.send_job_to_executor(workflow, job)
+        await self.scheduler.send_job_to_executor(workflow, job)
         await self.report(workflow, job)
         self.slurm.query_slurm_jobs.return_value = {42: "COMPLETING"}
         await self.cleanup(workflow)
         self.slurm.release_slurm_job.assert_awaited_once_with(42)
         self.assertFalse(job.allocation_released)
-        self.assertTrue(self.submitter.exclusive_owner_path("node-a").exists())
-        self.assertEqual(self.submitter.exclusive_node_owners, {"node-a": 42})
+        self.assertTrue(self.scheduler.exclusive_owner_path("node-a").exists())
+        self.assertEqual(self.scheduler.exclusive_node_owners, {"node-a": 42})
         self.slurm.query_slurm_jobs.return_value = {}
-        await self.submitter.poll_slurm_allocations()
+        await self.scheduler.poll_slurm_allocations()
         await self.wait_for_background()
         self.slurm.release_slurm_job.assert_awaited_once_with(42)
         self.assertTrue(result.messages[-1]["success"])
-        self.assertEqual(self.submitter.exclusive_node_owners, {})
+        self.assertEqual(self.scheduler.exclusive_node_owners, {})
 
     async def disconnect(self):
-        self.submitter.executor_channels_by_name.pop("node-a")
+        self.scheduler.executor_channels_by_name.pop("node-a")
         reader = asyncio.StreamReader()
         reader.feed_eof()
-        await self.submitter.accept_executor_channel("node-a", reader, self.executor_writer)
+        await self.scheduler.accept_executor_channel("node-a", reader, self.executor_writer)
         await self.wait_for_background()
 
     async def test_disconnect_without_cleanup_proof_survives_restart(self):
         workflow, job, result = await self.new_workflow(42)
-        await self.submitter.send_job_to_executor(workflow, job)
+        await self.scheduler.send_job_to_executor(workflow, job)
         await self.report(workflow, job)
         await self.disconnect()
         self.assertFalse(result.messages[-1]["success"])
         self.slurm.release_slurm_job.assert_not_awaited()
-        self.assertEqual(self.submitter.exclusive_node_owners, {"node-a": 42})
-        marker = self.submitter.exclusive_owner_path("node-a")
+        self.assertEqual(self.scheduler.exclusive_node_owners, {"node-a": 42})
+        marker = self.scheduler.exclusive_owner_path("node-a")
         self.assertTrue(marker.is_file())
-        restarted = Submitter(config(self.root), self.slurm)
+        restarted = Scheduler(config(self.root), self.slurm)
         with redirect_stderr(io.StringIO()) as stderr:
             restarted.initialize_exclusive_owners()
         self.assertIn(str(marker), stderr.getvalue())
@@ -1633,7 +1641,7 @@ class ExclusiveWorkflowTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_disconnect_after_cleanup_proof_allows_safe_release_retry(self):
         workflow, job, result = await self.new_workflow(42)
-        await self.submitter.send_job_to_executor(workflow, job)
+        await self.scheduler.send_job_to_executor(workflow, job)
         await self.report(workflow, job)
         self.slurm.release_slurm_job.side_effect = [RuntimeError("cancel failed"), None]
         self.slurm.query_slurm_jobs.return_value = {42: "RUNNING"}
@@ -1642,23 +1650,23 @@ class ExclusiveWorkflowTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.messages[-1]["success"])
         self.assertTrue(job.exclusive_channel_lost)
         self.slurm.query_slurm_jobs.return_value = {}
-        await self.submitter.poll_slurm_allocations()
+        await self.scheduler.poll_slurm_allocations()
         self.assertTrue(job.allocation_released)
-        self.assertEqual(self.submitter.exclusive_node_owners, {})
-        self.assertFalse(self.submitter.exclusive_owner_path("node-a").exists())
+        self.assertEqual(self.scheduler.exclusive_node_owners, {})
+        self.assertFalse(self.scheduler.exclusive_owner_path("node-a").exists())
 
     async def test_undispatched_exclusive_cancellation_releases_owner(self):
         workflow, job, result = await self.new_workflow(42)
-        self.submitter.executor_channels_by_name.pop("node-a")
-        self.submitter.connecting_executor_names.add("node-a")
-        await self.submitter.send_job_to_executor(workflow, job)
-        self.assertEqual(self.submitter.exclusive_node_owners, {"node-a": 42})
+        self.scheduler.executor_channels_by_name.pop("node-a")
+        self.scheduler.connecting_executor_names.add("node-a")
+        await self.scheduler.send_job_to_executor(workflow, job)
+        self.assertEqual(self.scheduler.exclusive_node_owners, {"node-a": 42})
         self.assertFalse(job.dispatched_to_executor)
-        await self.submitter.cancel_ci_workflow(workflow, "cancelled", kind="cancelled")
+        await self.scheduler.cancel_workflow(workflow, "cancelled", kind="cancelled")
         await self.wait_for_background()
         self.slurm.release_slurm_job.assert_awaited_once_with(42)
-        self.assertEqual(self.submitter.exclusive_node_owners, {})
-        self.assertFalse(self.submitter.exclusive_owner_path("node-a").exists())
+        self.assertEqual(self.scheduler.exclusive_node_owners, {})
+        self.assertFalse(self.scheduler.exclusive_owner_path("node-a").exists())
         self.assertFalse(result.messages[-1]["success"])
 
 

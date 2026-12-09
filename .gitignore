@@ -30,5 +30,6 @@ _diag/
 # Concrete machine settings from the V3 migration. Replace with portable
 # configuration templates before including them in repository history.
 **/submitter.toml
+**/compute_submitter.toml
 **/nodes/*.toml
 **/SLURM/inventory.toml

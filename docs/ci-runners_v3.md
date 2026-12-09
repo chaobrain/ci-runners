@@ -18,7 +18,8 @@ GitHub CI → CI Runner → submit_slurm.py → 提交器 → Slurm External
 |---|---|
 | CI Runner | 只在提交器所在设备注册，运行 CI 选测、提交及显示结果 |
 | `submit_slurm.py` | 将 CI 的测试任务列表交给提交器，显示提交器返回的进度和结果 |
-| 提交器 | 管理本次 CI 源码位置；主动建立各设备 SSH 长连接，逐个向 Slurm 提交 External Job；下发任务、发送源码、获取报告 |
+| CI 提交器 | 校验 CI 计划，准备 checkout 快照，维护 CI 连接并整理报告 |
+| 共用调度核心 | 在提交器进程中登记 Workflow 和 Task，逐项提交 Slurm，持有每台设备的 SSH 控制连接，负责下发、传输及资源释放 |
 | Slurm | 只负责排队和资源分配，不启动计算进程 |
 | 执行器 | 每台设备由提交器经 SSH 启动一个普通用户进程，接收任务和源码、准备环境、启动多个测试子进程、整理报告 |
 
@@ -113,16 +114,102 @@ submitter.py（submit CLI 进程）
     ▼
 submitter.py（serve 常驻进程）
 └── enqueue_ci_task_list(ci_task_list, ci_workflow_context, ci_return_stream)
-    └── pending_workflow_queue.put(workflow_id)
+    ├── validate_reporting() 和 CI 参数校验
+    └── Scheduler.register_workflow(source, submitter, context, tasks, adapter)
+        ├── 独占创建结果目录，写入整批 Task 的登记记录
+        └── 加入源码准备队列，CI 返回 submitted
 ```
 
-`submit_ci_task_list()` 是 CI 提交列表的公开入口，`enqueue_ci_task_list()` 是常驻提交器实际登记和入队的函数。整个 `ci_task_list` 一次提交，由常驻提交器消费队列并逐项提交 Slurm；Git 仓库不查询 Slurm，也不直接操作常驻进程内的队列。
+`enqueue_ci_task_list()` 在校验通过后，把有序的分片和共用 `WorkflowContext` 交给 `scheduler.py` 的 `register_workflow()`。CI 入口确定来源与提交者均为 `ci`。调度核心发放 Workflow ID，保留仓库定义的分片 ID。源码准备队列只负责启动各 Workflow 的快照准备，任务的排队和资源分配由 Slurm 负责。
+
+在 `<core_root>/result/<workflow_id>/scheduler.jsonl` 中，首行 `registered` 记录 Workflow ID、来源、提交者及按输入顺序排列的全部 `task_ids`，落盘成功后才返回 `submitted`。后续 `task_state` 记录分片对应的 Slurm Job ID、状态、已知节点和退出码。`finished` 记录整批结果及尚未投递的分片。CI 最终报告仍使用 `job_index.json`。
+
+首次登记写入失败时整批拒绝。已取得 Job ID 后写入失败时，核心保留该 ID，按 CI 的 Workflow 取消流程处理。待下发的 Job 申请释放，已下发的普通 Job 在 Worker 确认退出后释放。普通分配的释放请求发生临时错误时，核心在后续 Slurm 轮询中核实状态，仍在队列中则重试。
 
 CLI 的 stdin JSON 外层只包含 `ci_task_list` 和 `ci_workflow_context` 两个字段；stdout 持续输出该 workflow 的进度及最终结果，进程退出码返回 CI 成败。
+
+控制机的 `runner/run-instance.sh` 将 `CI_SUBMITTER_PATH` 默认设为 `<core_root>/runner/submitter/submitter.py`。BrainSpike 用当前 Python 启动这个脚本，可通过 `CI_SUBMITTER_CONFIG` 指定配置。CI 计划中的 `ci_checkout_dir` 是控制机的源码目录，执行节点的解释器由 Executor 按 Workflow 准备。CI 按任务及资源参数校验后逐 Job 投递，提交准入不设任务数量配额。
 
 提交器为本次 workflow 生成统一标识，将完整 checkout 复制到临时目录，成功后发布到 `ci_runner_core/runner/source/<workflow_id>/`，不覆盖已有源码。不同 workflow 独立准备和提交，即使属于同一仓库也不再等待前一个 workflow 结束。每个任务单独调用一次 `sbatch --external --parsable`，不向 Slurm 提交脚本。
 
 提交器查询 Slurm 作业状态。当某个 External Job 进入 RUNNING（表示已分配资源），读取分配节点、CPU 编号、GPU GRES 编号和内存，然后通过 SSH 通道将任务交给该节点执行器。Slurm 决定执行节点和资源，提交器不重新调度。原有覆盖率和测试映射整理阶段在结果回传后执行，不再另外占用 Slurm 作业。
+
+### CI 与算例的两个专用提交器
+
+使用按角色导出的目录时，CI Runner 直接连接控制器的 CI Socket。算例用户的 `workspace/submit.py` 调用 `user/local_server/compute_submitter.py`，由 `local_server.py` 将请求、包体与返回流转发到控制器的算例 Socket。本地服务和 CLI 读取同一份个人配置，`socket_path` 指向本地监听，`controller_socket_path` 指向用户主机可以连接的控制器端点。任务与权限均由控制器持有。
+
+| 提交约定 | CI 提交器 | 算例提交器 |
+|---|---|---|
+| 调用程序 | `CI_SUBMITTER_PATH` → `submitter.py` | `COMPUTE_SUBMITTER_PATH` → `compute_submitter.py` |
+| 控制机配置及监听 | `submitter.toml`、受信 CI 使用的 `submitter.sock` | `compute_submitter.toml`、`compute_submitter.sock` |
+| 服务端验证 | `ci_task_list`、`ci_workflow_context`、分片 ID、checkout 和可选报告。CI 免填解释器路径。 | `task_list`、`workflow_context`、凭据、包描述及结果目录。`workflow_context.environment.python_path` 必须是绝对路径，实际节点检查文件可执行。 |
+
+两个 Socket 由同一个 `submitter.py serve` 进程监听。CI 请求经过 `Submitter.enqueue_ci_task_list()`，算例请求经过 `ComputeSubmitter.admit()`，两条路径在同一实例的 `Scheduler.register_workflow()` 会合。每个 Workflow 的源码快照就绪后，核心逐 Task 调用 `sbatch --external --parsable`。Slurm 原生队列和 Backfill 决定执行顺序与资源分配。两条入口共用 Slurm 轮询、节点独占状态和 Executor 控制连接。
+
+### 提交一个算例
+
+控制机从 `compute_submitter.toml.example` 创建 `runner/submitter/compute_submitter.toml`。`serve` 自动读取同目录的算例配置，也可用 `serve --compute-config <文件>` 指定。默认监听配置文件同目录的 `compute_submitter.sock`。用户从交付目录的 `user/local_server/compute_submitter.toml.example` 创建个人配置，填写 `controller_socket_path`，用 `COMPUTE_SUBMITTER_CONFIG` 指定该文件并启动本地服务。用户侧 CLI 默认连接个人配置旁的 Socket。控制器与用户侧的监听 Socket 权限均为 `0600`。
+
+每位提交者持有一个令牌文件，保存在上传目录之外。以下命令创建新令牌并输出服务端所需的摘要。
+
+```bash
+export COMPUTE_SUBMITTER_TOKEN_FILE="$HOME/.config/compute/token"
+python3 - <<'PY'
+import hashlib, os, secrets
+from pathlib import Path
+path = Path(os.environ["COMPUTE_SUBMITTER_TOKEN_FILE"])
+path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+token = secrets.token_hex(32)
+with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as f:
+    print(token, file=f)
+print(hashlib.sha256(token.encode()).hexdigest())
+PY
+```
+
+管理员把摘要填入 `[users.<提交者>].token_sha256`。`default_waiting_limit` 按提交者生效，`users.<提交者>.waiting_limit` 可覆盖默认值。可选的 `account` 由服务端传给 Slurm。`result_roots` 指定该提交者可使用的结果父目录。
+
+启动用户本地服务后，在含 `run.py` 的项目目录中执行下面的命令。将 CLI 路径换成用户侧安装位置，将解释器路径换成计算节点上已备好依赖的可执行文件。
+
+```bash
+export COMPUTE_SUBMITTER_PATH=/path/to/user/local_server/compute_submitter.py
+python3 "$COMPUTE_SUBMITTER_PATH" submit --output-format jsonl <<'JSON'
+{
+  "workflow_context": {
+    "source": {"root": "."},
+    "environment": {"python_path": "/usr/bin/python3"}
+  },
+  "task_list": [
+    {"command": ["python", "run.py"], "resources": {"cpus": 1, "gpus": 0, "memory": "1G", "minutes": 5}}
+  ]
+}
+JSON
+```
+
+- **源码**　CLI 把 `source.root` 的完整目录打成一份 tar，包括子目录和隐藏文件。提交者负责包内内容。指定 `"include": ["run.py", "data/input.json"]` 可只上传所选相对路径。共享环境和大数据可直接使用节点可见的 NFS 绝对路径。本地测试使用同样可见的普通文件路径。
+- **准入**　CLI 先发送任务、包大小和 SHA-256。服务端按凭据识别提交者，跨其所有 Workflow 原子检查等待 Task 数，整批登记落盘后返回 `accepted`、`workflow_id`、按输入顺序发放的 `task_ids` 及 `report_dir`。超限时整批拒绝。每个 Task 在 Slurm 返回实际节点分配时释放一个等待名额。CI 没有提交数量配额。
+- **上传与断连**　CLI 收到准入回执后上传包体。包未收全、摘要校验失败或解包失败时，整批 Task 记为失败，归还名额，Slurm Job 数为零。收全且校验通过后，断开终端仍继续执行。
+- **执行与结果**　节点检查指定解释器的可执行权限。命令首项为 `python` 或 `python3` 时使用所填路径，其他命令按参数执行，解释器所在目录排在 `PATH` 首位。Worker 在实际启动命令后报告 `RUNNING`，静默程序也会报告。标准输出与标准错误合并到 `<report_dir>/<节点>/<job_id>/console.log`。程序可向 `CI_JOB_RESULT_DIR` 写入产物。CLI 输出状态和最终结果，进程退出码 0 表示整批成功。
+- **结果目录**　默认使用 `<core_root>/result/<workflow_id>/`。自选 `workflow_context.result_dir` 时，父目录须已存在且位于授权范围内，最终目录由本次登记独占创建。`job_index.json` 按提交顺序记录各 Task 的状态、退出码及结果位置。登记和状态日志始终位于 `<core_root>/result/<workflow_id>/scheduler.jsonl`。
+
+### 算例的查询、取消与实时终端
+
+沿用提交时的 `COMPUTE_SUBMITTER_CONFIG` 和 `COMPUTE_SUBMITTER_TOKEN_FILE`。从准入回执取 `workflow_id` 和 `task_ids`，例如第二个 Task 的 ID 为 `task-1`。以下命令可从另一个终端独立调用。
+
+```bash
+python3 "$COMPUTE_SUBMITTER_PATH" query  "$workflow_id" task-1
+python3 "$COMPUTE_SUBMITTER_PATH" cancel "$workflow_id" task-1
+python3 "$COMPUTE_SUBMITTER_PATH" attach "$workflow_id"
+```
+
+查询和取消返回一行 JSON，限凭据所属的算例。`state` 是指定 Task 的状态，`job_id` 在拿到 Slurm 回执前为空。`waiting` 表示它是否占用等待名额，`submitter_waiting` 是同一提交者跨 Workflow 仍占用的名额。Task 取得实际分配时归还名额。取消已进入 Slurm 队列、尚未取得分配的 Task 时，要等 Slurm 确认释放后才归还名额。CI 使用自己的提交器，提交数量不限。
+
+投递前可直接取消。等待 `sbatch` 回执时记录取消意图，回执丢失时按原提交标识核实。排队中的 Task 只撤销自己的 Job。已经发给节点的 Task 由对应 Worker 停止进程和子进程。节点完成原因及 Slurm 释放都确认后，查询才从 `CANCELLING` 转为终态。若程序先自然退出，保留原退出结果。重复取消返回当前状态。同批其他 Task 继续执行，其中一个取消会使整批结果为未通过。
+
+取消期间如果节点控制连接断开，调度器通过独立连接核对该 Job 的完成回执。回执缺失或标识不符时，查询仍显示 `CANCELLING`。普通非独占算例可在核实完成后回收该节点的日志和产物。这条异常回收路径保留节点上的原件。
+
+`attach` 向每个正在运行的 Task 所在节点取得日志末尾，再把新产生的 stdout 和 stderr 原样写到当前终端。接入边界可以落在同一个 5 秒日志批次中间。接回已结束的 Workflow 时，终端直接按整批结果返回退出码。提交命令的 JSONL 输出保留偏移量和 Base64 编码的原始字节，适合程序读取。
+
+完整日志位于 `<report_dir>/<节点>/<job_id>/console.log`。收尾时以节点原件覆盖流式副本，并按登记顺序汇总到 `<report_dir>/console.log`。投递前取消的 Task 也列入 `job_index.json`，其 `job_id` 和 `result_dir` 为 `null`。
 
 ## 3. SSH 通信与任务触发
 
@@ -170,9 +257,21 @@ ssh -T -i ci_runner_core/ssh/node-a/id_ed25519 user@node-a.example.invalid \
 | `finish` | 提交器 → 执行器 | 本次 CI 测试结束，开始整理报告 |
 | `report_ready` | 执行器 → 提交器 | 本机 workflow 报告已整理，请获取；本地整理失败时携带 `error` |
 | `report_received` | 提交器 → 执行器 | 提交器已保存报告（含错误状态） |
-| `cancel` | 提交器 → 执行器 | 停止对应 workflow 的测试，返回实际退出状态 |
+| `cancel` | 提交器 → 执行器 | 按 `workflow_id` 停止该 Workflow 在本节点上尚未结束的 Job，逐 Job 回报退出结果 |
 
 执行器远端 `run.sh receive-source <库名> <workflow_id>` 从 stdin 接收源码 tar，`run.sh send-report <workflow_id>` 将本机报告 tar 写到 stdout。这两个独立 SSH 命令也由提交器发起。提交器成功保存报告后发送确认，执行器据此清理该 workflow 的资源。源码传输接口需要提交器与所有执行器同步升级，不与旧的单参数版本混用。
+
+### 普通 External Job 的释放与 Workflow 取消
+
+每个 Task 单独取得 Slurm 分配，实际命令由计算节点的 Worker 启动。引入 V3 External 架构的提交 `67de434` 已将一个未结束 Job 意外失去分配的情况接到整批 CI 取消。对照《CI Runner V3.1 现有架构与流程》第 1.2 节，控制节点的共用调度核心负责检测 Job 状态，CI 提交器决定整批取消，核心负责执行。
+
+| 图中的入口 | Submitter 的处理 | 同一 Workflow 中其他 Job 的结果 |
+|---|---|---|
+| Slurm → Slurm 客户端与任务下发 → Workflow / SlurmJob 管理 | `poll_slurm_allocations()` 成功查询 `squeue` 后，再次检查 Job 是否仍待执行结果。此时状态在 `PENDING`、`CONFIGURING`、`RUNNING` 以外（包括 `CANCELLED`、`TIMEOUT` 或查不到该 Job）就将该 Job 记为 `INFRA_ERROR`，由 CI 的 `infrastructure_failure()` 调用 `Scheduler.cancel_workflow()`。 | 停止该 Workflow 所有其余未结束的 Job。 |
+| B. CLI → Unix Socket → C. 常驻 Submitter | 提交连接在 Workflow 结束前收到 `cancel` 或 EOF，`handle_submitter_connection()` 直接调用同一个整批取消函数。 | 本次 CI 提交的所有未结束 Job 一并停止。 |
+| Worker → Executor → 控制连接 → Workflow / SlurmJob 管理 | 收到某个 Job 的 `done` 时，`record_executor_job_done()` 先保存退出码，再用 `scancel` 释放该 Job 的分配。已收到退出码的普通 Job 只在释放失败时继续核实分配。 | 其他 Job 继续。命令以非零退出码正常回报时，失败计入最终 CI 结果。 |
+
+`Scheduler.cancel_workflow()` 设置 `workflow.cancelled` 并停止后续投递。已经投递但尚未下发的 Job 逐个释放分配。对于已经下发的 Job，提交器通过长期 SSH 向每个相关节点发一条 `{"type":"cancel","workflow_id":"…"}`。节点的 `stop_cancelled_workflow_jobs()` 遍历该 Workflow 的未结束 Job，阻止待启动的任务，向运行中的 Worker 发终止信号。Worker 停止自己的命令并回报 `done`，提交器随后释放仍持有的普通分配，再按 Workflow 回收报告。同一节点上属于其他 Workflow 的 Job 继续运行。
 
 ## 4. 部署后的文件结构
 
@@ -227,6 +326,7 @@ ci_runner_core/
 ├── gitrunner/                   # GitHub Actions Runner 实例
 └── result/
     └── 20261127-164000-braincell-Main-CI-0123456789abcdef0123456789abcdef/
+        ├── scheduler.jsonl      # 调度登记和状态记录
         ├── node-a/              # 该设备回传的完整报告
         ├── node-b/
         ├── node-c/
@@ -293,9 +393,11 @@ pytest 子进程 ── 每 5 秒 ──> 执行器父进程
 
 `job_worker.py` 子进程通过自身 stdout 管道以逐行 JSON 向父进程汇报 pytest 运行事件和结果，实际测试命令的 stdout/stderr 写入 Job 日志文件，不混入控制消息。父进程每 5 秒将各任务进度汇总后经原有 SSH 连接发送给提交器；提交器转发给 CI Runner。
 
-GitHub 展示层由仓库 `.github/ci_slurm_output.py` 统一渲染：准备和任务资源申请使用可折叠分组，排队、资源分配、开始、失败与结束即时输出；每个任务的普通进度最多每 30 秒显示一次，60 秒无变化输出心跳。提交器保留面向仓库的逐行 JSON 协议，包含节点、资源、任务状态、实际退出码和耗时；内部源码传输接口须与执行器版本匹配。报告回传后按任务顺序分别回放 `console.log`，失败测试通过原生 Actions 错误注释定位，`GITHUB_STEP_SUMMARY` 显示逐任务结果、失败明细及报告状态，不将并行任务伪造为独立的 GitHub Jobs。内部 5 秒汇报频率、资源释放和 CI 成功判定保持不变。
+GitHub 展示由 Runner 的 `ci_runner_v3/submitter/ci_slurm_output.py` 统一渲染。准备和任务资源申请使用可折叠分组，排队、资源分配、开始、失败与结束即时输出。每个任务的普通进度最多每 30 秒显示一次，60 秒无变化输出心跳。提交器保留面向仓库的逐行 JSON 协议，包含节点、资源、任务状态、实际退出码和耗时。内部源码传输接口须与执行器版本匹配。
 
-执行器及仓库共用 `ci_pytest_progress.py` 的事件聚合逻辑。pytest 事件增加原生结果分类和 session 结束时的最终统计，避免同一 nodeid 的失败 subtest 被之后的成功 call 覆盖；历史事件仍可读取。JUnit 保留完整失败信息，无 pytest 记录的任务不报告虚构的测试数量。Coverage 与 test-map 根据原有条件执行，输出明确区分生成成功、跳过和整理错误。
+执行器每 5 秒传回每个 Task 新增的 console 字节，Worker 退出时先送出尾部，再发送 `done`。Actions 的 `SlurmOutput` 实时打印完整行，按 Job 记录已显示的字节数。报告回传后，从该位置打印剩余内容，包括末尾没有换行的输出。失败测试通过 Actions 错误注释定位，`GITHUB_STEP_SUMMARY` 显示逐任务结果、失败明细及报告状态。
+
+CI 使用通用报告声明时，Worker 只为声明 `reports.pytest_events` 的 Task 启用 pytest 统计，并读取所填的相对路径。旧 CI 提交沿用原事件文件。执行器与报告端共用 `ci_pytest_progress.py` 的事件聚合逻辑。普通算例只执行提交命令并回传 console。JUnit、Coverage 与 test-map 按 CI 报告配置处理。
 
 每个子进程结束后将完整测试结果写到自身固定结果目录，并向父进程报告退出状态；执行器将该任务的结束状态通知提交器，提交器释放对应的 Slurm 资源分配。
 
@@ -313,8 +415,10 @@ ci_runner_core/
 │   └── <owner>/<repo>/<branch>/<完整 commit SHA>.json
 ├── runner/submitter/
 │   ├── submitter.py
+│   ├── scheduler.py
 │   └── test_map_store.py
 └── result/<workflow_id>/
+    ├── scheduler.jsonl             # 整批登记、Job 关联及状态
     ├── selection.json              # 可选：提交时保存的选测声明
     ├── job_index.json
     ├── summary.json
@@ -345,13 +449,15 @@ python3 "$store" fetch --repository "$GITHUB_REPOSITORY" --branch main \
 
 ## 8. 提交器与执行器的程序结构
 
-通用源码按提交器与执行器分离，不再建立旧 scheduler/workspace 框架：
+控制机上的两个专用提交器和共用调度核心放在同一目录，节点执行器单独部署。
 
 ```text
 ci-runners/
 ├── ci_runner_v3/
 │   ├── submitter/
 │   │   ├── submitter.py
+│   │   ├── compute_submitter.py
+│   │   ├── scheduler.py
 │   │   ├── test_map_store.py
 │   │   └── *_test.py
 │   └── executor/
@@ -370,64 +476,41 @@ ci-runners/
 
 部署后的目录仍按第 4 节组织。`deployment/deploy.py` 根据对应角色临时组装安装内容；仓库不再保存独立 `deploy/` 副本。消费者仓库的 `.github/` CI 转接与选测逻辑由各消费者维护。
 
-### 提交器：submitter.py
+### CI 提交器和共用调度核心
 
-唯一常驻提交器维护 workflow、Slurm Job 和执行器连接三张表。外部 CLI 只剩 `serve` 和 `submit`；不再接受执行器主动发起的 channel、source、receive。
+`submitter.py serve` 启动一个 `Scheduler` 实例。CI 提交器持有每个 CI 连接和报告配置，共用核心持有 Workflow、Slurm Job 和 Executor 控制连接。
 
-| 入口 | 职责 |
+| CLI 命令 | 职责 |
 |---|---|
-| `serve` | 启动常驻提交器、主动连接设备、处理本机 CI 队列和 Slurm 分配 |
-| `submit` | 将完整 CI 任务列表转接给常驻提交器，返回进度及最终结果 |
+| `serve` | 监听 CI Socket，在同一进程运行调度循环 |
+| `submit` | 提交完整 CI 任务列表，返回进度及最终结果 |
+| `status` | 从服务读取 Slurm 集群资源快照 |
 
-#### 提交器函数表与调用树
+#### 提交、执行与结果回收的调用关系
 
 ```text
-main()
-├── load_submitter_config()
-├── submit_ci_task_list()                         # CI 列表转接入口
-└── serve_submitter()
-    ├── asyncio.start_unix_server()               # 本机 CI socket
-    │   └── handle_submitter_connection()
-    │       ├── enqueue_ci_task_list()
-    │       └── cancel_ci_workflow()
-    ├── start_executor_channels()                # 提交器主动建立 SSH
-    │   └── connect_executor_channel()
-    │       ├── executor_ssh_command()           # 使用提交器本机私钥
-    │       └── accept_executor_channel()        # 校验 ready，接入远端 stdin/stdout
-    │           └── handle_executor_message()
-    │               ├── forward_executor_progress()
-    │               ├── record_executor_job_done()
-    │               │   ├── release_slurm_job()
-    │               │   └── request_workflow_reports()
-    │               ├── send_repository_source() # source_request 后主动推送
-    │               │   ├── archive_repository()
-    │               │   └── transfer_ssh()       # 远端 receive-source
-    │               └── receive_executor_report() # report_ready 后主动获取
-    │                   ├── transfer_ssh()      # 远端 send-report
-    │                   ├── extract_executor_report()
-    │                   └── register_executor_report()
-    │                       └── maybe_finalize_workflow()
-    │                           └── finalize_workflow()
-    │                               ├── write_job_index()
-    │                               ├── run_workflow_report_steps() # 独立报告命令锁
-    │                               │   └── run_report_commands()
-    │                               └── send_ci_message()
-    ├── submit_queued_ci_workflows()
-    │   └── prepare_and_submit_workflow()
-    │       ├── prepare_repository_source()
-    │       └── submit_slurm_external_job()
+submitter.py serve
+├── Submitter.handle_submitter_connection()
+│   ├── enqueue_ci_task_list() → Scheduler.register_workflow() → submitted
+│   └── CI 取消或连接关闭 → Scheduler.cancel_workflow(workflow)
+└── Scheduler.run()
+    ├── submit_queued_workflows() → prepare_and_submit_workflow()
+    │   ├── Submitter.prepare_source() → prepare_repository_source()
+    │   └── Slurm.submit_slurm_external_job()          # 每个 Task 一次
     ├── poll_slurm_allocations()
-    │   ├── query_slurm_jobs()
-    │   ├── read_slurm_job_allocation()
-    │   └── send_job_to_executor()
-    └── remove_expired_workflow_results()
+    │   └── read_slurm_job_allocation() → send_job_to_executor()
+    └── start_executor_channels() → connect_executor_channel()
+        └── accept_executor_channel() → handle_executor_message()
+            ├── source_request → send_repository_source()
+            ├── progress → forward_executor_progress() → Submitter.send_event()
+            ├── done → record_executor_job_done() → request_workflow_reports()
+            └── report_ready → receive_executor_report() → register_executor_report()
+                └── finalize_workflow() → Submitter.finalize_reports() → Submitter.send_event(result)
 ```
 
-重点接口：`submit_ci_task_list()` 接入 CI 列表；`enqueue_ci_task_list()` 登记 workflow 并入队；`connect_executor_channel(executor_name)` 主动建立指定设备的控制通道；`send_repository_source(workflow, executor_name)`、`receive_executor_report(workflow, executor_name)` 分别在后台发起源码与报告 SSH 传输，不中断进度消息。报告成功保存后发送 `report_received`，并登记到齐情况；原有全 workflow 报告整理和最终 CI 判定不变。Slurm 状态只代表资源调度，测试退出码仍由 Job worker 返回。
+源码和节点报告由核心通过单独的 SSH 传输。CI 提交器向 `job_index.json` 写入分片结果，根据计划选择通用报告或原有报告命令。Worker 回报的退出码决定分片结果，单个测试失败后同批其余分片继续执行。活动 Job 意外离开 Slurm 队列时，CI 提交器按所属 Workflow 取消。
 
-#### 提交器变量表
-
-常驻进程使用 `submitter_state` 统一持有三张表和 CI 接入队列。表以明确的业务标识索引，函数参数和局部变量沿用同一命名，不使用含义不明确的 `id`、`data`、`info`、`result`。
+#### 常驻进程状态
 
 ```text
 submitter_config
@@ -438,45 +521,30 @@ submitter_config
 ├── workflow_result_root                  # ci_runner_core/result/
 └── executors[executor_name]                # ssh_target、executor_root；私钥路径由 SSH 根目录与设备名推导
 
-submitter_state
-├── pending_workflow_queue                 # 等待提交的 workflow_id 队列
-├── connecting_executor_names             # 正在建立 SSH 控制连接的设备
-├── report_command_lock                    # 仅串行执行控制端报告命令
+Submitter
+├── sessions[workflow_id]                 # CI checkout、报告配置及客户端返回通道
+└── report_command_lock                   # 串行执行控制端的旧式报告命令
+
+Scheduler
+├── pending_workflow_queue                # 等待准备源码的 Workflow ID
 ├── workflows_by_id[workflow_id]
-│   ├── repository_name
-│   ├── ci_checkout_dir                    # CI Runner 的原始 checkout
-│   ├── repository_source_dir              # 准备发送给执行器的源码
-│   ├── ci_task_list                       # 仓库声明的完整任务列表
-│   ├── slurm_job_ids                       # 该 workflow 包含的 Slurm Job
-│   ├── participating_executor_names      # 已接收任务的设备集合
-│   ├── source_transfers_in_flight         # 尚在传输该 workflow 源码的设备
-│   ├── received_report_executor_names    # 已回传完整报告的设备集合
-│   ├── workflow_report_steps              # 仓库声明的原有整理步骤
-│   ├── workflow_result_dir
-│   ├── ci_return_stream                   # 对应 CI Runner 的返回通道
-│   └── workflow_phase                     # QUEUED / EXECUTING / COLLECTING_REPORTS / FINISHED
-│
+│   ├── source / submitter / context       # 入口授予的身份及共用配置
+│   ├── tasks                             # 保持输入次序和原分片 ID
+│   ├── repository_source_dir / workflow_result_dir
+│   ├── slurm_job_ids
+│   ├── participating_executor_names / received_report_executor_names
+│   ├── source_transfers_in_flight
+│   └── workflow_phase                    # QUEUED / EXECUTING / COLLECTING_REPORTS / FINISHED
 ├── slurm_jobs_by_id[slurm_job_id]
-│   ├── workflow_id
-│   ├── ci_task_id
-│   ├── task_command                       # 仓库提供的执行命令
-│   ├── task_environment
-│   ├── task_inputs
-│   ├── requested_resources                # CI 请求的资源
-│   ├── slurm_allocation                   # Slurm 实际分配；未分配时为 None
-│   │   ├── executor_name
-│   │   ├── cpu_ids
-│   │   ├── gpu_ids
-│   │   └── memory
-│   ├── dispatched_to_executor             # 是否已经下发，布尔值
-│   └── execution_exit_code                # 执行器返回的退出码；未结束时为 None
-│
-└── executor_channels_by_name[executor_name]
-    ├── executor_read_stream               # 执行器上行 JSON
-    └── executor_write_stream              # 提交器下行 JSON
+│   ├── workflow_id / task                 # Task 含 task_id、command、env、task_inputs、resources
+│   ├── slurm_allocation                   # 实际节点、CPU、GPU 和内存
+│   ├── dispatched_to_executor
+│   └── execution_exit_code
+├── exclusive_node_owners / device_filter_tokens
+└── executor_channels_by_name[executor_name]   # 每节点一条长连接用于 JSON 控制消息
 ```
 
-`ci_task_id` 是 CI 定义的测试任务名，`slurm_job_id` 是 Slurm 分配的 Job ID，`workflow_id` 是整次 CI 的标识，不能交叉使用。`requested_resources` 与 `slurm_allocation` 分别表示请求值与实际分配；Slurm 的 RUNNING 仅表示分配成功，测试结束由 `execution_exit_code` 判定。
+`task_id` 是 CI 定义的测试任务名，`slurm_job_id` 是 Slurm 分配的 Job ID，`workflow_id` 是整次 CI 的标识，不能交叉使用。`task.resources` 与 `slurm_allocation` 分别表示请求值与实际分配；Slurm 的 RUNNING 仅表示分配成功，测试结束由 `execution_exit_code` 判定。
 
 代码按人阅读的顺序摆放：先入口与常驻流程，再 CI 接入、Slurm 提交/分配、执行器消息、源码与报告处理，最后 CLI 转接。每个函数只承担一个明确的业务动作，函数名采用“动词 + 功能域”，不引入独立的通用调度框架。取消流程沿用原有 CI 取消行为，已下发的测试应先停止，再释放其分配；不将释放 Slurm 资源等同于进程停止。
 
@@ -513,7 +581,8 @@ main()
     ├── receive_job_worker_messages()
     │   ├── record_job_progress()
     │   └── record_job_completion()
-    │       └── send_job_done_to_submitter()
+    │       ├── flush_console()             # 先补传尾部
+    │       └── send_to_submitter()         # done，算例附带停止原因
     ├── report_executor_progress()           # 每 5 秒汇报
     └── finish_queued_workflows()
         └── finish_device_workflow()

@@ -6,8 +6,10 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 from ci_pytest_progress import PytestProgress, read_job_pytest_events
@@ -18,6 +20,10 @@ PROGRESS_INTERVAL = 5
 
 class ScopeCleanupError(RuntimeError):
     """The executor must not release an exclusive allocation without confirmation."""
+
+
+class ComputeCancelled(Exception):
+    """The worker prevented launch or stopped the live command."""
 
 
 def read_job_spec_from_parent():
@@ -60,14 +66,96 @@ def build_job_environment(job_spec):
         RUNNER_TEMP=str(runner_temp),
         CI_RESULTS_DIR=str(results_dir),
         COVERAGE_FILE=str(job_result_dir / ".coverage"),
-        CI_PYTEST_EVENTS="1",
-        CI_PYTEST_EVENT_FILE=str(results_dir / "pytest-events.jsonl"),
         VIRTUAL_ENV=str(shared_venv_python.parent.parent),
         PATH=os.pathsep.join((str(shared_venv_python.parent), environment.get("PATH", os.defpath))),
         CUDA_DEVICE_ORDER="PCI_BUS_ID",
         CUDA_VISIBLE_DEVICES=",".join(map(str, job_spec["local_job_resources"]["cuda_device_ids"])),
     )
+    event_file = job_spec.get("pytest_event_file", "results/pytest-events.jsonl")
+    if event_file is None:
+        environment.pop("CI_PYTEST_EVENT_FILE", None)
+        environment.pop("CI_PYTEST_EVENTS", None)
+    else:
+        path = (job_result_dir / event_file).resolve()
+        if not path.is_relative_to(job_result_dir.resolve()) or path == job_result_dir.resolve():
+            raise ValueError("pytest event path is outside the job result directory")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        environment.update(CI_PYTEST_EVENTS="1", CI_PYTEST_EVENT_FILE=str(path))
     return environment
+
+
+def build_compute_environment(job_spec):
+    python = Path(job_spec["python_path"])
+    environment = {k: v for k, v in os.environ.items()
+                   if not k.startswith(("CI_", "GITHUB_", "COMPUTE_SUBMITTER_"))
+                   and k not in {"VIRTUAL_ENV", "COVERAGE_FILE"}}
+    environment.update(job_spec["task_environment"])
+    environment.update(
+        PATH=os.pathsep.join((str(python.parent), environment.get("PATH", os.defpath))),
+        CI_JOB_RESULT_DIR=job_spec["job_result_dir"],
+        CUDA_DEVICE_ORDER="PCI_BUS_ID",
+        CUDA_VISIBLE_DEVICES=",".join(map(str, job_spec["local_job_resources"]["cuda_device_ids"])),
+    )
+    if (python.parent.parent / "pyvenv.cfg").is_file():
+        environment["VIRTUAL_ENV"] = str(python.parent.parent)
+    return environment
+
+
+def launch_compute_command(directory):
+    # This helper runs inside the assigned scope and CPU set. Only the actual
+    # task inherits its supplied environment. Popen confirms exec succeeded.
+    payload = json.loads((directory / "command.json").read_text(encoding="utf-8"))
+    stop = directory / "stop-request"
+    if stop.exists():
+        (directory / "stopping").touch()
+        return 143
+    with subprocess.Popen(payload["command"], env=payload["environment"]) as process:
+        (directory / "started").touch(exist_ok=False)
+        while True:
+            try:
+                return normalize_exit_code(process.wait(timeout=0.05))
+            except subprocess.TimeoutExpired:
+                if stop.exists() and process.poll() is None:
+                    # Signal the actual command before asking the outer worker
+                    # to stop the whole scope. Popen rechecks for a natural exit.
+                    process.terminate()
+                    if process.returncode is not None:
+                        return normalize_exit_code(process.returncode)
+                    (directory / "stopping").touch()
+                    # Keep the launcher and its process group owned until the
+                    # outer worker stops the scope, including surviving children.
+                    while True:
+                        signal.pause()
+
+
+def monitor_compute_process(process, scope_name, directory, cancelled, deadline):
+    marker = directory / "started"
+    reported = False
+    timed_out = False
+    while True:
+        finished = process.poll() is not None
+        if not reported and marker.exists():
+            print(json.dumps({"type": "started"}), flush=True)
+            reported = True
+        if (directory / "stopping").exists():
+            stop_job_test_process(process, scope_name, exclusive=True)
+            confirm_scope_stopped(scope_name)
+            raise ComputeCancelled
+        if finished:
+            break
+        timed_out = deadline is not None and time.time() >= deadline
+        if cancelled.is_set():
+            (directory / "stop-request").touch()
+        if timed_out:
+            stop_job_test_process(process, scope_name, exclusive=deadline is not None)
+            process.wait()
+            continue
+        time.sleep(0.05)
+    if timed_out:
+        return 124
+    if not reported:
+        raise RuntimeError(f"compute command did not start (launcher exit {process.returncode})")
+    return normalize_exit_code(process.returncode)
 
 
 def job_scope_name(slurm_job_id, worker_pid):
@@ -164,8 +252,10 @@ def send_job_progress_to_parent(progress):
     print(json.dumps({"type": "progress", "progress": progress}, ensure_ascii=False), flush=True)
 
 
-def send_job_done_to_parent(exit_code, failure_kind=None):
+def send_job_done_to_parent(exit_code, failure_kind=None, *, cancelled=False):
     message = {"type": "done", "exit_code": exit_code}
+    if cancelled:
+        message["cancelled"] = True
     if failure_kind:
         message["failure_kind"] = failure_kind
     print(json.dumps(message), flush=True)
@@ -176,12 +266,15 @@ def normalize_exit_code(exit_code):
 
 
 def monitor_job_test_process(process, scope_name, event_file, cancelled, deadline_epoch=None):
-    progress = PytestProgress()
+    progress = PytestProgress() if event_file is not None else None
     offset = 0
     started = time.monotonic()
     next_report = started + PROGRESS_INTERVAL
     timed_out = False
-    send_job_progress_to_parent(progress.summary(0.0))
+    if progress is not None:
+        send_job_progress_to_parent(progress.summary(0.0))
+    else:
+        print(json.dumps({"type": "started"}), flush=True)
     while process.poll() is None:
         if cancelled.is_set():
             stop_job_test_process(process, scope_name, exclusive=deadline_epoch is not None)
@@ -192,25 +285,44 @@ def monitor_job_test_process(process, scope_name, event_file, cancelled, deadlin
             break
         now = time.monotonic()
         if now >= next_report:
-            offset = read_job_pytest_events(event_file, offset, progress)
-            send_job_progress_to_parent(progress.summary(now - started))
+            if progress is not None:
+                offset = read_job_pytest_events(event_file, offset, progress)
+                send_job_progress_to_parent(progress.summary(now - started))
             next_report = now + PROGRESS_INTERVAL
         cancelled.wait(min(0.2, max(0, next_report - now)))
-    read_job_pytest_events(event_file, offset, progress)
-    send_job_progress_to_parent(progress.summary(time.monotonic() - started))
+    if progress is not None:
+        read_job_pytest_events(event_file, offset, progress)
+        send_job_progress_to_parent(progress.summary(time.monotonic() - started))
     return 143 if cancelled.is_set() else 124 if timed_out else normalize_exit_code(process.wait())
 
 
 def run_job_worker(job_spec, cancelled):
     result_dir = Path(job_spec["job_result_dir"])
     result_dir.mkdir(parents=True, exist_ok=True)
-    with (result_dir / "console.log").open("a", encoding="utf-8") as console_log:
+    with ExitStack() as stack:
+        console_log = stack.enter_context((result_dir / "console.log").open("a", encoding="utf-8"))
         try:
             write_job_test_inputs(result_dir, job_spec["task_inputs"])
-            environment = build_job_environment(job_spec)
+            launch_dir = None
+            if job_spec.get("source") == "compute":
+                launch_dir = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+                argv = list(job_spec["task_command"])
+                if argv[0] in ("python", "python3"):
+                    argv[0] = job_spec["python_path"]
+                (launch_dir / "command.json").write_text(json.dumps({
+                    "command": argv, "environment": build_compute_environment(job_spec),
+                }), encoding="utf-8")
+                job_spec = {**job_spec, "task_command": [
+                    sys.executable, "-Es", str(Path(__file__).resolve()), "--launch-compute", str(launch_dir),
+                ]}
+                environment = os.environ.copy()
+            else:
+                environment = build_job_environment(job_spec)
             scope_name = job_scope_name(job_spec["slurm_job_id"], os.getpid())
             command = build_resource_limited_command(job_spec, scope_name)
             if cancelled.is_set():
+                if launch_dir is not None:
+                    raise ComputeCancelled
                 return 143
             deadline = job_spec.get("deadline_epoch") if job_spec.get("exclusive") else None
             if job_spec.get("exclusive") and (type(deadline) not in (int, float)
@@ -220,9 +332,11 @@ def run_job_worker(job_spec, cancelled):
                 return 124
             process = start_job_test_process(job_spec, command, environment, console_log)
             try:
-                return monitor_job_test_process(
-                    process, scope_name, Path(environment["CI_PYTEST_EVENT_FILE"]), cancelled, deadline,
-                )
+                if launch_dir is not None:
+                    return monitor_compute_process(process, scope_name, launch_dir, cancelled, deadline)
+                event_file = environment.get("CI_PYTEST_EVENT_FILE")
+                return monitor_job_test_process(process, scope_name, Path(event_file) if event_file else None,
+                                                cancelled, deadline)
             finally:
                 exclusive = job_spec.get("exclusive", False)
                 try:
@@ -235,6 +349,8 @@ def run_job_worker(job_spec, cancelled):
                 finally:
                     if exclusive:
                         confirm_scope_stopped(scope_name)
+        except ComputeCancelled:
+            raise
         except Exception as error:
             print(f"Job worker: {error}", file=console_log, flush=True)
             raise
@@ -249,8 +365,14 @@ def main():
     signal.signal(signal.SIGTERM, cancel)
     signal.signal(signal.SIGINT, cancel)
     failure_kind = None
+    stopped = False
     try:
-        exit_code = run_job_worker(read_job_spec_from_parent(), cancelled)
+        spec = read_job_spec_from_parent()
+        if spec.get("source") == "compute":
+            print(json.dumps({"type": "worker_ready"}), flush=True)
+        exit_code = run_job_worker(spec, cancelled)
+    except ComputeCancelled:
+        exit_code, stopped = 143, True
     except ScopeCleanupError as error:
         # The executor will retry and independently confirm the scope state.
         # No completion event may claim safe release when systemd is uncertain.
@@ -260,9 +382,11 @@ def main():
         print(f"Job worker: {error}", file=sys.stderr)
         exit_code = 1
         failure_kind = "infrastructure"
-    send_job_done_to_parent(exit_code, failure_kind)
+    send_job_done_to_parent(exit_code, failure_kind, cancelled=stopped)
     return exit_code
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--launch-compute":
+        sys.exit(launch_compute_command(Path(sys.argv[2])))
     sys.exit(main())

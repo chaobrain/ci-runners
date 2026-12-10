@@ -15,7 +15,7 @@ class LocalServerTest(LocalComputeCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         export = self.root / "distribution"
-        deploy = Path(__file__).resolve().parents[2] / "deployment/deploy.py"
+        deploy = Path(__file__).resolve().parents[3] / "deployment/deploy.py"
         proc = await asyncio.create_subprocess_exec(sys.executable, str(deploy), "layout", "--root", str(export))
         self.assertEqual(await proc.wait(), 0)
         # Run the entire user distribution outside the controller distribution.
@@ -83,6 +83,19 @@ class LocalServerTest(LocalComputeCase):
         self.assertFalse(denied["success"])
         self.credential.write_text(self.tokens["admin"] + "\n")
         self.assertTrue(json.loads(await self.cli("status"))["success"])
+        user_info = json.loads(await self.cli("query-user-info", "alice", "--limit", "1"))
+        self.assertEqual((user_info["requester"], user_info["user"]), ("admin", "alice"))
+        self.assertEqual(user_info["history"]["workflows"][0]["workflow_id"], ack["workflow_id"])
+        usage = json.loads(await self.cli("query_usage", "--scope", "user", "--user-id", "alice",
+                                         "--start-time", "2020-01-01T00:00:00Z",
+                                         "--end-time", "2100-01-01T00:00:00Z"))
+        self.assertEqual((usage["type"], usage["user"]), ("usage", "alice"))
+        self.assertEqual(set(usage["sources"]), {"compute"})
+        logs = json.loads(await self.cli("query-service-logs", "--limit", "1"))
+        self.assertEqual(logs["type"], "service_logs")
+        self.assertLessEqual(len(logs["logs"]), 1)
+        batch = json.loads(await self.cli("cancel-user-tasks", "alice"))
+        self.assertTrue(batch["accepted"])
 
     async def test_half_close_and_restart_preserve_workflow_and_forward_live_controls(self):
         request, package = self.wire(self.plan(2))

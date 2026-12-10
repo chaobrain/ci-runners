@@ -3,6 +3,10 @@ executor_name = "node-a"
 executor_root_dir = "/path/to/ci_runner"
 base_python_path = "/path/to/python3.13"
 
+# Service runtime log retention (runtime defaults; installer preserves overrides).
+service_log_retention_days = 30
+service_log_max_records = 100000
+
 [slurm_cpu_to_os_cpu]
 0 = 0
 1 = 1

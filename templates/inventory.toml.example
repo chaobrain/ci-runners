@@ -10,6 +10,9 @@ cores_per_socket = 2
 threads_per_core = 1
 memory_mb = 8192
 features = ["example"]
+# Optional additional caps; leave unset to preserve the hardware/base reservation.
+# cpu_limit = 2
+# memory_limit_mib = 8192
 
 [[nodes.node-a.gpu_groups]]
 gres_type = "example-gpu"

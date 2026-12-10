@@ -249,7 +249,8 @@ class ExecutorTests(unittest.TestCase):
             device.finish_queued_workflows = AsyncMock(side_effect=idle)
             device.report_gpu_occupancy = AsyncMock()
             await asyncio.wait_for(device.run_executor(), 2)
-            device.send_to_submitter.assert_awaited_once_with({"type": "ready", "executor_name": "node"})
+            device.send_to_submitter.assert_awaited_once_with({"type": "ready", "executor_name": "node",
+                                                               "compute_deadline_v3": True})
             self.assertEqual(device.report_gpu_occupancy.await_count, int(has_gpu))
             device.controller_input_transport.close.assert_called_once()
 
@@ -804,7 +805,8 @@ class ExecutorTests(unittest.TestCase):
             device.send_to_submitter = AsyncMock()
             for job_id in (1, 2):
                 device.accept_assigned_job(assigned_job(job_id, "one", "repo") |
-                                           {"source": "compute", "python_path": sys.executable})
+                                           {"source": "compute", "python_path": sys.executable,
+                                            "deadline_epoch": time.time() + 60})
             device.accept_assigned_job(assigned_job(3, "ci", "repo"))
             target = device.executor_jobs_by_slurm_id[2]
             target.job_worker_process = Mock(returncode=None)
@@ -831,7 +833,8 @@ class ExecutorTests(unittest.TestCase):
         async def exercise(root):
             device = executor.Executor(self.config(root))
             device.accept_assigned_job(assigned_job(17, "one", "repo") |
-                                       {"source": "compute", "python_path": sys.executable, "stream_console": True})
+                                       {"source": "compute", "python_path": sys.executable, "stream_console": True,
+                                        "deadline_epoch": time.time() + 60})
             job = device.executor_jobs_by_slurm_id[17]
             device.create_job_result_dir(job)
             (job.job_result_dir / "console.log").write_bytes(b"last\n")
@@ -1119,7 +1122,7 @@ print(json.dumps({
 
             release_lock = ci_task_root / "12/temp/release-lock"
             try:
-                await expect("ready", executor_name="node")
+                await expect("ready", executor_name="node", compute_deadline_v3=True)
                 controller_lock = root / "pip.lock"
                 control_lock_inode = controller_lock.stat().st_ino
                 self.assertFalse(env_root.exists())

@@ -471,12 +471,15 @@ ci-runners/
 │   │   ├── compute_submitter.py
 │   │   ├── scheduler.py
 │   │   ├── test_map_store.py
-│   │   └── *_test.py
+│   │   └── test/
+│   │       ├── *_test.py
+│   │       └── permission_test_support.py
 │   └── executor/
 │       ├── executor.py
 │       ├── job_worker.py
 │       ├── ci_pytest_progress.py
-│       └── executor_test.py
+│       └── test/
+│           └── executor_test.py
 ├── SLURM/              # 用户态 External Slurm 实现
 ├── runner/             # 控制设备的 GitHub Runner 管理
 ├── deployment/         # 唯一部署入口，按需生成运行目录

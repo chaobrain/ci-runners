@@ -113,6 +113,10 @@ def launch_compute_command(directory):
     if stop.exists():
         (directory / "stopping").touch()
         return 143
+    deadline = payload.get("deadline_monotonic")
+    if deadline is not None and time.monotonic() >= deadline:
+        (directory / "timed-out").touch()
+        return 124
     with subprocess.Popen(payload["command"], env=payload["environment"]) as process:
         (directory / "started").touch(exist_ok=False)
         while True:
@@ -132,31 +136,49 @@ def launch_compute_command(directory):
                         signal.pause()
 
 
-def monitor_compute_process(process, scope_name, directory, cancelled, deadline):
+def monotonic_deadline(epoch, local_deadline=None):
+    """Convert the authority's wall-clock deadline once; never extend it locally."""
+    if type(epoch) not in (int, float) or not 0 < epoch < float("inf"):
+        raise ValueError("Task requires a finite positive deadline_epoch")
+    deadline = time.monotonic() + max(0.0, epoch - time.time())
+    if local_deadline is not None:
+        if type(local_deadline) not in (int, float) or not 0 <= local_deadline < float("inf"):
+            raise ValueError("Invalid local monotonic deadline")
+        deadline = min(deadline, local_deadline)
+    return deadline
+
+
+def monitor_compute_process(process, scope_name, directory, cancelled, deadline, forced_timeout=None):
     marker = directory / "started"
     reported = False
-    timed_out = False
+    cancel_first = False
     while True:
         finished = process.poll() is not None
         if not reported and marker.exists():
             print(json.dumps({"type": "started"}), flush=True)
             reported = True
+        if (directory / "timed-out").exists():
+            stop_job_test_process(process, scope_name, strict=True)
+            confirm_scope_stopped(scope_name)
+            raise ComputeTimedOut
         if (directory / "stopping").exists():
-            stop_job_test_process(process, scope_name, exclusive=True)
+            stop_job_test_process(process, scope_name, strict=True)
             confirm_scope_stopped(scope_name)
             raise ComputeCancelled
         if finished:
             break
-        timed_out = deadline is not None and time.time() >= deadline
-        if cancelled.is_set():
+        timed_out = ((deadline is not None and time.monotonic() >= deadline)
+                     or (forced_timeout is not None and forced_timeout.is_set()))
+        if cancelled.is_set() and not timed_out:
+            cancel_first = True
             (directory / "stop-request").touch()
         if timed_out:
-            stop_job_test_process(process, scope_name, exclusive=deadline is not None)
-            process.wait()
-            continue
+            stop_job_test_process(process, scope_name, strict=True)
+            confirm_scope_stopped(scope_name)
+            if cancel_first:
+                raise ComputeCancelled
+            raise ComputeTimedOut
         time.sleep(0.05)
-    if timed_out:
-        raise ComputeTimedOut
     if not reported:
         raise RuntimeError(f"compute command did not start (launcher exit {process.returncode})")
     return normalize_exit_code(process.returncode)
@@ -190,17 +212,18 @@ def start_job_test_process(job_spec, command, environment, console_log):
     )
 
 
-def stop_job_test_process(process, scope_name, *, exclusive=False):
+def stop_job_test_process(process, scope_name, *, exclusive=False, strict=False):
     # The real test descendants run inside this user scope, not just in the
     # worker's process. Stop both the scope and the launching process group.
+    bounded = exclusive or strict
     try:
         subprocess.run(["systemctl", "--user", "stop", scope_name], stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, check=False, timeout=10)
     except subprocess.TimeoutExpired:
-        kill_kwargs = {"timeout": 5} if exclusive else {}
+        kill_kwargs = {"timeout": 5} if bounded else {}
         subprocess.run(["systemctl", "--user", "kill", "--signal=KILL", scope_name],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, **kill_kwargs)
-    if exclusive and process.poll() is not None:
+    if bounded and process.poll() is not None:
         # The scope stop already reaped the launcher. Do not signal a now
         # unowned process-group number; the scope is verified separately.
         return
@@ -215,7 +238,7 @@ def stop_job_test_process(process, scope_name, *, exclusive=False):
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        if exclusive:
+        if bounded:
             try:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired as error:
@@ -300,7 +323,16 @@ def monitor_job_test_process(process, scope_name, event_file, cancelled, deadlin
     return 143 if cancelled.is_set() else 124 if timed_out else normalize_exit_code(process.wait())
 
 
-def run_job_worker(job_spec, cancelled):
+def run_job_worker(job_spec, cancelled, forced_timeout=None):
+    compute = job_spec.get("source") == "compute"
+    exclusive = job_spec.get("exclusive", False)
+    epoch = job_spec.get("deadline_epoch") if compute or exclusive else None
+    if compute:
+        deadline = monotonic_deadline(epoch, job_spec.get("deadline_monotonic"))
+    else:
+        deadline = epoch
+        if exclusive and (type(deadline) not in (int, float) or not 0 < deadline < float("inf")):
+            raise ValueError("Exclusive job requires a finite positive deadline_epoch")
     result_dir = Path(job_spec["job_result_dir"])
     result_dir.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack:
@@ -308,13 +340,14 @@ def run_job_worker(job_spec, cancelled):
         try:
             write_job_test_inputs(result_dir, job_spec["task_inputs"])
             launch_dir = None
-            if job_spec.get("source") == "compute":
+            if compute:
                 launch_dir = Path(stack.enter_context(tempfile.TemporaryDirectory()))
                 argv = list(job_spec["task_command"])
                 if argv[0] in ("python", "python3"):
                     argv[0] = job_spec["python_path"]
                 (launch_dir / "command.json").write_text(json.dumps({
                     "command": argv, "environment": build_compute_environment(job_spec),
+                    "deadline_monotonic": deadline,
                 }), encoding="utf-8")
                 job_spec = {**job_spec, "task_command": [
                     sys.executable, "-Es", str(Path(__file__).resolve()), "--launch-compute", str(launch_dir),
@@ -328,32 +361,28 @@ def run_job_worker(job_spec, cancelled):
                 if launch_dir is not None:
                     raise ComputeCancelled
                 return 143
-            deadline = job_spec.get("deadline_epoch") if job_spec.get("exclusive") else None
-            if job_spec.get("exclusive") and (type(deadline) not in (int, float)
-                                              or not 0 < deadline < float("inf")):
-                raise ValueError("Exclusive job requires a finite positive deadline_epoch")
-            if deadline is not None and time.time() >= deadline:
+            if ((deadline is not None and (time.monotonic() if compute else time.time()) >= deadline)
+                    or (compute and forced_timeout is not None and forced_timeout.is_set())):
                 if launch_dir is not None:
                     raise ComputeTimedOut
                 return 124
             process = start_job_test_process(job_spec, command, environment, console_log)
             try:
                 if launch_dir is not None:
-                    return monitor_compute_process(process, scope_name, launch_dir, cancelled, deadline)
+                    return monitor_compute_process(process, scope_name, launch_dir, cancelled, deadline, forced_timeout)
                 event_file = environment.get("CI_PYTEST_EVENT_FILE")
                 return monitor_job_test_process(process, scope_name, Path(event_file) if event_file else None,
                                                 cancelled, deadline)
             finally:
-                exclusive = job_spec.get("exclusive", False)
                 try:
                     if process.poll() is None:
-                        stop_job_test_process(process, scope_name, exclusive=exclusive)
+                        stop_job_test_process(process, scope_name, exclusive=exclusive, strict=compute)
                 except Exception as error:
-                    if exclusive:
+                    if exclusive or compute:
                         raise ScopeCleanupError(f"Could not stop launcher for {scope_name}: {error}") from error
                     raise
                 finally:
-                    if exclusive:
+                    if exclusive or compute:
                         confirm_scope_stopped(scope_name)
         except (ComputeCancelled, ComputeTimedOut):
             raise
@@ -364,19 +393,21 @@ def run_job_worker(job_spec, cancelled):
 
 def main():
     cancelled = threading.Event()
+    forced_timeout = threading.Event()
 
     def cancel(_signum, _frame):
         cancelled.set()
 
     signal.signal(signal.SIGTERM, cancel)
     signal.signal(signal.SIGINT, cancel)
+    signal.signal(signal.SIGUSR1, lambda *_: forced_timeout.set())
     failure_kind = None
     stopped = False
     try:
         spec = read_job_spec_from_parent()
         if spec.get("source") == "compute":
             print(json.dumps({"type": "worker_ready"}), flush=True)
-        exit_code = run_job_worker(spec, cancelled)
+        exit_code = run_job_worker(spec, cancelled, forced_timeout)
     except ComputeCancelled:
         exit_code, stopped = 143, True
     except ComputeTimedOut:

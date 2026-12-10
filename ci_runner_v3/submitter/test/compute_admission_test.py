@@ -1,6 +1,7 @@
 """Resource admission constrains actual scheduling, not only request syntax."""
 from dataclasses import replace
 from types import SimpleNamespace
+import asyncio
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -22,7 +23,7 @@ class ComputeAdmissionTests(unittest.TestCase):
         self.config = SimpleNamespace(executor_names=frozenset({"node-a", "node-b", "node-c"}),
                                       cpu_partitions="cpu", gpu_partitions="gpu")
         self.permission = ComputePermission("fixture", "user", True, ("local",),
-                                            ("RTX_3090",), ("node-a", "node-b"), 2, {"RTX_3090": 2}, 8)
+                                            ("RTX_3090",), ("node-a", "node-b"), 2, {"RTX_3090": 2}, 8, 1440)
         self.snapshot = {
             "_all_node_names": ["node-a", "node-b", "node-c", "not-configured-node"],
             "_partition_records": {name: {"State": "UP", "MaxTime": "1-00:00:00", "MaxCPUsPerNode": "16"}
@@ -48,6 +49,16 @@ class ComputeAdmissionTests(unittest.TestCase):
         self.assertIn("--exclude=node-c,not-configured-node", args)
         self.assertIn("--gres=gpu:rtx_3090:1", args)
         self.assertFalse(any(arg.startswith("--nodelist") for arg in args))
+
+    def test_strict_minutes_and_partition_cleanup_grace(self):
+        policy = replace(self.permission, max_task_minutes=60)
+        for minutes in (0, -1, 60, 61, True):
+            with self.assertRaises(ValueError):
+                self.constrain(policy, minutes=minutes)
+        self.assertEqual(self.constrain(policy, minutes=59)["minutes"], 59)
+        self.snapshot["_partition_records"]["gpu"]["MaxTime"] = "00:30:00"
+        with self.assertRaises(ValueError):
+            self.constrain(policy, minutes=30)
 
     def test_explicit_node_model_and_feature_filter(self):
         args = slurm_resource_args(self.config, self.constrain(node="node-b", gpu_group="RTX_3090",
@@ -103,7 +114,8 @@ class ComputeAdmissionTests(unittest.TestCase):
 
     def test_actual_allocation_checked_before_worker_dispatch(self):
         resources = self.constrain()
-        good = "    Nodes=node-a CPU_IDs=0-3 Mem=8192 GRES=gpu:rtx_3090:1(IDX:0)\n"
+        good = ("    Nodes=node-a CPU_IDs=0-3 Mem=8192 GRES=gpu:rtx_3090:1(IDX:0)\n"
+                "    StartTime=2026-01-01T00:00:00+00:00 EndTime=2026-01-01T00:32:00+00:00\n")
         allocation = parse_slurm_job_allocation(good, resources)
         self.assertTrue(allocation["_compute_authorized"])
         self.assertEqual(allocation["gpu_models"], {0: "rtx_3090"})
@@ -119,9 +131,10 @@ class AdmissionDiagnosticTests(unittest.IsolatedAsyncioTestCase):
         submitter.scheduler = Mock(config=SimpleNamespace(cpu_partitions="cpu", gpu_partitions="gpu"))
         submitter.scheduler.config.cpu_partitions = "cpu"
         submitter.users = {}
+        submitter._policy_lock = asyncio.Lock()
         submitter.default_waiting_limit = 2
         submitter.authenticate = AsyncMock(return_value=ComputePermission(
-            "fixture", "user", True, ("local",), (), ("node-a",), 0, {}, 2
+            "fixture", "user", True, ("local",), (), ("node-a",), 0, {}, 2, 60
         ))
         request = {"type": "submit_compute", "token": "fixture-token", "workflow_context": {
             "environment": {"python_path": "/fixture/python"}, "package": {"size": 10, "sha256": "a" * 64}

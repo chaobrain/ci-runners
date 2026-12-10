@@ -5,11 +5,16 @@ import threading
 
 
 def compute_policy(user, nodes, *, role="user", task_limit=64, **overrides):
-    return {"authenticated": True, "user": user, "role": role,
+    effective = {"authenticated": True, "user": user, "role": role,
             "compute_enabled": True, "allowed_pools": ["local"],
             "allowed_gpu_models": ["fixture_gpu"], "allowed_nodes": list(nodes),
             "gpu_limit": 2, "gpu_model_limits": {"fixture_gpu": 2},
-            "task_limit": task_limit, **overrides}
+            "task_limit": task_limit, "max_task_minutes": 1440, **overrides}
+
+    if not effective["compute_enabled"]:
+        effective.update(allowed_pools=[], allowed_nodes=[], allowed_gpu_models=[], gpu_limit=0,
+                         gpu_model_limits={}, task_limit=0, max_task_minutes=0)
+    return effective
 
 
 class PermissionFixture:
@@ -28,7 +33,10 @@ class PermissionFixture:
                 fixture.requests.append(request)
                 policy = fixture.policies.get(request.get("token"))
                 status = 200
-                if self.path != "/compute/permission" or set(request) != {"type", "token"}:
+                expected = {"type", "token"}
+                if request.get("type") == "query_user_permission":
+                    expected.add("user_id")
+                if self.path != "/compute/permission" or set(request) != expected:
                     status, result = 400, {"error": "invalid_request"}
                 elif fixture.unavailable:
                     status, result = 503, {"error": "permission_service_unavailable"}
@@ -37,6 +45,14 @@ class PermissionFixture:
                 elif request["type"] == "query_status_permission":
                     result = ({"accepted": True} if policy and policy["role"] == "admin" else
                               {"accepted": False, "error": "permission_denied" if policy else "invalid_token"})
+                elif request["type"] == "query_user_permission":
+                    if not policy or policy["role"] != "admin":
+                        result = {"accepted": False, "error": "permission_denied" if policy else "invalid_token"}
+                    else:
+                        target = next((row for row in fixture.policies.values() if row["user"] == request["user_id"]), None)
+                        result = ({"accepted": True, "requester": policy["user"],
+                                   "permission": {k: v for k, v in target.items() if k != "authenticated"}} if target
+                                  else {"accepted": False, "error": "user_not_found"})
                 else:
                     status, result = 400, {"error": "invalid_request"}
                 body = json.dumps(result).encode()

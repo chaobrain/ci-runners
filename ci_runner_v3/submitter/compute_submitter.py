@@ -15,11 +15,12 @@ import tempfile
 
 # Keep the controller installation's compute_submitter.py CLI and Python entry points.
 from compute_client import CHUNK_SIZE, client_settings, control, main, pack_source, relative_path, submit
-from submission_protocol import socket_path
+from submission_protocol import CONTROL_FIELDS, NODE_ADMIN_ACTIONS, OWN_QUERY_ACTIONS, socket_path, validate_control_request
 from permission_client import PermissionClient, PERMISSION_SERVER_URL, PERMISSION_SERVER_TIMEOUT, read_local_compute_config
-from compute_admission import constrain_tasks
+from compute_admission import constrain_tasks, validate_task_minutes
 from compute_queries import (
     query_compute, query_status, load_history, historical_task_status, query_task_status,
+    query_user_info, query_usage, cancel_user_tasks, usage_scope,
 )
 from scheduler import (
     Scheduler, Workflow, WorkflowContext,
@@ -259,6 +260,7 @@ class ComputeSubmitter:
         self.permission_client = PermissionClient(settings.get("permission_server_url", PERMISSION_SERVER_URL),
                                                   settings.get("permission_server_timeout", PERMISSION_SERVER_TIMEOUT))
         self.connections = set()
+        self._policy_lock = asyncio.Lock()
 
     async def authenticate(self, token):
         return await self.permission_client.query_compute(token)
@@ -268,23 +270,48 @@ class ComputeSubmitter:
         if action == "status":
             await send_message(writer, await query_status(self.scheduler, self.permission_client, request))
             return
-        query_actions = {"query_task", "query_workflow", "query_queue", "query_user_status", "query_history"}
-        expected = {"type", "token"}
-        if action in {"query_task", "query_queue", "cancel_task", "attach"}:
-            expected.add("workflow_id")
-        if action in {"query_task", "cancel_task"}:
-            expected.add("task_id")
-        if action in {"query_workflow", "query_history"} and "workflow_id" in request:
-            expected.add("workflow_id")
-        if action not in query_actions | {"cancel_task", "attach"} or set(request) != expected:
-            raise ValueError("invalid compute control request")
-        permission = await self.authenticate(request["token"])
+        validate_control_request(request)
         if "workflow_id" in request:
             path_component(request["workflow_id"])
         if "task_id" in request:
             path_component(request["task_id"])
-        if action in query_actions:
+        if "user_id" in request:
+            path_component(request["user_id"])
+        if action == "query_user_info":
+            requester, permission = await self.permission_client.query_user_permission(request["token"], request["user_id"])
+            await send_message(writer, await query_user_info(self.scheduler, requester, permission, request))
+            return
+        if action == "query_usage":
+            scope = usage_scope(request)
+            if scope == "self":
+                permission = await self.authenticate(request["token"])
+                user = permission.user
+            else:
+                await self.permission_client.query_status(request["token"])
+                user = request.get("user_id")
+            await send_message(writer, query_usage(self.scheduler, request, scope, user))
+            return
+        permission = await self.authenticate(request["token"])
+        if action in OWN_QUERY_ACTIONS:
             await send_message(writer, await query_compute(self.scheduler, permission, request))
+            return
+        if action in NODE_ADMIN_ACTIONS | {"cancel_user_tasks", "query_service_logs"}:
+            if permission.role != "admin":
+                raise ValueError("permission_denied")
+            if action == "cancel_user_tasks":
+                response = await cancel_user_tasks(self.scheduler, request["user_id"])
+            elif action == "query_service_logs":
+                service = getattr(self.scheduler, "service_logs", None)
+                if service is None:
+                    raise ValueError("service log query unavailable")
+                response = {"type": "service_logs", **await asyncio.to_thread(
+                    service.query, **{k: v for k, v in request.items() if k not in {"type", "token"}})}
+            else:
+                service = getattr(self.scheduler, "node_admin", None)
+                if service is None:
+                    raise ValueError("node administration unavailable")
+                response = await service.handle(action, {k: v for k, v in request.items() if k != "token"}, permission.user)
+            await send_message(writer, response)
             return
         owner = None if action == "cancel_task" and permission.role == "admin" else permission.user
         workflow_id = path_component(request["workflow_id"])
@@ -318,7 +345,11 @@ class ComputeSubmitter:
             raise ValueError("expected a compute submission")
         if request["type"] != "submit_compute":
             raise ValueError("expected a compute submission")
-        permission = await self.authenticate(request["token"])
+        # Serialize authorization with policy publication so a slower, older
+        # response cannot replace newer shared admission constraints.
+        async with self._policy_lock:
+            permission = await self.authenticate(request["token"])
+            self.scheduler.update_gpu_policy(permission.user, permission.gpu_limit, permission.gpu_model_limits)
         if not permission.compute_enabled or "local" not in permission.allowed_pools or not permission.allowed_nodes:
             raise ValueError("compute permission denied")
         user = self.users.get(permission.user, ComputeUser(permission.user, self.default_waiting_limit, (), None))
@@ -337,6 +368,7 @@ class ComputeSubmitter:
             raise ValueError("invalid package size or SHA-256")
         result_dir = allowed_result_dir(context["result_dir"], user) if "result_dir" in context else None
         tasks = validate_compute_tasks(request["task_list"], self.scheduler, user)
+        validate_task_minutes(tasks, permission)
         try:
             snapshot = await collect_resource_status(self.scheduler.slurm, admission=True)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
@@ -385,10 +417,7 @@ class ComputeSubmitter:
         try:
             try:
                 request = await read_message(reader)
-                if isinstance(request, dict) and request.get("type") in {
-                    "query_task", "query_workflow", "query_queue", "query_user_status", "query_history",
-                    "cancel_task", "attach", "status",
-                }:
+                if isinstance(request, dict) and isinstance(request.get("type"), str) and request["type"] in CONTROL_FIELDS:
                     await self.control(request, writer)
                     return
                 workflow, package = await self.admit(request, submission)

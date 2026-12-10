@@ -1,7 +1,8 @@
-# The installer rewrites these three paths for the chosen deployment root.
+# The installer rewrites these paths for the chosen deployment root.
 core_root = "/path/to/ci_runner_core"
 slurm_bin_dir = "/path/to/ci_runner_core/slurm/bin"
 slurm_conf_path = "/path/to/ci_runner_core/slurm/etc/slurm.conf"
+inventory_path = "/path/to/ci_runner_core/persistent/inventory.toml"
 executor_names = ["node-a"]
 cpu_partitions = "cpu"
 gpu_partitions = "gpu"
@@ -9,6 +10,10 @@ poll_interval = 5
 # Ordinary compute result collection: total attempts (including the first).
 report_retry_attempts = 3
 report_retry_interval = 5
+# Central runtime logs: period and bounded retention.
+service_log_interval = 15
+service_log_retention_days = 30
+service_log_max_records = 100000
 
 [executors.node-a]
 ssh_target = "user@node-a.example.invalid"

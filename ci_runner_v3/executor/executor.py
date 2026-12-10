@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""One CI executor per device. Slurm allocates resources; this program runs the assigned jobs."""
+"""One executor per device. Slurm allocates resources; this program runs jobs.
+
+Stage 3 requires a finite deadline on every compute Task. The startup ready
+message advertises that capability; upgrade controller and executors together.
+"""
 
 import argparse
 import asyncio
@@ -21,7 +25,8 @@ from pathlib import Path
 from time import monotonic, time
 
 from gpu_occupancy import GPU_STATUS_INTERVAL, check_gpu_occupancy
-from job_worker import ScopeCleanupError, confirm_scope_stopped, job_scope_name
+from job_worker import ScopeCleanupError, confirm_scope_stopped, job_scope_name, monotonic_deadline
+from service_logs import ServiceLogStore
 
 
 PROGRESS_INTERVAL = 5
@@ -37,6 +42,8 @@ class ExecutorConfig:
     slurm_gpu_to_cuda_device: dict
     local_resource_groups: dict | list
     gpu_occupancy_monitor: bool = True
+    service_log_retention_days: int = 30
+    service_log_max_records: int = 100000
 
 
 @dataclass(frozen=True)
@@ -120,11 +127,21 @@ class JobState:
     pytest_event_file: str | None = "results/pytest-events.jsonl"
     console_offset: int = 0
     console_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    local_deadline: float | None = field(init=False, default=None)
+    timeout_requested: bool = False
+    stop_event: asyncio.Event = field(default_factory=asyncio.Event)
+    deadline_wakeup: asyncio.TimerHandle | None = None
+
+    def __post_init__(self):
+        if self.python_path is not None:
+            self.local_deadline = monotonic_deadline(self.deadline_epoch)
 
     def startup_exit_code(self):
         if self.cancel_requested:
             return 143
-        if self.deadline_epoch is not None and time() >= self.deadline_epoch:
+        if self.timeout_requested or (self.local_deadline is not None and monotonic() >= self.local_deadline):
+            return 124
+        if self.python_path is None and self.deadline_epoch is not None and time() >= self.deadline_epoch:
             return 124
         return None
 
@@ -198,6 +215,10 @@ def load_executor_config(path):
     gpu_occupancy_monitor = settings.get("gpu_occupancy_monitor", True)
     if not isinstance(gpu_occupancy_monitor, bool):
         raise ValueError("gpu_occupancy_monitor must be a boolean")
+    retention = settings.get("service_log_retention_days", 30)
+    max_records = settings.get("service_log_max_records", 100000)
+    if type(retention) is not int or not 1 <= retention <= 36500 or type(max_records) is not int or max_records < 1:
+        raise ValueError("invalid service log retention configuration")
     return ExecutorConfig(
         executor_name=settings["executor_name"],
         executor_root_dir=Path(settings["executor_root_dir"]).expanduser().absolute(),
@@ -206,7 +227,15 @@ def load_executor_config(path):
         slurm_gpu_to_cuda_device={int(key): value for key, value in settings["slurm_gpu_to_cuda_device"].items()},
         local_resource_groups=settings.get("local_resource_groups", {}),
         gpu_occupancy_monitor=gpu_occupancy_monitor,
+        service_log_retention_days=retention, service_log_max_records=max_records,
     )
+
+
+def executor_service_logs(config):
+    return ServiceLogStore(config.executor_root_dir / "logs" / "service.sqlite3",
+                           source="executor", node=config.executor_name,
+                           retention_days=config.service_log_retention_days,
+                           max_records=config.service_log_max_records)
 
 
 def checked_path_segment(value):
@@ -346,15 +375,26 @@ class Executor:
         self.exclusive_cleanup_done = False
         self.active_report_workflow_id = None
         self.fatal_failure = None
+        self.service_logs = executor_service_logs(config)
+
+    def log_service(self, level, message):
+        try:
+            self.service_logs.emit(level, message)
+        except Exception:
+            # Operational logging is not a resource/termination confirmation.
+            print("Executor service log unavailable", file=sys.stderr, flush=True)
 
     def admission_changed(self):
         self.pending_job_queue.changed.set()
         self.pending_workflow_report_queue.changed.set()
 
     def prepare_allowed(self, job_id):
+        job = self.executor_jobs_by_slurm_id[job_id]
+        # A cancelled/expired ordinary task needs no executable preparation.
+        if job.python_path is not None and job.startup_exit_code() is not None:
+            return True
         if self.exclusive_workflow_id is None:
             return True
-        job = self.executor_jobs_by_slurm_id[job_id]
         # The serial preparation queue already waits for a previously started
         # source/venv preparation. Also let an in-flight report and any live
         # ordinary worker finish; queued unrelated work must not block us.
@@ -398,7 +438,9 @@ class Executor:
                         (job.workflow_id, job.ci_task_id) != (message["workflow_id"], message["task_id"])):
                     await self.send_to_submitter({**message, "type": "cancel_task_error"})
                 elif job.execution_exit_code is None:
-                    self.stop_requested_job(job)
+                    if message.get("reason") not in (None, "timeout"):
+                        raise ValueError("Invalid Task stop reason")
+                    self.stop_requested_job(job, timeout=message.get("reason") == "timeout")
                 # The original done is already on this reliable stream, or is
                 # waiting behind its last console bytes. Never send it early.
             elif message_type == "console_boundary":
@@ -410,7 +452,11 @@ class Executor:
                 self.queue_workflow_report(message["workflow_id"])
             elif message_type == "source_ready":
                 key = (message["workflow_id"], message["repository"])
-                self.source_requests[key].set_result(message.get("error"))
+                future = self.source_requests.get(key)
+                if future is not None and not future.done():
+                    future.set_result(message.get("error"))
+                elif future is None and message["workflow_id"] not in self.finished_workflow_ids:
+                    raise ValueError("Unexpected source transfer response")
             elif message_type == "report_received":
                 self.report_requests[message["workflow_id"]].set_result(message.get("error"))
             elif message_type == "exclusive_released":
@@ -435,12 +481,16 @@ class Executor:
         exclusive = assigned_job.get("exclusive", False)
         if type(exclusive) is not bool:
             raise ValueError("Task exclusive must be a boolean")
-        deadline_epoch = assigned_job.get("deadline_epoch") if exclusive else None
+        deadline_required = assigned_job.get("deadline_required", False)
+        if type(deadline_required) is not bool or (deadline_required and python_path is None):
+            raise ValueError("Invalid deadline requirement")
+        deadline_epoch = assigned_job.get("deadline_epoch") if exclusive or python_path is not None else None
+        if (exclusive or python_path is not None) and (
+                type(deadline_epoch) not in (int, float) or not 0 < deadline_epoch < float("inf")):
+            raise ValueError("Task requires a finite positive deadline_epoch")
         if exclusive:
             if self.exclusive_workflow_id is not None or workflow is not None:
                 raise ValueError(f"Conflicting exclusive task for {workflow_id}")
-            if type(deadline_epoch) not in (int, float) or not 0 < deadline_epoch < float("inf"):
-                raise ValueError("Exclusive task requires a finite positive deadline_epoch")
         elif self.exclusive_workflow_id == workflow_id:
             raise ValueError("Exclusive workflow must contain only one task")
         if workflow is not None:
@@ -469,6 +519,15 @@ class Executor:
             self.device_workflows_by_id[workflow_id] = workflow
         workflow.slurm_job_ids.append(slurm_job_id)
         self.executor_jobs_by_slurm_id[slurm_job_id] = job
+        if job.local_deadline is not None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                # Wake the preparation queue at expiry even if its exclusive
+                # admission gate has not changed.
+                job.deadline_wakeup = loop.call_later(max(0, job.local_deadline - monotonic()), self.admission_changed)
         if exclusive:
             self.exclusive_workflow_id = workflow_id
             self.exclusive_cleanup_done = False
@@ -491,15 +550,22 @@ class Executor:
             job = self.executor_jobs_by_slurm_id[slurm_job_id]
             self.stop_requested_job(job)
 
-    def stop_requested_job(self, job):
+    def stop_requested_job(self, job, *, timeout=False):
         if job.execution_exit_code is not None:
             return
-        job.cancel_requested = True
+        if not job.cancel_requested and not job.timeout_requested:
+            job.timeout_requested = timeout
+            job.cancel_requested = not timeout
+        job.stop_event.set()
+        self.admission_changed()
         if job.python_path is not None and not job.worker_ready:
             return
         if job.job_worker_process is not None and job.job_worker_process.returncode is None:
             try:
-                job.job_worker_process.terminate()
+                if job.timeout_requested:
+                    job.job_worker_process.send_signal(signal.SIGUSR1)
+                else:
+                    job.job_worker_process.terminate()
             except ProcessLookupError:
                 pass
 
@@ -513,14 +579,26 @@ class Executor:
         workflow = self.device_workflows_by_id[job.workflow_id]
         if not workflow.source_ready:
             key = (job.workflow_id, job.repository_name)
-            source_ready = asyncio.get_running_loop().create_future()
-            self.source_requests[key] = source_ready
-            try:
+            source_ready = self.source_requests.get(key)
+            if source_ready is None:
+                source_ready = asyncio.get_running_loop().create_future()
+                self.source_requests[key] = source_ready
                 await self.send_to_submitter({"type": "source_request", "workflow_id": job.workflow_id,
                                               "repository": job.repository_name})
-                error = await source_ready
-            finally:
-                self.source_requests.pop(key, None)
+            if job.python_path is not None:
+                stopped = asyncio.create_task(job.stop_event.wait())
+                try:
+                    remaining = max(0, job.local_deadline - monotonic()) if job.local_deadline is not None else None
+                    await asyncio.wait((source_ready, stopped), timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    stopped.cancel()
+                    await asyncio.gather(stopped, return_exceptions=True)
+                if job.startup_exit_code() is not None:
+                    # Never cancel a shared source transfer when only this
+                    # Task expires. A later Task can reuse its result.
+                    return None
+            error = await asyncio.shield(source_ready)
+            self.source_requests.pop(key, None)
             if error is not None:
                 raise RuntimeError(f"Source transfer failed: {error}")
             if not destination.is_dir():
@@ -544,6 +622,8 @@ class Executor:
         }
         if job.python_path is not None:
             spec.update(source="compute", python_path=job.python_path)
+            spec.update(deadline_epoch=job.deadline_epoch, deadline_monotonic=job.local_deadline,
+                        deadline_required=True)
         else:
             spec.update(shared_venv_python=str(workflow_paths.venv_python),
                         pip_lock_path=str(workflow_paths.pip_lock_path), venv_scope="workflow",
@@ -581,6 +661,7 @@ class Executor:
                 else:
                     await self.launch_job_worker(job, self.build_job_spec(job, workflow_paths))
             except Exception as error:
+                self.log_service("ERROR", f"Job {job.slurm_job_id} preparation failed ({type(error).__name__})")
                 if job.job_worker_process is not None:
                     await self.stop_job_worker(job)
                     if (job.exclusive or job.python_path is not None) and job.execution_exit_code is None:
@@ -617,7 +698,7 @@ class Executor:
         )
         await self.send_job_spec_to_worker(job.job_worker_process, job_spec)
         job.worker_monitor = asyncio.create_task(self.receive_job_worker_messages(job))
-        if job.cancel_requested:
+        if job.cancel_requested or job.timeout_requested:
             self.stop_requested_job(job)
 
     async def stop_job_worker(self, job):
@@ -629,7 +710,7 @@ class Executor:
                 process.terminate()
             except ProcessLookupError:
                 pass
-        if not job.exclusive:
+        if not job.exclusive and job.python_path is None:
             await process.wait()
             return
         try:
@@ -664,7 +745,7 @@ class Executor:
                 message = json.loads(line)
                 if message["type"] == "worker_ready" and job.python_path is not None:
                     job.worker_ready = True
-                    if job.cancel_requested:
+                    if job.cancel_requested or job.timeout_requested:
                         self.stop_requested_job(job)
                 elif message["type"] == "started":
                     await self.send_to_submitter({"type": "started", "job_id": job.slurm_job_id})
@@ -683,6 +764,7 @@ class Executor:
                     raise ValueError(f"Unknown worker message: {message['type']}")
         except Exception as error:
             print(f"Worker {job.slurm_job_id}: {error}", file=sys.stderr, flush=True)
+            self.log_service("ERROR", f"Job {job.slurm_job_id} worker channel failed ({type(error).__name__})")
             await self.stop_job_worker(job)
         returncode = await process.wait()
         if job.exclusive or job.python_path is not None:
@@ -740,7 +822,12 @@ class Executor:
 
     async def record_job_completion(self, job, exit_code, failure_kind=None):
         job.execution_exit_code = exit_code
+        if job.deadline_wakeup is not None:
+            job.deadline_wakeup.cancel()
+            job.deadline_wakeup = None
         job.failure_kind = failure_kind
+        if failure_kind in {"timeout", "infrastructure"}:
+            self.log_service("WARNING", f"Job {job.slurm_job_id} completed with {failure_kind}")
         message = {"type": "done", "job_id": job.slurm_job_id, "exit_code": exit_code}
         if failure_kind:
             message["failure_kind"] = failure_kind
@@ -756,6 +843,7 @@ class Executor:
                 temp.replace(receipt)
             except OSError as error:
                 print(f"Could not save completion receipt for job {job.slurm_job_id}: {error}", file=sys.stderr)
+                self.log_service("ERROR", f"Job {job.slurm_job_id} completion receipt could not be saved")
         await self.flush_console(job)
         if job.latest_pytest_progress:
             await self.send_to_submitter({"type": "progress", "jobs": [
@@ -780,6 +868,7 @@ class Executor:
 
     async def report_gpu_occupancy(self):
         mapping = self.config.slurm_gpu_to_cuda_device
+        previous = None
         while True:
             started = monotonic()
             if not self.config.gpu_occupancy_monitor:
@@ -799,6 +888,11 @@ class Executor:
                     # An unexpected local probe failure must not stop CI execution.
                     states = {str(index): "unknown" for index in mapping}
             await self.send_to_submitter({"type": "gpu_status", "gpus": states})
+            if states != previous:
+                counts = ", ".join(f"{state}={list(states.values()).count(state)}"
+                                   for state in ("free", "busy", "unknown", "disabled"))
+                self.log_service("WARNING" if "unknown" in states.values() else "INFO", f"GPU observation: {counts}")
+                previous = states
             await asyncio.sleep(max(0.0, GPU_STATUS_INTERVAL - (monotonic() - started)))
 
     def collect_device_workflow_report(self, workflow):
@@ -835,6 +929,7 @@ class Executor:
         exclusive = self.exclusive_workflow_id == workflow_id
         if error is not None or (collection_error is not None and workflow.python_path is None):
             print(f"Report failed for {workflow_id}: {collection_error or error}", file=sys.stderr, flush=True)
+            self.log_service("ERROR", "Workflow report transfer failed")
             if exclusive:
                 # Keep failed report data for diagnosis. No transfer or cleanup
                 # is still running, so explicit completion is safe.
@@ -843,6 +938,12 @@ class Executor:
                                               "error": collection_error or error})
             return
         workflow.device_report_uploaded = True
+        source_request = self.source_requests.get((workflow_id, workflow.repository_name))
+        if source_request is not None and not source_request.done():
+            # A source receiver is an independent process. Do not delete its
+            # lock/workspace while its publish result remains unknown.
+            raise RuntimeError("Workflow source transfer not confirmed before cleanup")
+        self.source_requests.pop((workflow_id, workflow.repository_name), None)
         cleanup_error = await asyncio.to_thread(self.clear_workflow_resources, workflow_id, workflow)
         self.finished_workflow_ids.add(workflow_id)
         for slurm_job_id in workflow.slurm_job_ids:
@@ -885,11 +986,13 @@ class Executor:
                 pass
             except OSError as error:
                 print(f"Workflow {workflow_id} cleanup: {error}", file=sys.stderr, flush=True)
+                self.log_service("ERROR", "Workflow workspace cleanup failed")
                 errors.append(str(error))
         try:
             self.paths.workflow_source_lock(workflow_id).unlink(missing_ok=True)
         except OSError as error:
             print(f"Workflow {workflow_id} source lock cleanup: {error}", file=sys.stderr, flush=True)
+            self.log_service("ERROR", "Workflow source lock cleanup failed")
             errors.append(str(error))
         return "; ".join(errors) or None
 
@@ -897,7 +1000,9 @@ class Executor:
         self.paths.ci_task_root.mkdir(parents=True, exist_ok=True)
         self.paths.controller_pip_lock_path.touch(exist_ok=True)
         await self.open_controller_channel()
-        await self.send_to_submitter({"type": "ready", "executor_name": self.config.executor_name})
+        await self.send_to_submitter({"type": "ready", "executor_name": self.config.executor_name,
+                                      "compute_deadline_v3": True})
+        self.log_service("INFO", "Executor control channel ready")
         self.fatal_failure = asyncio.get_running_loop().create_future()
         tasks = [asyncio.create_task(coroutine()) for coroutine in (
             self.receive_submitter_messages, self.prepare_queued_jobs,
@@ -917,10 +1022,14 @@ class Executor:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             jobs = list(self.executor_jobs_by_slurm_id.values())
+            for job in jobs:
+                if job.deadline_wakeup is not None:
+                    job.deadline_wakeup.cancel()
             await asyncio.gather(*(self.stop_job_worker(job) for job in jobs), return_exceptions=True)
             await asyncio.gather(*(job.worker_monitor for job in jobs if job.worker_monitor),
                                  return_exceptions=True)
             self.controller_input_transport.close()
+            self.log_service("INFO", "Executor control channel stopped")
 
 
 async def run_executor(config):
@@ -950,7 +1059,9 @@ def main():
     outcome.add_argument("workflow_id")
     outcome.add_argument("task_id")
     outcome.add_argument("job_id", type=int)
+    commands.add_parser("service-logs", help="Read the fixed Executor service log incrementally")
     args = parser.parse_args()
+    config = None
     try:
         config = load_executor_config(args.config)
         if args.command == "receive-source":
@@ -960,10 +1071,24 @@ def main():
             send_device_workflow_report(config, args.workflow_id, sys.stdout.buffer, tasks)
         elif args.command == "task-outcome":
             print(json.dumps(read_task_outcome(ExecutorPaths.from_config(config), args.workflow_id, args.task_id, args.job_id)))
+        elif args.command == "service-logs":
+            data = sys.stdin.buffer.read(16385)
+            if not 0 < len(data) <= 16384:
+                raise ValueError("invalid service log collection request")
+            request = json.loads(data)
+            if not isinstance(request, dict) or set(request) != {"generation", "cursor", "limit"}:
+                raise ValueError("invalid service log collection request")
+            page = executor_service_logs(config).pull(**request)
+            print(json.dumps(page, ensure_ascii=False), flush=True)
         else:
             asyncio.run(run_executor(config))
     except (OSError, ValueError, KeyError, ConnectionError, tarfile.TarError, subprocess.CalledProcessError,
             ScopeCleanupError) as error:
+        if config is not None and args.command != "service-logs":
+            try:
+                executor_service_logs(config).emit("ERROR", f"Executor operation failed ({type(error).__name__})")
+            except Exception:
+                pass
         print(f"Executor: {error}", file=sys.stderr)
         return 1
     return 0

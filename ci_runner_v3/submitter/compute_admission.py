@@ -5,7 +5,7 @@ from collections import defaultdict
 import re
 
 from permission_client import ComputePermission
-from scheduler import EXCLUSIVE_CLEANUP_GRACE_MINUTES, device_feature, path_component, slurm_resource_args
+from scheduler import allocation_walltime_minutes, device_feature, path_component, slurm_resource_args
 
 
 def _memory_mib(value: str) -> int:
@@ -83,7 +83,7 @@ def _partition_fits(partition, resources, memory, node):
     cpus = node["cpu"]["total"] if resources.get("exclusive") else resources["cpus"]
     if not _within(cpus, partition.get("MaxCPUsPerNode")):
         return False
-    minutes = resources["minutes"] + (EXCLUSIVE_CLEANUP_GRACE_MINUTES if resources.get("exclusive") else 0)
+    minutes = allocation_walltime_minutes(resources, compute=True)
     if "MaxTime" in partition and minutes > _minutes(partition["MaxTime"]):
         return False
     effective_memory = memory or node["memory_mib"]["total"]
@@ -97,10 +97,18 @@ def _partition_fits(partition, resources, memory, node):
     return True
 
 
+def validate_task_minutes(tasks, permission):
+    for task in tasks:
+        minutes = task["resources"]["minutes"]
+        if type(minutes) is not int or not 0 < minutes < permission.max_task_minutes:
+            raise ValueError("task minutes must be positive and less than max_task_minutes")
+
+
 def constrain_tasks(tasks: list[dict], config, permission: ComputePermission, snapshot: dict) -> list[dict]:
     """Check the entire batch without reserving any tasks or mutating the original."""
     if not permission.compute_enabled or "local" not in permission.allowed_pools or not permission.allowed_nodes:
         raise ValueError("compute permission denied")
+    validate_task_minutes(tasks, permission)
     known_nodes = set(snapshot["_all_node_names"])
     if not set(config.executor_names) <= known_nodes:
         raise ValueError("incomplete Slurm resource inventory")
@@ -118,6 +126,7 @@ def constrain_tasks(tasks: list[dict], config, permission: ComputePermission, sn
     normalized = []
     for task in tasks:
         resources = dict(task["resources"])
+        resources["_compute_deadline"] = True
         gpus = resources["gpus"]
         exclusive = resources.get("exclusive") is True
         if gpus > permission.gpu_limit:

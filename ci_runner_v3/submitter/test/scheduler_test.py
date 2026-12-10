@@ -66,7 +66,7 @@ class ComputeQuotaAndReportsTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "total task limit"):
             self.register(limit=2)
         self.assertEqual(set(self.settings.workflow_result_root.iterdir()), before)
-        self.scheduler.cancel_before_submission(wf, "task-0")
+        self.scheduler.finish_unsubmitted_task(wf, "task-0", "CANCELLED")
         self.assertEqual(self.scheduler.user_task_count("alice"), 1)
         recovered = Scheduler(self.settings, self.slurm)
         self.assertEqual(recovered.user_task_count("alice"), 1)
@@ -271,7 +271,7 @@ class SchedulerIntegrationTest(unittest.IsolatedAsyncioTestCase):
 
     async def start_cli(self, tasks, context, *options, env=None):
         process = await asyncio.create_subprocess_exec(
-            sys.executable, str(Path(__file__).with_name("submitter.py")), "--config", str(self.config_path), "submit",
+            sys.executable, str(Path(__file__).resolve().parents[1] / "submitter.py"), "--config", str(self.config_path), "submit",
             *options, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         self.clients.append(process)
@@ -563,3 +563,136 @@ class SchedulerIntegrationTest(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Stage3CommitmentAndUsageTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.settings = replace(config(Path(temporary.name)), poll_interval=0.01)
+        self.slurm = AsyncMock(spec=Slurm)
+        self.slurm.query_slurm_jobs.return_value = {}
+        self.slurm.read_terminal_end_time.return_value = None
+        self.scheduler = Scheduler(self.settings, self.slurm)
+        self.adapter = AsyncMock(spec=WorkflowAdapter)
+
+    def register(self, tasks, user="alice", total=2, models=None):
+        return self.scheduler.register_workflow(
+            source="compute", submitter=user, context=WorkflowContext("stage3", "", python_path="/fixture/python"),
+            tasks=[{"resources": resources, "command": ["true"]} for resources in tasks],
+            waiting_limit=20, task_limit=20, adapter=self.adapter, gpu_limit=total,
+            gpu_model_limits=models or {"gpu-a": total})
+
+    def gpu(self, count=2, model="gpu-a"):
+        return {"cpus": 1, "gpus": count, "gpu_type": model, "memory": "1G", "minutes": 1}
+
+    async def test_gpu_without_effective_policy_is_never_submitted(self):
+        workflow = self.scheduler.register_workflow(
+            source="compute", submitter="alice", context=WorkflowContext("unconfigured", ""),
+            tasks=[{"resources": self.gpu(), "command": ["true"]}], adapter=self.adapter,
+            waiting_limit=20, task_limit=20)
+        await self.scheduler.prepare_and_submit_workflow(workflow)
+        self.slurm.submit_slurm_external_job.assert_not_awaited()
+        self.assertEqual(workflow.compute_tasks["task-0"].state, "FAILED")
+        self.assertIn("GPU policy unavailable", workflow.compute_tasks["task-0"].error)
+        while self.scheduler.background_tasks:
+            await asyncio.gather(*tuple(self.scheduler.background_tasks))
+
+    async def test_cross_workflow_durable_commitment_and_policy_change(self):
+        one = self.register([self.gpu()])
+        two = self.register([self.gpu()])
+        other = self.register([self.gpu()], user="bob")
+        self.assertTrue(self.scheduler.reserve_gpu_for_task(one, one.tasks[0]))
+        self.assertFalse(self.scheduler.reserve_gpu_for_task(two, two.tasks[0]))
+        self.assertEqual(two.compute_tasks["task-0"].wait_reason, "GPU_QUOTA")
+        self.assertTrue(self.scheduler.reserve_gpu_for_task(other, other.tasks[0]))
+        self.assertEqual(self.scheduler.gpu_quota_status("alice")["gpu_committed"], 2)
+        reopened = Scheduler(self.settings, self.slurm)
+        self.assertEqual(reopened.gpu_quota_status("alice")["gpu_committed"], 2)
+        self.scheduler.update_gpu_policy("alice", 1, {"gpu-a": 1})
+        self.assertFalse(self.scheduler.reserve_gpu_for_task(two, two.tasks[0]))
+        self.assertEqual(two.compute_tasks["task-0"].wait_reason, "GPU_LIMIT_CHANGED")
+        self.scheduler.finish_unsubmitted_task(one, "task-0", "CANCELLED")
+        self.assertEqual(self.scheduler.gpu_quota_status("alice")["gpu_committed"], 0)
+        self.scheduler.update_gpu_policy("alice", 2, {"gpu-a": 2})
+        self.assertTrue(self.scheduler.reserve_gpu_for_task(two, two.tasks[0]))
+
+    async def test_exclusive_reserves_complete_gpu_vector_and_narrows_candidates(self):
+        resources = {**self.gpu(0), "exclusive": True, "_allowed_nodes": ["node-a", "node-b"],
+                     "_excluded_nodes": ["node-c"], "_allowed_gpu_models_by_node": {
+                         "node-a": {"gpu-a": 2}, "node-b": {"gpu-b": 1}}}
+        workflow = self.register([resources], models={"gpu-a": 2, "gpu-b": 1})
+        self.assertTrue(self.scheduler.reserve_gpu_for_task(workflow, workflow.tasks[0]))
+        self.assertEqual(workflow.tasks[0]["resources"]["_allowed_nodes"], ["node-a"])
+        self.assertEqual(workflow.tasks[0]["resources"]["_excluded_nodes"], ["node-b", "node-c"])
+        self.assertEqual(self.scheduler.gpu_quota_status("alice")["gpu_model_committed"], {"gpu-a": 2})
+
+    async def test_waiting_gpu_does_not_block_cpu_sibling(self):
+        cpu = {**self.gpu(0)}
+        wf = self.register([self.gpu(), self.gpu(), cpu])
+        self.slurm.submit_slurm_external_job.side_effect = [101, 102, 103]
+        task = asyncio.create_task(self.scheduler.prepare_and_submit_workflow(wf))
+        try:
+            for _ in range(100):
+                if len(wf.slurm_job_ids) == 2:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertEqual([self.scheduler.slurm_jobs_by_id[j].task["task_id"] for j in wf.slurm_job_ids],
+                             ["task-0", "task-2"])
+            self.assertFalse(wf.submission_complete)
+            self.assertEqual(wf.compute_tasks["task-1"].wait_reason, "GPU_QUOTA")
+            await self.scheduler.record_executor_job_done(self.scheduler.slurm_jobs_by_id[101], 0)
+            await asyncio.wait_for(task, 2)
+            self.assertTrue(wf.submission_complete)
+            self.assertEqual(self.scheduler.slurm_jobs_by_id[103].task["task_id"], "task-1")
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_usage_honors_real_allocation_and_release_confirmation(self):
+        from scheduler import parse_slurm_job_allocation
+        from datetime import datetime, timezone
+        import time
+        workflow = self.register([self.gpu()])
+        self.assertTrue(self.scheduler.reserve_gpu_for_task(workflow, workflow.tasks[0]))
+        await self.scheduler.bind_submitted_job(workflow, workflow.tasks[0], 101)
+        job = self.scheduler.slurm_jobs_by_id[101]
+        start = datetime.fromtimestamp(time.time(), timezone.utc).isoformat()
+        end = datetime.fromtimestamp(time.time() + 180, timezone.utc).isoformat()
+        job.slurm_allocation = parse_slurm_job_allocation(
+            f"StartTime={start} EndTime={end}\n  Nodes=node-a CPU_IDs=0-1 Mem=2048 GRES=gpu:gpu-a:2(IDX:0,1)\n",
+            workflow.tasks[0]["resources"])
+        self.scheduler.record_allocation_observed(workflow, job)
+        self.assertEqual(len(self.scheduler.usage_records()[0]["cpu_ids"]), 2)
+        self.assertTrue(self.scheduler.usage_records()[0]["start_confirmed"])
+        self.slurm.query_slurm_jobs.return_value = {101: "COMPLETING"}
+        await self.scheduler.record_executor_job_done(job, 0)
+        self.assertFalse(job.allocation_released)
+        self.assertEqual(self.scheduler.gpu_quota_status("alice")["gpu_committed"], 2)
+        self.slurm.query_slurm_jobs.return_value = {}
+        await self.scheduler.poll_slurm_allocations()
+        self.assertTrue(job.allocation_released)
+        self.assertEqual(self.scheduler.gpu_quota_status("alice")["gpu_committed"], 0)
+        row = self.scheduler.usage_records()[0]
+        self.assertTrue(row["release_confirmed"])
+        self.assertFalse(row["end_confirmed"])
+        self.assertIsNotNone(row["end_observed_at"])
+        reopened = Scheduler(self.settings, self.slurm)
+        self.assertEqual(reopened.usage_records(), self.scheduler.usage_records())
+
+    async def test_absent_reconciled_job_releases_commitment_but_not_fabricated_usage(self):
+        from scheduler import SubmissionUnknown
+        workflow = self.register([self.gpu()])
+        self.slurm.submit_slurm_external_job.side_effect = SubmissionUnknown("uncertain response")
+        self.slurm.find_external_job.return_value = None
+        await self.scheduler.prepare_and_submit_workflow(workflow)
+        self.assertEqual(workflow.compute_tasks["task-0"].state, "RECONCILING")
+        self.assertEqual(self.scheduler.gpu_quota_status("alice")["gpu_committed"], 2)
+        await self.scheduler.reconcile_submissions()
+        self.assertEqual(workflow.compute_tasks["task-0"].state, "FAILED")
+        self.assertEqual(self.scheduler.gpu_quota_status("alice")["gpu_committed"], 0)
+        row = self.scheduler.usage_records()[0]
+        self.assertIsNone(row["started_at"])
+        self.assertFalse(row.get("never_allocated", False))
+        self.assertTrue(row["release_confirmed"])

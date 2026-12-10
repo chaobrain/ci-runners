@@ -10,6 +10,8 @@ import sys
 import tomllib
 from pathlib import Path
 
+EXECUTOR_PROGRAMS = ("executor.py", "job_worker.py", "ci_pytest_progress.py", "gpu_occupancy.py", "service_logs.py")
+
 
 def read_node_template(bundle_path, node_name):
     template_path = bundle_path / "nodes" / f"{node_name}.toml"
@@ -83,6 +85,8 @@ def build_executor_settings(args, node_settings, previous_settings, executor_roo
         "executor_root_dir": str(executor_root),
         "base_python_path": str(choose_python_path(args.python, previous_settings, node_settings)),
         "gpu_occupancy_monitor": choose_gpu_occupancy_monitor(previous_settings),
+        "service_log_retention_days": previous_settings.get("service_log_retention_days", 30),
+        "service_log_max_records": previous_settings.get("service_log_max_records", 100000),
     }
 
 
@@ -130,7 +134,7 @@ def deploy_executor(args):
     runtime_settings = build_executor_settings(args, node_settings, previous_settings, executor_root)
 
     # Verify the entire standalone bundle before creating runtime directories.
-    for name in ("executor.py", "job_worker.py", "ci_pytest_progress.py", "gpu_occupancy.py"):
+    for name in EXECUTOR_PROGRAMS:
         if not (bundle_path / name).is_file():
             raise FileNotFoundError(f"Missing executor bundle file: {name}")
     copy_deployment_source(bundle_path, source_path)
@@ -142,7 +146,7 @@ def deploy_executor(args):
     if not controller_pip_lock.exists():
         controller_pip_lock.touch()
 
-    for name in ("executor.py", "job_worker.py", "ci_pytest_progress.py", "gpu_occupancy.py"):
+    for name in EXECUTOR_PROGRAMS:
         shutil.copy2(bundle_path / name, executor_dir / name)
     write_executor_config(config_path, runtime_settings, template_text)
     write_executor_launcher(executor_dir / "run.sh", runtime_settings["base_python_path"])

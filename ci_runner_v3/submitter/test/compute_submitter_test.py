@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 import unittest
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 from compute_submitter import ComputeSubmitter, pack_source
@@ -31,6 +32,7 @@ class LocalSlurm(Slurm):
         self.releases = []
         self.auto_allocate = False
         self.nodes_by_job = {}
+        self.starts = {}
 
     async def run(self, command, *args):
         if command == "sbatch":
@@ -68,7 +70,12 @@ class LocalSlurm(Slurm):
             return "\n".join(f"PartitionName={name} State=UP Nodes={nodes} PriorityTier=1 Exclusive=NO MaxTime=UNLIMITED"
                              for name in ("cpu", "gpu"))
         if command == "scontrol" and args[:2] == ("show", "job"):
-            return f"Nodes={self.nodes_by_job.get(int(args[-1]), 'node-a')} CPU_IDs=0 Mem=1024 GRES="
+            job_id = int(args[-1])
+            start = self.starts.setdefault(job_id, datetime.now(timezone.utc))
+            minutes = int(next(a[7:] for a in self.submissions[job_id - 101] if a.startswith("--time=")))
+            end = start + timedelta(minutes=minutes)
+            return (f"Nodes={self.nodes_by_job.get(job_id, 'node-a')} CPU_IDs=0 Mem=1024 GRES=\n"
+                    f"StartTime={start.isoformat()} EndTime={end.isoformat()}")
         if command == "scontrol" and args[:2] == ("show", "drainedtres"):
             return ""
         raise AssertionError((command, args))
@@ -143,7 +150,7 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
 
         def local_ssh(settings, name, command, *args):
             self.transfers.append((command, *args))
-            program = Path(__file__).resolve().parents[1] / "executor/executor.py"
+            program = Path(__file__).resolve().parents[2] / "executor/executor.py"
             return ["env", f"PATH={bin_dir}:{os.environ['PATH']}", sys.executable, str(program),
                     "--config", str(node_configs[name]), command, *args]
 
@@ -205,13 +212,14 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
         self.fail("connection closed before result")
 
     async def start_cli(self, plan, program=None):
-        argv = ([sys.executable, str(Path(__file__).with_name("compute_submitter.py")),
+        cli = Path(__file__).resolve().parents[1] / "compute_submitter.py"
+        argv = ([sys.executable, str(cli),
                  "--config", str(self.config), "submit", "--output-format", "jsonl"] if program is None else program)
         proc = await asyncio.create_subprocess_exec(
             *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             cwd=self.project, env={**os.environ, "COMPUTE_SUBMITTER_TOKEN_FILE": str(self.credential),
                                    "COMPUTE_SUBMITTER_CONFIG": str(self.config),
-                                   "COMPUTE_SUBMITTER_PATH": str(Path(__file__).with_name("compute_submitter.py").resolve())},
+                                   "COMPUTE_SUBMITTER_PATH": str(cli)},
         )
         self.clients.append(proc)
         proc.stdin.write(json.dumps(plan).encode())
@@ -398,14 +406,33 @@ class ComputeTest(LocalComputeCase):
         self.assertTrue(admitted["accepted"], admitted)
         writer.close()
 
+    async def test_submission_duration_rejects_entire_batch_and_publishes_policy(self):
+        policy = self.permission.policies[self.tokens["alice"]]
+        policy.update(max_task_minutes=3, gpu_limit=1, gpu_model_limits={"fixture_gpu": 1})
+        request, _ = self.wire(self.plan(2))
+        request["task_list"][1]["resources"]["minutes"] = 3
+        rejected, _, _ = await self.open_request(request)
+        self.assertFalse(rejected["accepted"])
+        self.assertIn("max_task_minutes", rejected["error"])
+        self.assertFalse(self.core.workflows_by_id)
+        self.assertFalse(self.slurm.submissions)
+        status = self.core.gpu_quota_status("alice")
+        self.assertEqual(status["effective_gpu_limit"], 1)
+        policy.update(gpu_limit=2)
+        result, _, _ = await self.open_request({"type": "query_user_status", "token": self.tokens["alice"]})
+        self.assertEqual(result["gpu_limit"], 2)
+        self.assertEqual(result["effective_gpu_limit"], 1)
+
     async def test_live_sibling_permission_service(self):
-        service = Path(__file__).resolve().parents[3] / "permission_server/server.py"
+        service = Path(__file__).resolve().parents[4] / "permission_server/server.py"
         if not service.is_file():
             self.skipTest("standalone permission service is not present beside this checkout")
         table = self.root / "test-permissions.json"
         users = {policy["user"]: {**{k: v for k, v in policy.items() if k not in {"authenticated", "user"}},
                                   "token_sha256": hashlib.sha256(token.encode()).hexdigest()}
                  for token, policy in self.permission.policies.items()}
+        # Administrative permission does not require personal compute access.
+        users["admin"]["compute_enabled"] = False
         table.write_text(json.dumps({"users": users}))
         process = await asyncio.create_subprocess_exec(sys.executable, str(service), "--permissions", str(table),
                                                       "--port", "0", stdout=asyncio.subprocess.PIPE,
@@ -416,6 +443,10 @@ class ComputeTest(LocalComputeCase):
         self.compute.permission_client = PermissionClient(ready.removeprefix("Listening on "))
         self.slurm.auto_allocate = True
         request, package = self.wire()
+        over_limit = json.loads(json.dumps(request))
+        over_limit["task_list"][0]["resources"]["minutes"] = users["alice"]["max_task_minutes"]
+        rejected, _, _ = await self.open_request(over_limit)
+        self.assertFalse(rejected["accepted"])
         ack, reader, writer = await self.open_request(request)
         self.assertTrue(ack["accepted"], ack)
         writer.write(package)
@@ -436,6 +467,40 @@ class ComputeTest(LocalComputeCase):
         self.assertFalse(personal["compute_enabled"])
         self.assertEqual(personal["nodes"], [])
         self.assertEqual(personal["user_task_count"], 0)
+        self.assertEqual(personal["max_task_minutes"], 0)
+        # Exercise all three independent reverse queries through the actual
+        # sibling HTTP server, including administrator disabled compute access.
+        status, _, _ = await self.open_request({"type": "status", "token": self.tokens["admin"]})
+        self.assertTrue(status["success"], status)
+        status_denied, _, _ = await self.open_request({"type": "status", "token": self.tokens["alice"]})
+        self.assertFalse(status_denied["success"])
+        info, _, _ = await self.open_request({"type": "query_user_info", "token": self.tokens["admin"],
+                                             "user_id": "alice"})
+        self.assertEqual(info["requester"], "admin")
+        self.assertEqual(info["user"], "alice")
+        self.assertFalse(info["permission"]["compute_enabled"])
+        self.assertEqual(info["permission"]["max_task_minutes"], 0)
+        self.assertEqual(info["history"]["workflows"][0]["workflow_id"], ack["workflow_id"])
+        denied, _, _ = await self.open_request({"type": "query_user_info", "token": self.tokens["alice"],
+                                               "user_id": "bob"})
+        self.assertFalse(denied["accepted"])
+        usage, _, _ = await self.open_request({"type": "query_usage", "token": self.tokens["admin"],
+                                              "scope": "user", "user_id": "alice",
+                                              "start_time": "2020-01-01T00:00:00Z",
+                                              "end_time": "2100-01-01T00:00:00Z"})
+        self.assertEqual(usage["type"], "usage")
+        self.assertEqual(usage["user"], "alice")
+        logs, _, _ = await self.open_request({"type": "query_service_logs", "token": self.tokens["admin"]})
+        self.assertEqual(logs["type"], "service_logs")
+        logs_denied, _, _ = await self.open_request({"type": "query_service_logs", "token": self.tokens["bob"]})
+        self.assertFalse(logs_denied["accepted"])
+        batch, _, _ = await self.open_request({"type": "cancel_user_tasks", "token": self.tokens["admin"],
+                                              "user_id": "alice"})
+        self.assertTrue(batch["accepted"])
+        # Non-admin is rejected before a native management command is issued.
+        drain_denied, _, _ = await self.open_request({"type": "drain_node", "token": self.tokens["bob"],
+                                                     "node": self.node_names[0], "reason": "fixture"})
+        self.assertFalse(drain_denied["accepted"])
 
     async def test_wrong_entry_credentials_paths_and_existing_directory_are_rejected(self):
         request, _ = self.wire()

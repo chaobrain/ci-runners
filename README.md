@@ -7,7 +7,9 @@ V3 使用 External Slurm 分配资源，由普通用户运行的提交器协调�
 ```text
 ci_runner_v3/
 ├── submitter/     # CI 与算例提交器、用户本地服务、调度、SSH、报告和 test map
+│   └── test/      # 提交器测试
 └── executor/      # 执行器、Job worker 和 pytest 进度
+    └── test/      # 执行器测试
 SLURM/             # 用户态 Slurm 构建及配置
 runner/            # GitHub 控制 Runner 管理
 deployment/       # 唯一部署入口及安装实现
@@ -44,13 +46,13 @@ python3 deployment/deploy.py layout --root ../../working_dir
 第四阶段可以在当前目录独立验收。下面的命令启动两个本地 Executor 进程、CI 与算例的 Unix socket，并在临时目录里运行真实 Worker 和测试命令。测试按原生 Slurm 的提交、查询和取消接口模拟分配，结束时清理临时数据。
 
 ```bash
-python3 -B ci_runner_v3/submitter/stage4_test.py -v
+PYTHONPATH=ci_runner_v3/submitter python3 -B ci_runner_v3/submitter/test/stage4_test.py -v
 ```
 
 在已运行用户级 systemd 的 Linux 主机，可复验同节点 A、B 的进程隔离。此项会为测试 Job 创建临时 scope，并检查 B 的子进程所属 cgroup。
 
 ```bash
-RUNNER_TEST_REAL_SCOPES=1 python3 -B ci_runner_v3/submitter/stage4_test.py \
+RUNNER_TEST_REAL_SCOPES=1 PYTHONPATH=ci_runner_v3/submitter python3 -B ci_runner_v3/submitter/test/stage4_test.py \
   TaskControlTest.test_running_cancel_stops_only_b_and_its_child -v
 ```
 
@@ -59,9 +61,15 @@ RUNNER_TEST_REAL_SCOPES=1 python3 -B ci_runner_v3/submitter/stage4_test.py \
 仓库自身的 GitHub Actions `test` 工作流在 GitHub 托管的 Linux Runner 上使用 Python 3.13 和 3.14 并行运行提交器和执行器的离线单元测试，不需要真实 Slurm、GPU 或设备配置。为兼容 `main` 的现有必需检查，汇总 Job 暂时保留 `unit (3.12)` 名称；只有两种 Python 版本的提交器和执行器测试全部通过，该检查才通过。
 
 ```bash
-(cd ci_runner_v3/submitter && python3 -m unittest discover -p '*_test.py' -v)
-(cd ci_runner_v3/executor && python3 -m unittest discover -p '*_test.py' -v)
+(cd ci_runner_v3/submitter && python3 -m unittest discover -s test -p '*_test.py' -v)
+(cd ci_runner_v3/executor && python3 -m unittest discover -s test -p '*_test.py' -v)
 python3 -m unittest discover -s deployment -p '*_test.py'
+```
+
+也可在已安装 pytest 的环境中，从仓库根目录运行：
+
+```bash
+python3 -m pytest ci_runner_v3/submitter/test ci_runner_v3/executor/test
 ```
 
 实际设备配置、注册凭据、官方二进制、独立消费者仓库及运行数据不进入 Git 历史。

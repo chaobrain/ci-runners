@@ -30,7 +30,7 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Submitter and test-map unit tests
         working-directory: ci_runner_v3/submitter
-        run: python -m unittest discover -p '*_test.py' -v
+        run: python -m unittest discover -s test -p '*_test.py' -v
 
   executor:
     name: executor (${{ matrix.python }})
@@ -49,7 +49,7 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Executor and job worker unit tests
         working-directory: ci_runner_v3/executor
-        run: python -m unittest discover -p '*_test.py' -v
+        run: python -m unittest discover -s test -p '*_test.py' -v
 
   unit:
     # Retain the existing required check name until the main ruleset is updated.

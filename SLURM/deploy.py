@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import json
+import re
 import os
 from pathlib import Path
 import pwd
@@ -16,6 +18,13 @@ import sys
 import time
 import tomllib
 
+try:
+    from node_inventory import capacity_config, node_arguments, cpu_indices
+except ModuleNotFoundError:
+    # Source checkout; both packaged roles carry the same implementation.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ci_runner_v3/submitter"))
+    from node_inventory import capacity_config, node_arguments, cpu_indices
+
 HERE = Path(__file__).resolve().parent
 DEFAULT_PORT = 16817
 PARTITION_PRIORITY_WEIGHT = 10000
@@ -26,8 +35,7 @@ def load_inventory(path: Path) -> dict:
     with path.open("rb") as stream:
         inventory = tomllib.load(stream)
     for name, node in inventory["nodes"].items():
-        if min(node[k] for k in ("sockets", "cores_per_socket", "threads_per_core", "memory_mb")) < 1:
-            raise ValueError(f"invalid resources for {name}")
+        capacity_config(node)
         minors = []
         for group in node.get("gpu_groups", []):
             if len(group["gpu_indices"]) != len(group["device_minors"]):
@@ -45,28 +53,6 @@ def load_inventory(path: Path) -> dict:
         if "exclusive" in partition and partition["exclusive"] not in ("NO", "NODE"):
             raise ValueError(f"invalid exclusive mode in partition {name}")
     return inventory
-
-
-def node_arguments(name, node) -> list[str]:
-    groups = node.get("gpu_groups", [])
-    args = [
-        f"NodeName={name}", "State=EXTERNAL", f"Sockets={node['sockets']}",
-        f"CoresPerSocket={node['cores_per_socket']}", f"ThreadsPerCore={node['threads_per_core']}",
-        f"RealMemory={node['memory_mb']}",
-    ]
-    if node.get("address"):
-        args.append(f"NodeAddr={node['address']}")
-    # Only creation uses this default; bootstrap must not reset a live node's
-    # workflow admission filter when the controller is refreshed.
-    features = list(dict.fromkeys([*node.get("features", []), "ci_general"]))
-    args.append("Features=" + ",".join(features))
-    if node.get("cpu_spec_list"):
-        args.append(f"CpuSpecList={node['cpu_spec_list']}")
-    if node.get("mem_spec_limit_mb"):
-        args.append(f"MemSpecLimit={node['mem_spec_limit_mb']}")
-    if groups:
-        args.append("Gres=" + ",".join(f"gpu:{group['gres_type']}:{len(group['device_minors'])}" for group in groups))
-    return args
 
 
 def partition_arguments(name, partition, inventory) -> list[str]:
@@ -107,10 +93,11 @@ def render_gres_config(inventory) -> str:
 
 
 class SlurmDeployment:
-    def __init__(self, prefix: Path, port: int, inventory: dict):
+    def __init__(self, prefix: Path, port: int, inventory: dict, admin_state_path: Path | None = None):
         self.prefix = prefix.expanduser().resolve()
         self.port = port
         self.inventory = inventory
+        self.admin_state_path = admin_state_path
         self.config_path = self.prefix / "etc/slurm.conf"
         self.state_dir = self.prefix / "state"
         self.log_dir = self.prefix / "log"
@@ -177,14 +164,51 @@ class SlurmDeployment:
         return result.stdout
 
     def bootstrap_nodes_and_partitions(self):
+        state = {"nodes": {}, "gpus": {}, "capacity": {}}
+        if self.admin_state_path is not None and self.admin_state_path.is_file():
+            state = json.loads(self.admin_state_path.read_text(encoding="utf-8"))
+            if set(state) != {"nodes", "gpus", "capacity"} or any(not isinstance(value, dict) for value in state.values()):
+                raise ValueError("invalid node administration state")
+        pending = {node for node, entry in state["capacity"].items() if entry.get("transaction")}
+        if not pending <= self.inventory["nodes"].keys():
+            raise ValueError("pending capacity transaction no longer matches inventory")
         existing_nodes = self.scontrol("show", "nodes", "-o")
         for name, node in self.inventory["nodes"].items():
-            if f"NodeName={name} " not in existing_nodes:
+            existing = next((line for line in existing_nodes.splitlines() if line.startswith(f"NodeName={name} ")), None)
+            if name in pending:
+                # The Scheduler must restore the persisted transaction before
+                # strict inventory initialization. Don't create/enroll a
+                # temporarily removed node using the current desired TOML.
+                if existing and not re.search(r"State=\S*DRAIN", existing):
+                    self.scontrol("update", f"NodeName={name}", "State=DRAIN", "Reason=stage3_manual_node")
+                continue
+            if existing is None:
                 self.scontrol("create", *node_arguments(name, node))
+            if name in state["nodes"] and (existing is None or not re.search(r"State=\S*DRAIN", existing)):
+                self.scontrol("update", f"NodeName={name}", "State=DRAIN", "Reason=stage3_manual_node")
+            saved_gpus = state["gpus"].get(name)
+            if saved_gpus:
+                total = sum(len(group["device_minors"]) for group in node.get("gpu_groups", ()))
+                drained = set()
+                output = self.scontrol("show", "drainedtres", "TresName=gres/gpu", f"NodeName={name}")
+                for line in output.splitlines():
+                    if not line.startswith(f"NodeName={name} "):
+                        continue
+                    match = re.search(r"(?:^|\s)Index=(\S+)", line)
+                    if match is None:
+                        raise ValueError("invalid native GPU drain state during bootstrap")
+                    drained.update(cpu_indices(match[1], total))
+                for index in saved_gpus:
+                    if not index.isdecimal() or not 0 <= int(index) < total:
+                        raise ValueError("persisted GPU protection no longer matches inventory")
+                    if int(index) not in drained:
+                        self.scontrol("update", "TresName=gres/gpu", f"NodeName={name}", f"Index={index}",
+                                      "Action=Drain", "Reason=stage3_manual_gpu")
         existing_partitions = self.scontrol("show", "partitions", "-o")
         for name, partition in self.inventory["partitions"].items():
             action = "update" if f"PartitionName={name} " in existing_partitions else "create"
-            self.scontrol(action, *partition_arguments(name, partition, self.inventory))
+            safe = dict(partition, nodes=[node for node in partition["nodes"] if node not in pending])
+            self.scontrol(action, *partition_arguments(name, safe, self.inventory))
 
     @staticmethod
     def wait_until(process, ready, name):
@@ -253,10 +277,12 @@ def main() -> int:
     if not inventory.is_file():
         inventory = HERE.parent / "config/inventory.toml"
     parser.add_argument("--inventory", type=Path, default=inventory)
+    parser.add_argument("--admin-state", type=Path, help="persisted node administration state")
     parser.add_argument("command", choices=("configure", "run", "env"), nargs="?", default="run")
     args = parser.parse_args()
     try:
-        deployment = SlurmDeployment(args.prefix, args.port, load_inventory(args.inventory))
+        deployment = SlurmDeployment(args.prefix, args.port, load_inventory(args.inventory),
+                                     args.admin_state or args.inventory.parent / "node_admin.json")
         if args.command == "env":
             for key, value in deployment.client_environment().items():
                 print(f"export {key}={shlex.quote(value)}")

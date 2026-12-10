@@ -13,7 +13,7 @@ def response(**changes):
     return {"authenticated": True, "user": "fixture-user", "role": "user",
             "compute_enabled": True, "allowed_pools": ["local"], "allowed_nodes": ["node-a"],
             "allowed_gpu_models": ["model-a"], "gpu_limit": 2, "gpu_model_limits": {"model-a": 2},
-            "task_limit": 4, **changes}
+            "task_limit": 4, "max_task_minutes": 60, **changes}
 
 
 class PermissionClientTests(unittest.IsolatedAsyncioTestCase):
@@ -63,7 +63,7 @@ class PermissionClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(permission.user, "fixture-user")
         self.assertEqual(permission.task_limit, 4)
         self.reply = response(compute_enabled=False, allowed_pools=[], allowed_nodes=[], allowed_gpu_models=[],
-                              gpu_limit=0, gpu_model_limits={}, task_limit=0)
+                              gpu_limit=0, gpu_model_limits={}, task_limit=0, max_task_minutes=0)
         permission = await self.client.query_compute("test-token")
         self.assertFalse(permission.compute_enabled)
         self.assertEqual(permission.allowed_nodes, ())
@@ -77,9 +77,14 @@ class PermissionClientTests(unittest.IsolatedAsyncioTestCase):
             {"authenticated": True, "user": "fixture-user"},
             response(role="operator"),
             response(task_limit=True),
+            response(max_task_minutes=True),
+            response(max_task_minutes=-1),
+            {key: value for key, value in response().items() if key != "max_task_minutes"},
             response(gpu_limit=-1),
             response(user="../invalid"),
             response(compute_enabled=1),
+            response(compute_enabled=False, max_task_minutes=0),
+            response(gpu_model_limits={"model-a": 1, "MODEL-A": 2}),
             response(allowed_nodes="node-a"),
             response(allowed_gpu_models=[None]),
             response(gpu_model_limits={"model-a": False}),
@@ -106,6 +111,18 @@ class PermissionClientTests(unittest.IsolatedAsyncioTestCase):
         self.reply = {"accepted": 1}
         with self.assertRaisesRegex(ValueError, "invalid permission response"):
             await self.client.query_status("user-test-token")
+
+    async def test_reverse_user_lookup(self):
+        self.reply = {"accepted": True, "requester": "admin-user",
+                      "permission": {k: v for k, v in response().items() if k != "authenticated"}}
+        requester, permission = await self.client.query_user_permission("admin-token", "fixture-user")
+        self.assertEqual((requester, permission.user, permission.max_task_minutes), ("admin-user", "fixture-user", 60))
+        self.assertEqual(self.requests[0][2], {"type": "query_user_permission", "token": "admin-token", "user_id": "fixture-user"})
+        with self.assertRaisesRegex(ValueError, "invalid permission response"):
+            await self.client.query_user_permission("admin-token", "different-user")
+        self.reply = {"accepted": False, "error": "permission_denied"}
+        with self.assertRaisesRegex(ValueError, "permission_denied"):
+            await self.client.query_user_permission("user-token", "fixture-user")
 
     async def test_http_errors_redirect_and_timeout_fail_closed(self):
         self.status = 503

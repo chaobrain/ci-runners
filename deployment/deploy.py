@@ -46,8 +46,9 @@ def copy_local_config(source: Path, target: Path) -> None:
 def copy_controller_programs(bundle: Path) -> None:
     copy_files(SUBMITTER, bundle, ("submitter.py", "scheduler.py", "compute_submitter.py", "compute_client.py",
                                   "permission_client.py", "compute_admission.py", "compute_queries.py",
+                                  "allocation_ledger.py", "node_admin.py", "node_inventory.py",
                                   "submission_protocol.py", "test_map_store.py", "workflow_report.py", "ci_slurm_output.py"))
-    copy_files(EXECUTOR, bundle, ("ci_pytest_progress.py",))
+    copy_files(EXECUTOR, bundle, ("ci_pytest_progress.py", "service_logs.py"))
     shutil.copy2(REPO / "deployment/core.py", bundle / "deploy.py")
 
 
@@ -55,6 +56,7 @@ def copy_controller_tools(bundle: Path) -> None:
     shutil.copy2(REPO / "deployment/core.md", bundle / "README.md")
     shutil.copy2(REPO / "templates/compute_submitter.toml.example", bundle)
     copy_files(REPO / "SLURM", bundle / "SLURM", ("README.md", "SHA256SUMS", "build.sh", "deploy.py", "gpu_topology.py"))
+    copy_files(SUBMITTER, bundle / "SLURM", ("node_inventory.py",))
     copy_files(REPO / "runner", bundle / "runner", (
         "README.md", "common.sh", "configure-python.sh", "configure-proxy.py", "register.sh", "run-instance.sh",
         "services.sh", "mask-job-paths.sh",
@@ -66,8 +68,11 @@ def copy_controller_tools(bundle: Path) -> None:
 
 def prepare_core(bundle: Path, config: Path, vendor: Path, map_only: bool) -> None:
     copy_controller_programs(bundle)
-    copy_files(SUBMITTER, bundle, ("submitter_test.py", "scheduler_test.py", "test_map_store_test.py", "workflow_report_test.py",
-                                  "permission_test_support.py", "permission_client_test.py", "compute_admission_test.py", "compute_queries_test.py"))
+    copy_files(SUBMITTER / "test", bundle / "test", (
+        "submitter_test.py", "scheduler_test.py", "test_map_store_test.py", "workflow_report_test.py",
+        "permission_test_support.py", "permission_client_test.py", "compute_admission_test.py", "compute_queries_test.py",
+        "compute_submitter_test.py", "local_server_test.py", "stage4_test.py", "node_inventory_test.py",
+    ))
     if map_only:
         return
     copy_controller_tools(bundle)
@@ -86,7 +91,7 @@ def prepare_core(bundle: Path, config: Path, vendor: Path, map_only: bool) -> No
 
 
 def copy_executor_programs(bundle: Path) -> None:
-    copy_files(EXECUTOR, bundle, ("executor.py", "job_worker.py", "ci_pytest_progress.py", "gpu_occupancy.py"))
+    copy_files(EXECUTOR, bundle, ("executor.py", "job_worker.py", "ci_pytest_progress.py", "gpu_occupancy.py", "service_logs.py"))
     shutil.copy2(REPO / "deployment/executor.py", bundle / "deploy.py")
     shutil.copy2(REPO / "deployment/executor.md", bundle / "README.md")
 
@@ -100,7 +105,7 @@ def prepare_executor(bundle: Path, config: Path, node: str) -> None:
     if settings.get("executor_name") != node:
         raise ValueError(f"executor_name in {node_file} must match --node")
     copy_executor_programs(bundle)
-    copy_files(EXECUTOR, bundle, ("executor_test.py",))
+    copy_files(EXECUTOR / "test", bundle / "test", ("executor_test.py", "stage3_executor_test.py"))
     copy_files(node_file.parent, bundle / "nodes", (node_file.name,))
 
 

@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 from compute_submitter import ComputeSubmitter
 from permission_test_support import PermissionFixture, compute_policy
@@ -206,6 +206,110 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.request("query_task", workflow_id=mine.workflow_id, task_id="task-0"))["state"], "PASSED")
         self.assertEqual(self.slurm.calls, [])
 
+    async def test_admin_target_info_reverse_lookup_and_paginated_history(self):
+        active = self.register()
+        expected = sorted([self.completed("alice").workflow_id, self.completed("alice").workflow_id])
+        other = self.completed("bob")
+        with self.assertRaisesRegex(ValueError, "permission_denied"):
+            await self.request("query_user_info", user_id="alice")
+        with self.assertRaisesRegex(ValueError, "user_not_found"):
+            await self.request("query_user_info", "admin-token", user_id="absent")
+        result = await self.request("query_user_info", "admin-token", user_id="alice", limit=1)
+        self.assertEqual(result["requester"], "admin")
+        self.assertEqual(result["permission"]["user"], "alice")
+        self.assertEqual(result["permission"]["max_task_minutes"], 1440)
+        self.assertEqual(self.permission.requests[-1], {"type": "query_user_permission",
+                                                        "token": "admin-token", "user_id": "alice"})
+        self.assertEqual(result["status"]["user"], "alice")
+        self.assertIn(active.workflow_id, [row["workflow_id"] for row in result["active_workflows"]])
+        self.assertEqual([row["workflow_id"] for row in result["history"]["workflows"]], expected[:1])
+        page = await self.request("query_user_info", "admin-token", user_id="alice", limit=1,
+                                  cursor=result["history"]["next_cursor"])
+        self.assertEqual([row["workflow_id"] for row in page["history"]["workflows"]], expected[1:])
+        self.assertIsNone(page["history"]["next_cursor"])
+        self.assertNotIn(other.workflow_id, json.dumps(result))
+        with self.assertRaisesRegex(ValueError, "invalid compute control"):
+            await self.request("query_user_status", "admin-token", user_id="alice")
+
+    async def test_usage_clipping_scope_source_and_uncertainty(self):
+        fields = {"workflow_id": "allocation-test", "task_id": "task-0", "job_id": 900,
+                  "source": "compute", "user": "alice", "node": "node-a",
+                  "cpu_ids": [0, 1, 2, 3], "gpu_ids": [0, 1],
+                  "gpu_models": {"0": "rtx_3090", "1": "other"},
+                  "started_at": "2026-01-01T00:00:00Z", "ended_at": "2026-01-01T01:30:00Z",
+                  "start_confirmed": True, "end_confirmed": True}
+        records = [fields,
+                   {**fields, "workflow_id": "ci-test", "source": "ci", "user": "alice"},
+                   {**fields, "workflow_id": "estimate", "ended_at": None, "end_confirmed": False,
+                    "end_observed_at": "2026-01-01T00:45:00Z"},
+                   {**fields, "workflow_id": "unknown", "cpu_ids": None}]
+        self.scheduler.usage_records = Mock(return_value=records)
+        window = {"start_time": "2026-01-01T08:30:00+08:00", "end_time": "2026-01-01T01:00:00Z"}
+        result = await self.request("query_usage", **window)
+        self.assertEqual(set(result["sources"]), {"compute"})
+        confirmed = result["sources"]["compute"]["confirmed"]
+        self.assertEqual((confirmed["cpu_hours"], confirmed["gpu_hours"]), (2, 1))
+        self.assertEqual([row["gpu_hours"] for row in confirmed["by_gpu_device"]], [0.5, 0.5])
+        self.assertEqual(result["sources"]["compute"]["estimated"]["gpu_hours"], 0.5)
+        self.assertEqual(result["unknown_record_count"], 1)
+        with self.assertRaisesRegex(ValueError, "permission_denied"):
+            await self.request("query_usage", scope="all", **window)
+        global_usage = await self.request("query_usage", "admin-token", scope="all", **window)
+        self.assertEqual(global_usage["sources"]["ci"]["confirmed"]["cpu_hours"], 2)
+        target = await self.request("query_usage", "admin-token", scope="user", user_id="alice", **window)
+        self.assertEqual(target["sources"]["compute"]["confirmed"], confirmed)
+        for scope, params in (("user", {}), ("self", {"user_id": "alice"}), ("all", {"user_id": "alice"})):
+            with self.assertRaises(ValueError):
+                await self.request("query_usage", scope=scope, **params, **window)
+        with self.assertRaises(ValueError):
+            await self.request("query_usage", **dict(window, start_time="2026-01-01T00:00:00"))
+        with self.assertRaises(ValueError):
+            await self.request("query_usage", **dict(window, start_time=window["end_time"]))
+
+    async def test_batch_cancel_snapshot_and_administrator_checks(self):
+        mine = self.register(count=2)
+        other = self.register("bob")
+        ci = self.register("alice", source="ci")
+        with self.assertRaisesRegex(ValueError, "permission_denied"):
+            await self.request("cancel_user_tasks", user_id="alice")
+        result = await self.request("cancel_user_tasks", "admin-token", user_id="alice")
+        self.assertEqual(result["counts"], {"requested": 2, "skipped": 0, "failed": 0})
+        self.assertTrue(all(row["state"] == "CANCELLED" and row["cancel_requested"] for row in result["tasks"]))
+        self.assertEqual({row["workflow_id"] for row in result["tasks"]}, {mine.workflow_id})
+        self.assertEqual(other.compute_tasks["task-0"].state, "WAITING")
+        self.assertEqual(ci.workflow_phase, "QUEUED")
+        again = await self.request("cancel_user_tasks", "admin-token", user_id="alice")
+        self.assertEqual(again["counts"]["skipped"], 2)
+
+    async def test_batch_cancel_recovered_unknown_never_reuses_job_id(self):
+        workflow = self.register()
+        self.scheduler.append_event(workflow, "task_state", task_id="task-0", state="RUNNING", job_id=101)
+        self.scheduler = Scheduler(self.settings, self.slurm)
+        self.submitter = ComputeSubmitter(self.scheduler, self.config_path)
+        self.scheduler.cancel_compute_task = AsyncMock()
+        result = await self.request("cancel_user_tasks", "admin-token", user_id="alice")
+        self.assertEqual(result["counts"], {"requested": 0, "skipped": 0, "failed": 1})
+        self.assertEqual(result["tasks"][0]["state"], "UNKNOWN")
+        self.scheduler.cancel_compute_task.assert_not_called()
+
+    async def test_management_actions_dispatch_only_after_admin_auth(self):
+        admin = self.scheduler.node_admin = Mock()
+        admin.handle = AsyncMock(return_value={"accepted": True, "type": "drain_node"})
+        with self.assertRaisesRegex(ValueError, "permission_denied"):
+            await self.request("drain_node", node="node-a", reason="fixture")
+        admin.handle.assert_not_called()
+        reply = await self.request("drain_node", "admin-token", node="node-a", reason="fixture")
+        self.assertTrue(reply["accepted"])
+        admin.handle.assert_awaited_once_with("drain_node", {"type": "drain_node", "node": "node-a", "reason": "fixture"}, "admin")
+        logs = self.scheduler.service_logs = Mock()
+        logs.query.return_value = {"logs": [], "next_cursor": None}
+        with self.assertRaisesRegex(ValueError, "permission_denied"):
+            await self.request("query_service_logs")
+        logs.query.assert_not_called()
+        result = await self.request("query_service_logs", "admin-token", limit=2)
+        self.assertEqual(result["logs"], [])
+        logs.query.assert_called_once_with(limit=2)
+
     async def test_management_status_includes_ci_and_unknown_job_id(self):
         compute = self.register()
         ci = self.register("ci", source="ci")
@@ -216,8 +320,12 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(allowed["success"])
         mapping = {row["workflow_id"]: row for row in allowed["snapshot"]["workflows"]}
         self.assertEqual(mapping[compute.workflow_id]["source"], "compute")
-        self.assertEqual(mapping[compute.workflow_id]["task_list"], [{"task_id": "task-0", "job_id": None,
-                                                                    "state": "WAITING"}])
+        task, = mapping[compute.workflow_id]["task_list"]
+        self.assertEqual({key: task[key] for key in ("task_id", "job_id", "state")},
+                         {"task_id": "task-0", "job_id": None, "state": "WAITING"})
+        self.assertIn("wait_reason", task)
+        self.assertEqual(task["gpu_committed"], {})
+        self.assertIn("devices", allowed["snapshot"]["nodes"][0]["gpu"])
         self.assertEqual(mapping[ci.workflow_id]["source"], "ci")
         self.assertEqual(mapping[ci.workflow_id]["user"], "ci")
         self.assertEqual(self.permission.requests[0]["type"], "query_status_permission")

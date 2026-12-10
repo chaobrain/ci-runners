@@ -108,7 +108,7 @@ class TestMapStoreTest(unittest.TestCase):
         self.assertEqual(list(original.parent.iterdir()), [original])
 
     def test_cli_publish_and_fetch(self):
-        script = Path(__file__).with_name("test_map_store.py")
+        script = Path(__file__).resolve().parents[1] / "test_map_store.py"
         source = self.root / "source-map.json"
         doc = {"sha": self.main, "version": 3, "files": {}}
         source.write_text(json.dumps(doc))
@@ -179,7 +179,7 @@ class TestMapStoreTest(unittest.TestCase):
             self.store.publish_bundle("org/project", "main", self.head, newer)
 
     def test_bundle_cli_round_trip_and_atomic_replacement(self):
-        script = Path(__file__).with_name("test_map_store.py")
+        script = Path(__file__).resolve().parents[1] / "test_map_store.py"
         command = [sys.executable, str(script), "--core-root", str(self.root / "core")]
         identity = ["--repository", "org/project", "--branch", "main"]
         for payload in (b"old", b"new"):
@@ -204,7 +204,7 @@ class TestMapStoreTest(unittest.TestCase):
 
     def test_additive_deployment_keeps_existing_controller_configuration(self):
         # The development tree is separate from the portable controller bundle.
-        directory = Path(__file__).resolve().parent
+        directory = Path(__file__).resolve().parents[1]
         installer = directory / "deploy.py"
         if not installer.is_file():
             installer = directory.parents[1] / "deployment/core.py"
@@ -216,11 +216,11 @@ class TestMapStoreTest(unittest.TestCase):
         runtime.mkdir(parents=True)
         config = runtime / "submitter.toml"
         config.write_text("existing configuration")
-        module.install_client_files(core, Path(__file__).resolve().parent)
+        module.install_client_files(core, directory)
         self.assertTrue((core / "persistent/test_maps").is_dir())
         self.assertEqual(config.read_text(), "existing configuration")
         for name in ("submitter.py", "test_map_store.py"):
-            self.assertEqual((runtime / name).read_bytes(), Path(__file__).with_name(name).read_bytes())
+            self.assertEqual((runtime / name).read_bytes(), (directory / name).read_bytes())
 
 
 if __name__ == "__main__":

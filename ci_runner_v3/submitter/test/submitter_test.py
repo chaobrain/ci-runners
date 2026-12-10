@@ -10,7 +10,7 @@ import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -113,6 +113,21 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
         self.token_file = self.root / "credential"
         self.token_file.write_text("admin-fixture\n")
 
+    async def test_only_known_node_transaction_can_project_missing_capacity(self):
+        command = ("scontrol", "show", "nodes", "-d", "-o")
+        self.slurm.replies[command] = "\n".join(
+            row for row in self.slurm.replies[command].splitlines() if "NodeName=idle " not in row)
+        with self.assertRaises(ValueError):
+            await collect_resource_status(self.slurm)
+        with self.assertRaises(ValueError):
+            await collect_resource_status(self.slurm, admission=True, allow_missing={"idle"})
+        snapshot = await collect_resource_status(self.slurm, allow_missing={"idle"})
+        node = next(node for node in snapshot["nodes"] if node["node"] == "idle")
+        self.assertEqual(node["state"], "UNKNOWN")
+        self.assertIsNone(node["cpu"]["total"])
+        self.assertIsNone(node["gpu"]["total"])
+        self.assertEqual(node["gpu"]["free_indices"], [])
+
     async def test_resource_snapshot_projects_only_scheduler_fields(self):
         result = await collect_resource_status(self.slurm)
         nodes = {row["node"]: row for row in result["nodes"]}
@@ -120,7 +135,7 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(nodes["working"]["cpu"], dict(total=16, allocated=8, unallocated=8))
         self.assertEqual(nodes["working"]["memory_mib"], dict(total=95000, allocated=12000, unallocated=83000))
         self.assertEqual(nodes["working"]["gpu"], dict(models={"rtx_3090": 2}, total=2,
-                         allocated_indices=[0], drained_indices=[0], free_indices=[1]))
+                         allocated_indices=[0], drained_indices=[0], free_indices=[1], automatic_drained_indices=[0]))
         self.assertFalse(nodes["working"]["ci_general"])
         self.assertTrue(nodes["owner"]["exclusive_owner"])
         self.assertEqual(nodes["outside"]["gpu"]["total"], 0)
@@ -151,7 +166,7 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
         async with server:
             env = {k: v for k, v in os.environ.items() if k not in ("SLURM_CONF", "SLURM_SACK_SOCKET")}
             env["COMPUTE_SUBMITTER_TOKEN_FILE"] = str(self.token_file)
-            process = await asyncio.create_subprocess_exec(sys.executable, str(Path(__file__).with_name("submitter.py")),
+            process = await asyncio.create_subprocess_exec(sys.executable, str(Path(__file__).resolve().parents[1] / "submitter.py"),
                 "--config", str(config_path), "status", env=env,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             stdout, stderr = await asyncio.wait_for(process.communicate(), 10)
@@ -256,7 +271,10 @@ class SlurmAllocationTest(unittest.IsolatedAsyncioTestCase):
         allocation = parse_slurm_job_allocation(output, request)
         self.assertEqual(allocation, {"executor_name": "node-a", "cpu_ids": list(range(16)),
                                      "gpu_ids": [0, 1], "memory": 65536,
-                                     "deadline_epoch": datetime(2026, 12, 2, 12, 1).timestamp()})
+                                     "deadline_epoch": datetime(2026, 12, 2, 12, 1).timestamp(),
+                                     "allocation_started_at": datetime.fromtimestamp(datetime(2026, 12, 2, 12, 0).timestamp(), timezone.utc).isoformat(timespec="microseconds"),
+                                     "hard_deadline_epoch": datetime(2026, 12, 2, 12, 3).timestamp(),
+                                     "gpu_models": {0: "example", 1: "example"}})
         self.assertEqual(parse_slurm_job_allocation(output, {**request, "gpus": 0})["gpu_ids"], [0, 1])
         with self.assertRaisesRegex(ValueError, "unexpected GPU allocation"):
             parse_slurm_job_allocation(output, {**request, "gpus": 0, "exclusive": False})
@@ -292,7 +310,8 @@ class SlurmAllocationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parse_slurm_job_allocation(
             "JobId=42 JobState=RUNNING\n    Nodes=node-a CPU_IDs=2-3,10-11 Mem=16384 GRES=gpu:example-gpu:2(IDX:1,3)\n",
             resources,
-        ), {"executor_name": "node-a", "cpu_ids": [2, 3, 10, 11], "gpu_ids": [1, 3], "memory": 16384})
+        ), {"executor_name": "node-a", "cpu_ids": [2, 3, 10, 11], "gpu_ids": [1, 3], "memory": 16384,
+            "gpu_models": {1: "example-gpu", 3: "example-gpu"}})
         self.assertEqual(parse_slurm_job_allocation(
             "    Nodes=node-a CPU_IDs=4-5 Mem=8192 GRES=\n", {"cpus": 2, "gpus": 0},
         )["gpu_ids"], [])
@@ -823,6 +842,10 @@ class DeviceFilterSlurm:
     async def release_slurm_job(self, job_id):
         self.events.append(("scancel", job_id))
 
+    async def query_slurm_jobs(self, job_ids):
+        released = {event[1] for event in self.events if event[0] == "scancel"}
+        return {job_id: "RUNNING" for job_id in job_ids if job_id not in released}
+
 
 class WorkflowDeviceFilterTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -1198,6 +1221,8 @@ class SubmitterLifecycleTest(unittest.IsolatedAsyncioTestCase):
         checkout.mkdir()
         self.slurm = Slurm(config(root))
         self.slurm.release_slurm_job = AsyncMock()
+        self.slurm.query_slurm_jobs = AsyncMock(return_value={})
+        self.slurm.read_terminal_end_time = AsyncMock(return_value=None)
         self.scheduler = Scheduler(config(root), self.slurm)
         self.submitter = Submitter(self.scheduler)
         self.ci_writer, self.executor_writer = MemoryWriter(), MemoryWriter()
@@ -1256,8 +1281,12 @@ class SubmitterLifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.slurm.query_slurm_jobs = query
         poll = asyncio.create_task(self.scheduler.poll_slurm_allocations())
         await queried.wait()
-        await self.scheduler.record_executor_job_done(self.job, 0)
+        done = asyncio.create_task(self.scheduler.record_executor_job_done(self.job, 0))
+        # Worker completion now independently confirms allocation release.
+        # Unblock both readbacks instead of deadlocking the fixture.
+        await asyncio.sleep(0)
         finish_query.set()
+        await done
         await poll
         self.slurm.release_slurm_job.assert_awaited_once_with(42)
         self.assertFalse(self.workflow.cancelled)

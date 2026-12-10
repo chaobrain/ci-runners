@@ -9,6 +9,7 @@ import sys
 import time
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from ci_slurm_output import SlurmOutput
@@ -21,6 +22,26 @@ from submitter import Submitter
 class TaskControlTest(LocalComputeCase):
     node_names = ("node-a", "node-b")
     real_scopes = os.environ.get("RUNNER_TEST_REAL_SCOPES") == "1"
+
+    async def test_ordinary_deadline_stops_worker_and_confirms_release(self):
+        # A short remaining budget derived from the actual allocation start,
+        # not a shortened client wait or the time of controller dispatch.
+        marker = self.root / "deadline-worker-pid"
+        self.slurm.auto_allocate = True
+        self.slurm.starts[101] = datetime.now(timezone.utc) - timedelta(seconds=58)
+        program = ("import pathlib,time,os,sys; "
+                   "pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)")
+        workflow, reader, _, _ = await self.batch(commands=[["python", "-c", program, str(marker)]])
+        result = await self.read_result(reader)
+        self.assertEqual(result["job_results"][0]["state"], "TIMEOUT")
+        self.assertTrue(marker.exists(), "worker must actually have started")
+        pid = int(marker.read_text())
+        proc_stat = Path(f"/proc/{pid}/stat")
+        if proc_stat.exists():
+            self.assertEqual(proc_stat.read_text().split(") ", 1)[1].split()[0], "Z")
+        self.assertEqual(self.slurm.releases, [101])
+        self.assertEqual(self.core.user_task_count("alice"), 0)
+        self.assertTrue(self.core.slurm_jobs_by_id[workflow.slurm_job_ids[0]].allocation_released)
 
     async def batch(self, count=3, commands=None, *, upload=True):
         plan = self.plan(count)
@@ -40,7 +61,7 @@ class TaskControlTest(LocalComputeCase):
         return response
 
     async def cli(self, *args):
-        cli = Path(__file__).with_name("compute_submitter.py")
+        cli = Path(__file__).resolve().parents[1] / "compute_submitter.py"
         proc = await asyncio.create_subprocess_exec(
             sys.executable, str(cli), "--config", str(self.config), *args,
             env={**os.environ, "COMPUTE_SUBMITTER_TOKEN_FILE": str(self.credential)},

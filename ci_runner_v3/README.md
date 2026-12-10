@@ -99,4 +99,23 @@ Git 仓库使用 `CI_SUBMITTER_PATH` 指定部署后的 `submitter.py`；未指�
 
 未指定 `partition` 时，从本地提交器配置的 `cpu_partitions` 或 `gpu_partitions` 选择默认分区；显式 `partition` 优先。未配置分区时应显式指定。
 
-本机自测：在 `submitter/` 下运行 `python3 -m unittest submitter_test test_map_store_test`，在 `executor/` 下运行 `python3 -m unittest executor_test`。无需连接真实 Slurm 或计算设备。
+本机自测：分别在 `submitter/` 和 `executor/` 下运行 `python3 -m unittest discover -s test -p '*_test.py' -v`。也可在仓库根目录运行 `python3 -m pytest ci_runner_v3/submitter/test ci_runner_v3/executor/test`（需安装 pytest）。无需连接真实 Slurm 或计算设备。
+
+### Stage 3 ordinary compute and administration
+
+Stage 3 requires the controller and all Executors to be upgraded together
+(the Executor ready frame includes `compute_deadline_v3`). The permission
+service must return `max_task_minutes`; all GPU limits still originate in
+its existing JSON. Ordinary compute uses a fixed deadline, pre-submission
+GPU reservations and the persistent allocation ledger. CI retains its own
+submission protocol and is accounted separately.
+
+The compute CLI adds `query-user-info USER`, `query-usage --scope self
+--start-time TIME --end-time TIME`, `cancel-user-tasks USER`,
+`query-service-logs`, the node/GPU drain/resume commands and
+`set-node-capacity NODE CPU RAM_MIB` / `apply-node-capacity NODE`.
+Administrative calls use the existing personal Token; no permission-setting
+API is added. Stage 3 implementation details and acceptance criteria are in
+the platform specification. Capacity application is conservative: it waits
+for a safe service-owned drain and rejects native configuration changes it
+cannot prove safe.

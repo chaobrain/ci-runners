@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 
 from deploy import REPO, copy_local_config, prepare_core, prepare_executor
 
-sys.path.insert(0, str(REPO / "ci_runner_v3/submitter"))
+sys.path.insert(0, str(REPO / "ci_runner_v3/submitter/test"))
 from permission_test_support import PermissionFixture, compute_policy
 
 
@@ -149,8 +149,10 @@ class DeploymentTest(unittest.TestCase):
         self.assertFalse(root.exists())
 
     def assert_installed_entries(self, target):
-        for name in ("scheduler.py", "compute_submitter.py", "permission_client.py", "compute_admission.py", "compute_queries.py"):
+        for name in ("scheduler.py", "compute_submitter.py", "permission_client.py", "compute_admission.py", "compute_queries.py",
+                     "allocation_ledger.py", "node_admin.py", "node_inventory.py"):
             self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/submitter" / name).read_bytes())
+        self.assertEqual((target / "service_logs.py").read_bytes(), (REPO / "ci_runner_v3/executor/service_logs.py").read_bytes())
         result = subprocess.run([sys.executable, "-E", str(target / "submitter.py"), "--help"],
                                 cwd=self.root, check=True, capture_output=True, text=True)
         self.assertIn("{serve,status,submit}", result.stdout)
@@ -353,6 +355,25 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual([call.args[:2] for call in deployment.scontrol.call_args_list],
                          [("show", "nodes"), ("create", "NodeName=node-b"), ("show", "partitions")])
         self.assertIn("Features=alpha,ci_general", deployment.scontrol.call_args_list[1].args)
+
+    def test_bootstrap_does_not_enroll_interrupted_capacity_node(self):
+        spec = importlib.util.spec_from_file_location("slurm_deploy", REPO / "SLURM/deploy.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        node = {"sockets": 1, "cores_per_socket": 4, "threads_per_core": 1, "memory_mb": 4096}
+        inventory = {"nodes": {"node-a": node, "node-b": node},
+                     "partitions": {"test": {"nodes": ["node-a", "node-b"]}},
+                     "default_time": "00:10:00", "max_time": "01:00:00"}
+        state = self.root / "node_admin.json"
+        state.write_text(json.dumps({"nodes": {"node-a": {}}, "gpus": {},
+                                    "capacity": {"node-a": {"transaction": {"fixture": True}}}}))
+        deployment = module.SlurmDeployment(self.root / "slurm", 16817, inventory, state)
+        deployment.scontrol = Mock(side_effect=["NodeName=node-b State=IDLE+EXTERNAL\n",
+                                                 "PartitionName=test Nodes=node-b\n", ""])
+        deployment.bootstrap_nodes_and_partitions()
+        self.assertEqual([call.args[:2] for call in deployment.scontrol.call_args_list],
+                         [("show", "nodes"), ("show", "partitions"), ("update", "PartitionName=test")])
+        self.assertIn("Nodes=node-b", deployment.scontrol.call_args_list[-1].args)
 
     def test_slurm_partition_priority_and_exclusivity(self):
         spec = importlib.util.spec_from_file_location("slurm_deploy", REPO / "SLURM/deploy.py")

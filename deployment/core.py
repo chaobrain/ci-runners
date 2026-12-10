@@ -16,6 +16,7 @@ import tomllib
 
 from test_map_store import atomic_write
 from permission_client import read_local_compute_config
+from node_inventory import install_inventory
 
 BUNDLE = Path(__file__).resolve().parent
 
@@ -104,6 +105,7 @@ def runtime_submitter_config(source_config: Path, target_config: Path, root: Pat
         "core_root": str(root),
         "slurm_bin_dir": str(root / "slurm/bin"),
         "slurm_conf_path": str(root / "slurm/etc/slurm.conf"),
+        "inventory_path": str(root / "persistent/inventory.toml"),
     }
     settings.update(paths)
     lines = config_text.splitlines(keepends=True)
@@ -133,9 +135,10 @@ def install_client_files(root: Path, source: Path) -> None:
     (root / "persistent" / "test_maps").mkdir(parents=True, exist_ok=True)
     for name in ("test_map_store.py", "ci_pytest_progress.py", "workflow_report.py", "ci_slurm_output.py",
                  "permission_client.py", "compute_admission.py", "compute_queries.py",
+                 "allocation_ledger.py", "node_admin.py", "node_inventory.py", "service_logs.py",
                  "submission_protocol.py", "compute_client.py", "scheduler.py", "compute_submitter.py", "submitter.py"):
         origin = source / name
-        if name == "ci_pytest_progress.py" and not origin.is_file():
+        if name in {"ci_pytest_progress.py", "service_logs.py"} and not origin.is_file():
             # In a source checkout this module is shared with the executor;
             # deployment bundles already contain the same file next to us.
             origin = source.parent / "executor" / name
@@ -181,7 +184,9 @@ def create_launcher(path: Path, body: str) -> None:
 
 def install_launchers(root: Path, source: Path, python: str, port: int) -> list[str]:
     target = root / "runner" / "submitter"
-    slurm_deploy = [python, str(source / "SLURM/deploy.py"), "--prefix", str(root / "slurm"), "--port", str(port)]
+    slurm_deploy = [python, str(source / "SLURM/deploy.py"), "--prefix", str(root / "slurm"), "--port", str(port),
+                    "--inventory", str(root / "persistent/inventory.toml"),
+                    "--admin-state", str(root / "persistent/node_admin.json")]
     submitter = [python, str(target / "submitter.py"), "--config", str(target / "submitter.toml"), "serve"]
     create_launcher(target / "run-slurm.sh", "exec " + shlex.join(slurm_deploy + ["run"]))
     create_launcher(target / "run-submitter.sh", '\n'.join([
@@ -205,6 +210,7 @@ def deploy(root: Path, python: str, port: int, jobs: int, deps_prefix: Path | No
             read_local_compute_config(config.read_bytes())
     root.mkdir(parents=True, exist_ok=True)
     source = copy_bundle(root)
+    install_inventory(source / "SLURM/inventory.toml", root / "persistent/inventory.toml")
     install_submitter(root, source)
     # Runner helpers source this default before their persistent runner.conf;
     # any explicit runner.conf setting can continue to override it.

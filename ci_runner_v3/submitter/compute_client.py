@@ -11,7 +11,7 @@ import tarfile
 import tempfile
 import tomllib
 
-from submission_protocol import JSON_LINE_LIMIT, encode_message, socket_path
+from submission_protocol import JSON_LINE_LIMIT, encode_message, socket_path, validate_control_request
 
 CHUNK_SIZE = 256 * 1024
 
@@ -71,13 +71,16 @@ def client_settings(config):
     return token, path
 
 
-def control(config, action, workflow_id=None, task_id=None):
+def control(config, action, workflow_id=None, task_id=None, **fields):
     token, path = client_settings(config)
-    request = {"type": action, "token": token}
+    if {"type", "token"} & fields.keys():
+        raise ValueError("invalid compute control fields")
+    request = {"type": action, "token": token, **fields}
     if workflow_id is not None:
         request["workflow_id"] = workflow_id
     if task_id is not None:
         request["task_id"] = task_id
+    validate_control_request(request)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.connect(str(path))
         connection.sendall(encode_message(request))
@@ -91,7 +94,7 @@ def control(config, action, workflow_id=None, task_id=None):
                     raise ValueError(message["error"])
                 if action != "attach":
                     print(json.dumps(message, ensure_ascii=False))
-                    return 0
+                    return 1 if message.get("accepted") is False else 0
                 if message["type"] == "console":
                     sys.stdout.buffer.write(base64.b64decode(message["data"], validate=True))
                     sys.stdout.buffer.flush()
@@ -140,23 +143,57 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     command = commands.add_parser("submit")
     command.add_argument("--output-format", choices=("jsonl",), default="jsonl")
-    for name in ("query", "cancel", "attach"):
-        command = commands.add_parser(name)
+    def command_for(action, name=None, aliases=()):
+        name = name or action.replace("_", "-")
+        aliases = list(aliases)
+        if action != name and action not in aliases:
+            aliases.append(action)
+        command = commands.add_parser(name, aliases=aliases)
+        command.set_defaults(action=action)
+        return command
+
+    for action, name in (("query_task", "query"), ("cancel_task", "cancel"), ("attach", "attach")):
+        command = command_for(action, name)
         command.add_argument("workflow_id")
-        if name != "attach":
+        if action != "attach":
             command.add_argument("task_id")
-    commands.add_parser("query-workflow", aliases=["query_workflow"]).add_argument("workflow_id", nargs="?")
-    commands.add_parser("query-queue", aliases=["query_queue"]).add_argument("workflow_id")
-    commands.add_parser("user-status", aliases=["query_user_status"])
-    commands.add_parser("history", aliases=["query_history"]).add_argument("workflow_id", nargs="?")
-    commands.add_parser("status")
+    command_for("query_workflow").add_argument("workflow_id", nargs="?")
+    command_for("query_queue").add_argument("workflow_id")
+    command_for("query_user_status", "user-status")
+    command_for("query_history", "history").add_argument("workflow_id", nargs="?")
+    command_for("status")
+    for action in ("drain_node", "resume_node", "drain_gpu", "resume_gpu",
+                   "set_node_capacity", "apply_node_capacity"):
+        command = command_for(action)
+        command.add_argument("node")
+        if action.endswith("_gpu"):
+            command.add_argument("gpu_index", type=int)
+        if action.startswith("drain_"):
+            command.add_argument("reason")
+        if action == "set_node_capacity":
+            command.add_argument("cpu_limit", type=int)
+            command.add_argument("memory_limit_mib", type=int)
+    command_for("cancel_user_tasks").add_argument("user_id")
+    command = command_for("query_user_info", aliases=("user-info",))
+    command.add_argument("user_id")
+    command.add_argument("--cursor")
+    command.add_argument("--limit", type=int)
+    command = command_for("query_service_logs", aliases=("service-logs",))
+    command.add_argument("--start-time")
+    command.add_argument("--end-time")
+    command.add_argument("--cursor")
+    command.add_argument("--limit", type=int)
+    command = command_for("query_usage", aliases=("usage",))
+    command.add_argument("--scope", choices=("self", "user", "all"))
+    command.add_argument("--user-id")
+    command.add_argument("--start-time", required=True)
+    command.add_argument("--end-time", required=True)
     args = parser.parse_args()
     try:
         if args.command != "submit":
-            action = {"query": "query_task", "cancel": "cancel_task", "attach": "attach",
-                      "query-workflow": "query_workflow", "query-queue": "query_queue",
-                      "user-status": "query_user_status", "history": "query_history"}.get(args.command, args.command)
-            return control(args.config, action, getattr(args, "workflow_id", None), getattr(args, "task_id", None))
+            fields = {k: v for k, v in vars(args).items()
+                      if k not in {"command", "action", "config"} and v is not None}
+            return control(args.config, args.action, **fields)
         return submit(args.config, json.load(sys.stdin))
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, tarfile.TarError) as exc:
         print(f"compute_submitter: {exc}", file=sys.stderr)

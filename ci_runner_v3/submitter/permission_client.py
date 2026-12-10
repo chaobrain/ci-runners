@@ -71,6 +71,47 @@ class ComputePermission:
     gpu_limit: int
     gpu_model_limits: dict[str, int]
     task_limit: int
+    max_task_minutes: int
+
+
+def parse_effective_permission(response):
+    if not isinstance(response, dict):
+        raise ValueError("invalid permission response")
+    list_fields = ("allowed_pools", "allowed_gpu_models", "allowed_nodes")
+    if set(response) != {"user", "role", "compute_enabled",
+                         *list_fields, "gpu_limit", "gpu_model_limits", "task_limit", "max_task_minutes"}:
+        raise ValueError("invalid permission response")
+    limits = response["gpu_model_limits"]
+    try:
+        valid = (
+            _identifier(response["user"])
+            and response["role"] in ("user", "admin")
+            and type(response["compute_enabled"]) is bool
+            and all(isinstance(response[field], list) and all(_label(item) for item in response[field])
+                    for field in list_fields)
+            and _nonnegative_integer(response["gpu_limit"])
+            and _nonnegative_integer(response["task_limit"])
+            and _nonnegative_integer(response["max_task_minutes"])
+            and isinstance(limits, dict)
+            and all(_label(key) and _nonnegative_integer(value) for key, value in limits.items())
+            and len({key.casefold() for key in limits}) == len(limits)
+            and (response["compute_enabled"] or (
+                not any(response[field] for field in list_fields)
+                and not limits and response["gpu_limit"] == response["task_limit"] == response["max_task_minutes"] == 0
+            ))
+        )
+    except UnicodeError:
+        valid = False
+    if not valid:
+        raise ValueError("invalid permission response")
+    return ComputePermission(
+        user=response["user"], role=response["role"], compute_enabled=response["compute_enabled"],
+        allowed_pools=tuple(response["allowed_pools"]),
+        allowed_gpu_models=tuple(response["allowed_gpu_models"]),
+        allowed_nodes=tuple(response["allowed_nodes"]),
+        gpu_limit=response["gpu_limit"], gpu_model_limits=dict(limits), task_limit=response["task_limit"],
+        max_task_minutes=response["max_task_minutes"],
+    )
 
 
 class PermissionClient:
@@ -117,11 +158,11 @@ class PermissionClient:
         finally:
             connection.close()
 
-    async def _request(self, operation, token):
+    async def _request(self, operation, token, **fields):
         if not isinstance(token, str) or not token:
             raise ValueError("invalid_token")
         try:
-            body = json.dumps({"type": operation, "token": token}, ensure_ascii=False).encode("utf-8")
+            body = json.dumps({"type": operation, "token": token, **fields}, ensure_ascii=False).encode("utf-8")
         except UnicodeError:
             raise ValueError("invalid_token") from None
         if len(body) > MAX_REQUEST_BYTES:
@@ -141,35 +182,24 @@ class PermissionClient:
         response = await self._request("query_compute_permission", token)
         if set(response) == {"authenticated", "error"} and response["authenticated"] is False and response["error"] == "invalid_token":
             raise ValueError("invalid_token")
-        list_fields = ("allowed_pools", "allowed_gpu_models", "allowed_nodes")
-        if set(response) != {"authenticated", "user", "role", "compute_enabled",
-                             *list_fields, "gpu_limit", "gpu_model_limits", "task_limit"}:
+        if response.get("authenticated") is not True:
             raise ValueError("invalid permission response")
-        limits = response["gpu_model_limits"]
-        try:
-            valid = (
-                response["authenticated"] is True
-                and _identifier(response["user"])
-                and response["role"] in ("user", "admin")
-                and type(response["compute_enabled"]) is bool
-                and all(isinstance(response[field], list) and all(_label(item) for item in response[field])
-                        for field in list_fields)
-                and _nonnegative_integer(response["gpu_limit"])
-                and _nonnegative_integer(response["task_limit"])
-                and isinstance(limits, dict)
-                and all(_label(key) and _nonnegative_integer(value) for key, value in limits.items())
-            )
-        except UnicodeError:
-            valid = False
-        if not valid:
+        return parse_effective_permission({key: value for key, value in response.items() if key != "authenticated"})
+
+    async def query_user_permission(self, token, user_id):
+        if not _identifier(user_id):
+            raise ValueError("invalid user_id")
+        response = await self._request("query_user_permission", token, user_id=user_id)
+        if (set(response) == {"accepted", "error"} and response["accepted"] is False
+                and response["error"] in ("invalid_token", "permission_denied", "user_not_found")):
+            raise ValueError(response["error"])
+        if (set(response) != {"accepted", "requester", "permission"} or response["accepted"] is not True
+                or not _identifier(response["requester"])):
             raise ValueError("invalid permission response")
-        return ComputePermission(
-            user=response["user"], role=response["role"], compute_enabled=response["compute_enabled"],
-            allowed_pools=tuple(response["allowed_pools"]),
-            allowed_gpu_models=tuple(response["allowed_gpu_models"]),
-            allowed_nodes=tuple(response["allowed_nodes"]),
-            gpu_limit=response["gpu_limit"], gpu_model_limits=dict(limits), task_limit=response["task_limit"],
-        )
+        permission = parse_effective_permission(response["permission"])
+        if permission.user != user_id:
+            raise ValueError("invalid permission response")
+        return response["requester"], permission
 
     async def query_status(self, token) -> None:
         response = await self._request("query_status_permission", token)

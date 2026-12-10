@@ -40,3 +40,14 @@ ci_runner_core/
 在普通用户环境先启动 `runner/submitter/run-slurm.sh`，等待 `READY`，再启动 `runner/submitter/run-submitter.sh`。控制 Runner 按 `source/runner/README.md` 说明独立注册和启动。管理 `status` 使用管理员个人 Token，CI 提交仍不依赖权限服务。
 
 在已安装的 `source/` 下也可以独立运行 `python3 deploy.py --root <core_root> --map-store-only`，仅更新测试映射存储和提交 CLI（不重启常驻服务）。
+
+### Stage 3 migration
+
+Upgrade the permission service JSON contract first (including the required
+`max_task_minutes` for every user), drain existing work and deploy the
+controller and all Executors together. The installed controller and Slurm
+launcher share `persistent/inventory.toml`; the installer retains
+administrator-saved CPU/RAM caps across reinstallation. Do not edit the
+bundle snapshot to manage a live node. Runtime allocation and node management
+records are stored under the controller's private persistent directory;
+service logs are bounded separately from Task output.

@@ -460,6 +460,26 @@ class TaskControlTest(LocalComputeCase):
         for line in log.decode().splitlines():
             self.assertEqual(stdout.getvalue().count(line), 1)
 
+    def test_actions_ignores_native_report_links_and_missing_results(self):
+        tasks = [self.task() | {"task_id": name} for name in ("linked", "missing")]
+        display = SlurmOutput(tasks, {"repository_name": "repo", "workflow_name": "ci"})
+        report = self.root / "report"
+        folder = report / "institution/42"
+        folder.mkdir(parents=True)
+        outside = self.root / "outside-console"
+        outside.write_text("not a task console")
+        (folder / "console.log").symlink_to(outside)
+        stdout = io.StringIO()
+        with redirect_stdout(stdout), patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.root / "summary")}):
+            display.finish({"success": False, "report_dir": str(report), "job_results": [
+                {"task_id": "linked", "job_id": 42, "executor_name": "institution", "state": "FAILED",
+                 "result_dir": str(folder)},
+                {"task_id": "missing", "job_id": 43, "executor_name": "institution", "state": "FAILED",
+                 "result_dir": None},
+            ]})
+        self.assertNotIn(outside.read_text(), stdout.getvalue())
+        self.assertEqual(stdout.getvalue().count("Console log unavailable."), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

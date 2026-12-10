@@ -1,0 +1,33 @@
+# Optional: copy to config/slurm.toml only after configuring an institutional pool.
+# All login, Python, path and Slurm submission details below are placeholders.
+[pools.institution]
+ssh_target = "user@slurm.example.invalid"
+executor_root = "/path/to/ci_runner_slurm"
+base_python_path = "/path/to/python3"
+# slurm_bin_dir = "/path/to/slurm/bin"
+# account = "example"
+# qos = "example"
+gpu_request = "gpus" # or gres; configure for the actual cluster
+# gpu_type = "tesla" # actual GRES type, if required by the cluster
+
+[pools.institution.partitions.c_2T]
+cpus = 36
+memory_mib = 409600
+gpus = 0
+ci = true
+
+[pools.institution.partitions.g_h100x8]
+cpus = 12
+memory_mib = 24576
+gpus = 3
+gpu_model = "H100"
+ci = false
+# gres_type = "tesla"
+
+[pools.institution.partitions.g_l40]
+cpus = 12
+memory_mib = 24576
+gpus = 3
+gpu_model = "L40"
+ci = false
+# gres_type = "tesla"

@@ -92,7 +92,7 @@ def submit(config: Path, plan: dict) -> int:
     if not isinstance(plan, dict) or set(plan) != {"workflow_context", "task_list"}:
         raise ValueError("expected workflow_context and task_list")
     context = plan["workflow_context"]
-    if not isinstance(context, dict) or set(context) - {"source", "environment", "result_dir"}:
+    if not isinstance(context, dict) or set(context) - {"source", "environment", "result_dir", "pool"}:
         raise ValueError("invalid local compute workflow_context")
     context = dict(context)
     token, path = client_settings(config)
@@ -149,15 +149,20 @@ def main() -> int:
         command.add_argument("workflow_id")
         if action != "attach":
             command.add_argument("task_id")
-    command_for("query_workflow").add_argument("workflow_id", nargs="?")
+    command = command_for("query_workflow")
+    command.add_argument("workflow_id", nargs="?")
+    command.add_argument("--pool")
     command_for("query_queue").add_argument("workflow_id")
-    command_for("query_user_status", "user-status")
-    command_for("query_history", "history").add_argument("workflow_id", nargs="?")
-    command_for("status")
+    command_for("query_user_status", "user-status").add_argument("--pool")
+    command = command_for("query_history", "history")
+    command.add_argument("workflow_id", nargs="?")
+    command.add_argument("--pool")
+    command_for("status").add_argument("--pool")
     for action in ("drain_node", "resume_node", "drain_gpu", "resume_gpu",
                    "set_node_capacity", "apply_node_capacity"):
         command = command_for(action)
         command.add_argument("node")
+        command.add_argument("--pool")
         if action.endswith("_gpu"):
             command.add_argument("gpu_index", type=int)
         if action.startswith("drain_"):
@@ -165,11 +170,18 @@ def main() -> int:
         if action == "set_node_capacity":
             command.add_argument("cpu_limit", type=int)
             command.add_argument("memory_limit_mib", type=int)
+    command = command_for("set_pool_capacity")
+    command.add_argument("pool")
+    command.add_argument("partition")
+    command.add_argument("cpu_limit", type=int)
+    command.add_argument("memory_limit_mib", type=int)
+    command.add_argument("gpu_limit", type=int)
     command_for("cancel_user_tasks").add_argument("user_id")
     command = command_for("query_user_info", aliases=("user-info",))
     command.add_argument("user_id")
     command.add_argument("--cursor")
     command.add_argument("--limit", type=int)
+    command.add_argument("--pool")
     command = command_for("query_service_logs", aliases=("service-logs",))
     command.add_argument("--start-time")
     command.add_argument("--end-time")
@@ -180,6 +192,7 @@ def main() -> int:
     command.add_argument("--user-id")
     command.add_argument("--start-time", required=True)
     command.add_argument("--end-time", required=True)
+    command.add_argument("--pool")
     args = parser.parse_args()
     try:
         if args.command != "submit":

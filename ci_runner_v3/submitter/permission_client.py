@@ -23,11 +23,14 @@ def read_local_compute_config(data: bytes) -> dict:
     except (ValueError, UnicodeError):
         raise ValueError("invalid controller compute configuration") from None
     users = settings.get("users", {})
-    if (set(settings) - {"socket_path", "default_waiting_limit", "permission_server_url", "permission_server_timeout", "users"}
+    if (set(settings) - {"socket_path", "default_waiting_limit", "permission_server_url", "permission_server_timeout",
+                         "permission_report_token_file", "users"}
             or not isinstance(users, dict)
             or any(not isinstance(policy, dict) or set(policy) - {"waiting_limit", "result_roots", "account"}
                    for policy in users.values())):
         raise ValueError("controller compute configuration must not contain credentials; migrate old credentials to the permission server")
+    if "permission_report_token_file" in settings and not _label(settings["permission_report_token_file"]):
+        raise ValueError("invalid permission_report_token_file")
     return settings
 
 
@@ -60,6 +63,13 @@ def _nonnegative_integer(value):
     return type(value) is int and value >= 0
 
 
+def _balance_finite(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 @dataclass(frozen=True)
 class ComputePermission:
     user: str
@@ -72,14 +82,18 @@ class ComputePermission:
     gpu_model_limits: dict[str, int]
     task_limit: int
     max_task_minutes: int
+    balance: float | int | None = None
 
 
-def parse_effective_permission(response):
+def parse_effective_permission(response, *, require_balance=False):
     if not isinstance(response, dict):
         raise ValueError("invalid permission response")
     list_fields = ("allowed_pools", "allowed_gpu_models", "allowed_nodes")
-    if set(response) != {"user", "role", "compute_enabled",
-                         *list_fields, "gpu_limit", "gpu_model_limits", "task_limit", "max_task_minutes"}:
+    required = {"user", "role", "compute_enabled", *list_fields, "gpu_limit",
+                "gpu_model_limits", "task_limit", "max_task_minutes"}
+    if require_balance:
+        required.add("balance")
+    if not required <= set(response) <= required | {"balance"}:
         raise ValueError("invalid permission response")
     limits = response["gpu_model_limits"]
     try:
@@ -92,6 +106,7 @@ def parse_effective_permission(response):
             and _nonnegative_integer(response["gpu_limit"])
             and _nonnegative_integer(response["task_limit"])
             and _nonnegative_integer(response["max_task_minutes"])
+            and ("balance" not in response or _balance_finite(response["balance"]))
             and isinstance(limits, dict)
             and all(_label(key) and _nonnegative_integer(value) for key, value in limits.items())
             and len({key.casefold() for key in limits}) == len(limits)
@@ -111,6 +126,7 @@ def parse_effective_permission(response):
         allowed_nodes=tuple(response["allowed_nodes"]),
         gpu_limit=response["gpu_limit"], gpu_model_limits=dict(limits), task_limit=response["task_limit"],
         max_task_minutes=response["max_task_minutes"],
+        balance=response.get("balance"),
     )
 
 
@@ -162,9 +178,12 @@ class PermissionClient:
         if not isinstance(token, str) or not token:
             raise ValueError("invalid_token")
         try:
-            body = json.dumps({"type": operation, "token": token, **fields}, ensure_ascii=False).encode("utf-8")
+            body = json.dumps({"type": operation, "token": token, **fields}, ensure_ascii=False,
+                              allow_nan=False).encode("utf-8")
         except UnicodeError:
             raise ValueError("invalid_token") from None
+        except (ValueError, TypeError):
+            raise ValueError("invalid permission request") from None
         if len(body) > MAX_REQUEST_BYTES:
             raise ValueError("invalid_token")
         try:
@@ -178,28 +197,49 @@ class PermissionClient:
             raise ValueError("invalid permission response")
         return data
 
-    async def query_compute(self, token) -> ComputePermission:
-        response = await self._request("query_compute_permission", token)
+    async def query_compute(self, token, pool="local") -> ComputePermission:
+        if not _identifier(pool):
+            raise ValueError("invalid pool")
+        fields = {} if pool == "local" else {"pool": pool}
+        response = await self._request("query_compute_permission", token, **fields)
         if set(response) == {"authenticated", "error"} and response["authenticated"] is False and response["error"] == "invalid_token":
             raise ValueError("invalid_token")
         if response.get("authenticated") is not True:
             raise ValueError("invalid permission response")
-        return parse_effective_permission({key: value for key, value in response.items() if key != "authenticated"})
+        return parse_effective_permission(
+            {key: value for key, value in response.items() if key != "authenticated"},
+            require_balance=pool != "local",
+        )
 
-    async def query_user_permission(self, token, user_id):
+    async def query_user_permission(self, token, user_id, pool="local"):
         if not _identifier(user_id):
             raise ValueError("invalid user_id")
-        response = await self._request("query_user_permission", token, user_id=user_id)
+        if not _identifier(pool):
+            raise ValueError("invalid pool")
+        fields = {} if pool == "local" else {"pool": pool}
+        response = await self._request("query_user_permission", token, user_id=user_id, **fields)
         if (set(response) == {"accepted", "error"} and response["accepted"] is False
                 and response["error"] in ("invalid_token", "permission_denied", "user_not_found")):
             raise ValueError(response["error"])
         if (set(response) != {"accepted", "requester", "permission"} or response["accepted"] is not True
                 or not _identifier(response["requester"])):
             raise ValueError("invalid permission response")
-        permission = parse_effective_permission(response["permission"])
+        permission = parse_effective_permission(response["permission"], require_balance=pool != "local")
         if permission.user != user_id:
             raise ValueError("invalid permission response")
         return response["requester"], permission
+
+    async def report_usage(self, token, record) -> None:
+        fields = {"user", "source", "pool", "workflow_id", "task_id", "job_id", "resources", "elapsed_seconds"}
+        if not isinstance(record, dict) or set(record) != fields:
+            raise ValueError("invalid usage report")
+        response = await self._request("report_compute_usage", token, **record)
+        if response == {"accepted": True} and response["accepted"] is True:
+            return
+        if (set(response) == {"accepted", "error"} and response["accepted"] is False
+                and response["error"] in ("invalid_token", "permission_denied", "usage_conflict")):
+            raise ValueError(response["error"])
+        raise ValueError("invalid permission response")
 
     async def query_status(self, token) -> None:
         response = await self._request("query_status_permission", token)

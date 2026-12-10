@@ -18,11 +18,24 @@ def compute_policy(user, nodes, *, role="user", task_limit=64, **overrides):
 
 
 class PermissionFixture:
-    def __init__(self, policies):
+    def __init__(self, policies, reporter_token=None):
         self.policies = policies
         self.requests = []
+        self.usage_records = []
         self.unavailable = False
         fixture = self
+
+        def effective(policy, request):
+            result = {k: v for k, v in policy.items() if k != "pool_policies"}
+            pool = request.get("pool", "local")
+            if pool != "local":
+                if result["compute_enabled"] and pool in result["allowed_pools"]:
+                    override = policy.get("pool_policies", {}).get(pool, {})
+                    result.update(balance=override.get("balance", result.get("balance", 0)),
+                                  max_task_minutes=override.get("max_task_minutes", result["max_task_minutes"]))
+                else:
+                    result.update(balance=0, max_task_minutes=0)
+            return result
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -34,14 +47,20 @@ class PermissionFixture:
                 policy = fixture.policies.get(request.get("token"))
                 status = 200
                 expected = {"type", "token"}
-                if request.get("type") == "query_user_permission":
+                operation = request.get("type")
+                if operation == "query_user_permission":
                     expected.add("user_id")
+                if operation in ("query_compute_permission", "query_user_permission") and "pool" in request:
+                    expected.add("pool")
+                if operation == "report_compute_usage":
+                    expected.update({"user", "source", "pool", "workflow_id", "task_id", "job_id",
+                                     "resources", "elapsed_seconds"})
                 if self.path != "/compute/permission" or set(request) != expected:
                     status, result = 400, {"error": "invalid_request"}
                 elif fixture.unavailable:
                     status, result = 503, {"error": "permission_service_unavailable"}
                 elif request["type"] == "query_compute_permission":
-                    result = policy if policy is not None else {"authenticated": False, "error": "invalid_token"}
+                    result = effective(policy, request) if policy is not None else {"authenticated": False, "error": "invalid_token"}
                 elif request["type"] == "query_status_permission":
                     result = ({"accepted": True} if policy and policy["role"] == "admin" else
                               {"accepted": False, "error": "permission_denied" if policy else "invalid_token"})
@@ -51,8 +70,16 @@ class PermissionFixture:
                     else:
                         target = next((row for row in fixture.policies.values() if row["user"] == request["user_id"]), None)
                         result = ({"accepted": True, "requester": policy["user"],
-                                   "permission": {k: v for k, v in target.items() if k != "authenticated"}} if target
+                                   "permission": {k: v for k, v in effective(target, request).items() if k != "authenticated"}} if target
                                   else {"accepted": False, "error": "user_not_found"})
+                elif request["type"] == "report_compute_usage":
+                    if reporter_token and request["token"] == reporter_token:
+                        record = {k: v for k, v in request.items() if k not in {"type", "token"}}
+                        if record not in fixture.usage_records:
+                            fixture.usage_records.append(record)
+                        result = {"accepted": True}
+                    else:
+                        result = {"accepted": False, "error": "permission_denied" if policy else "invalid_token"}
                 else:
                     status, result = 400, {"error": "invalid_request"}
                 body = json.dumps(result).encode()

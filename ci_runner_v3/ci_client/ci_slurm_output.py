@@ -28,7 +28,7 @@ from uuid import uuid4
 import math
 
 if not Path(__file__).with_name("ci_pytest_progress.py").is_file():
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "executor"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "executor/local"))
 from ci_pytest_progress import EXTRA, PRIMARY
 
 
@@ -117,7 +117,7 @@ def read_json(path, default):
 
 
 def result_path(report, row):
-    if report is None or row.get("job_id") is None:
+    if report is None or row.get("job_id") is None or not row.get("result_dir"):
         return None
     candidate = Path(row["result_dir"])
     return candidate if candidate.resolve().is_relative_to(report.resolve()) else None
@@ -269,8 +269,8 @@ class SlurmOutput:
             )
             lines.append("| " + " | ".join(md(value) for value in columns) + " |")
             with self.group(f"{name} · {state}"):
-                if folder and (folder / "console.log").is_file():
-                    with (folder / "console.log").open("rb") as console:
+                if folder and (console_path := folder / "console.log").is_file() and not console_path.is_symlink():
+                    with console_path.open("rb") as console:
                         console.seek(self.console_printed.get(job.get("job_id"), 0))
                         self.raw(line.decode("utf-8", errors="replace") for line in console)
                 else:

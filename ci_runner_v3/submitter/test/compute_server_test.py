@@ -155,7 +155,7 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
 
         def local_ssh(settings, name, command, *args):
             self.transfers.append((command, *args))
-            program = Path(__file__).resolve().parents[2] / "executor/executor.py"
+            program = Path(__file__).resolve().parents[2] / "executor/local/executor.py"
             return ["env", f"PATH={bin_dir}:{os.environ['PATH']}", sys.executable, str(program),
                     "--config", str(node_configs[name]), command, *args]
 

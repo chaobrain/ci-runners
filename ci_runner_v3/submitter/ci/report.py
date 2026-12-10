@@ -23,7 +23,7 @@ try:
     from ci_pytest_progress import PRIMARY, EXTRA, PytestProgress
 except ModuleNotFoundError:
     # In a checkout the shared progress reader lives with the executor.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "executor"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "executor/local"))
     from ci_pytest_progress import PRIMARY, EXTRA, PytestProgress
 
 
@@ -209,7 +209,7 @@ def organize_ci_report(report: Path, checkout: Path, tasks, index, reporting, *,
             job_dir = Path(job["result_dir"]).resolve()
             if not job_dir.is_relative_to(report.resolve()) or job_dir == report.resolve():
                 raise ValueError("job result path is outside the workflow report")
-        except (ValueError, OSError, KeyError) as error:
+        except (ValueError, OSError, KeyError, TypeError) as error:
             errors.append(f"{task_id}: {error}")
             continue
         if "pytest_events" in spec:

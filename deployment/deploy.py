@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import errno
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,7 +16,8 @@ import tomllib
 
 REPO = Path(__file__).resolve().parents[1]
 SUBMITTER = REPO / "ci_runner_v3/submitter"
-EXECUTOR = REPO / "ci_runner_v3/executor"
+EXECUTOR = REPO / "ci_runner_v3/executor/local"
+NATIVE_EXECUTOR = REPO / "ci_runner_v3/executor/slurm"
 COMPUTE_CLIENT = REPO / "ci_runner_v3/compute_client"
 PROTOCOL = REPO / "ci_runner_v3/protocol"
 RUNNER_VERSION = "2.338.2"
@@ -22,6 +25,7 @@ SLURM_VERSION = "26.11.0"
 
 sys.path.insert(0, str(SUBMITTER))
 from permission_client import read_local_compute_config
+from slurm_config import Pool_Load, Pool_RenderToml
 if __package__:
     from .core import CONTROLLER_PROGRAMS, remove_retired_programs
 else:
@@ -59,6 +63,7 @@ def copy_controller_programs(bundle: Path) -> None:
 def copy_controller_tools(bundle: Path) -> None:
     shutil.copy2(REPO / "deployment/core.md", bundle / "README.md")
     shutil.copy2(REPO / "templates/compute_submitter.toml.example", bundle)
+    shutil.copy2(REPO / "templates/slurm.toml.example", bundle)
     copy_files(REPO / "SLURM", bundle / "SLURM", ("README.md", "SHA256SUMS", "build.sh", "deploy.py", "gpu_topology.py"))
     copy_files(PROTOCOL, bundle / "SLURM", ("node_inventory.py",))
     copy_files(REPO / "runner", bundle / "runner", (
@@ -76,12 +81,17 @@ def prepare_core(bundle: Path, config: Path, vendor: Path, map_only: bool) -> No
         "ci_server_test.py", "scheduler_test.py", "test_map_store_test.py", "ci_workflow_report_test.py",
         "permission_test_support.py", "permission_client_test.py", "compute_admission_test.py", "compute_queries_test.py",
         "compute_server_test.py", "local_server_test.py", "stage4_test.py", "node_inventory_test.py", "client_paths.py",
+        "slurm_config_test.py",
     ))
     if map_only:
         return
     copy_controller_tools(bundle)
     shutil.copy2(config / "submitter.toml", bundle / "submitter.toml")
     copy_local_config(config / "compute_submitter.toml", bundle / "compute_submitter.toml")
+    if (config / "slurm.toml").is_file():
+        Pool_Load(config / "slurm.toml")
+        shutil.copy2(config / "slurm.toml", bundle / "slurm.toml")
+        (bundle / "slurm.toml").chmod(0o600)
     shutil.copy2(config / "inventory.toml", bundle / "SLURM/inventory.toml")
     shutil.copy2(vendor / f"slurm-{SLURM_VERSION}.tar.bz2", bundle / "SLURM")
     runner_template = vendor / f"runner-template-{RUNNER_VERSION}"
@@ -111,6 +121,54 @@ def prepare_executor(bundle: Path, config: Path, node: str) -> None:
     copy_executor_programs(bundle)
     copy_files(EXECUTOR / "test", bundle / "test", ("executor_test.py", "stage3_executor_test.py"))
     copy_files(node_file.parent, bundle / "nodes", (node_file.name,))
+
+
+def Executor_DeploySlurm(config_path: Path, pool_name: str, root=None, python=None) -> int:
+    """Install the native executor locally on an institutional login node."""
+    pools = Pool_Load(config_path)
+    if pool_name not in pools:
+        raise ValueError("unknown institutional pool")
+    pool = pools[pool_name]
+    executor_root = Path(root or pool.executor_root).expanduser().resolve()
+    executable = shutil.which(str(python or pool.base_python_path))
+    if executable is None:
+        raise ValueError("native executor Python executable not found")
+    # Do not resolve virtual-environment interpreter symlinks.
+    executable = os.path.abspath(executable)
+    target = executor_root / "executor"
+    files = ((NATIVE_EXECUTOR, ("slurm_executor.py", "batch_job.sh", "README.md")),
+             (PROTOCOL, ("archive_transfer.py",)), (EXECUTOR, ("ci_pytest_progress.py",)))
+    for source, names in files:
+        for name in names:
+            if not (source / name).is_file():
+                raise FileNotFoundError(f"missing native executor bundle file: {name}")
+    if (target / "executor.py").exists():
+        raise ValueError("native executor root must not be the private executor root")
+    for source, names in files:
+        copy_files(source, target, names)
+    settings = {key: value for key, value in asdict(pool).items()
+                if value is not None and key not in ("ssh_target", "partitions")}
+    settings.update(executor_root=str(executor_root), base_python_path=executable)
+    if pool.slurm_bin_dir is not None:
+        settings["slurm_bin_dir"] = str(pool.slurm_bin_dir)
+    settings["partitions"] = {
+        name: {key: value for key, value in asdict(partition).items() if value is not None}
+        for name, partition in pool.partitions.items()
+    }
+    config = target / "executor.toml"
+    config.write_text(Pool_RenderToml(settings), encoding="utf-8")
+    config.chmod(0o600)
+    launcher = target / "run.sh"
+    launcher.write_text(
+        '#!/bin/sh\nset -eu\n'
+        'script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
+        'if [ -f "$script_dir/pip.env" ]; then . "$script_dir/pip.env"; fi\n'
+        f'exec {shlex.quote(executable)} "$script_dir/slurm_executor.py" --config "$script_dir/executor.toml" "$@"\n',
+        encoding="utf-8",
+    )
+    launcher.chmod(0o755)
+    print(f"Native Slurm executor installed: {target}", flush=True)
+    return 0
 
 
 def export_layout(root: Path) -> None:
@@ -166,6 +224,8 @@ def export_layout(root: Path) -> None:
 
 def deploy(args: argparse.Namespace) -> int:
     config = args.config_dir.expanduser().resolve()
+    if args.component == "slurm-executor":
+        return Executor_DeploySlurm(config / "slurm.toml", args.pool, args.root, args.python)
     with tempfile.TemporaryDirectory(prefix="ci-runner-v3-") as temp:
         bundle = Path(temp)
         command = [sys.executable, str(bundle / "deploy.py")]
@@ -206,7 +266,8 @@ def main() -> int:
     layout.add_argument("--root", type=Path, required=True, help="destination of the server/ and user/ folders")
     core = roles.add_parser("core", help="deploy the controller, Slurm and Runner management")
     executor = roles.add_parser("executor", help="deploy an executor on the current device")
-    for role in (core, executor):
+    native = roles.add_parser("slurm-executor", help="deploy a native Slurm executor on an institutional login node")
+    for role in (core, executor, native):
         role.add_argument("--config-dir", type=Path, default=REPO / "config")
         role.add_argument("--python", help="Python interpreter on this device")
     core.add_argument("--root", type=Path, required=True)
@@ -219,6 +280,8 @@ def main() -> int:
     modes.add_argument("--map-store-only", action="store_true", help="refresh controller programs and the map store without restarting the service")
     executor.add_argument("--node", required=True, help="name of the TOML file in config/nodes/")
     executor.add_argument("--root", type=Path, help="override the local executor root")
+    native.add_argument("--pool", required=True, help="name of the pool in config/slurm.toml")
+    native.add_argument("--root", type=Path, help="override the institutional executor root")
     args = parser.parse_args()
     try:
         if args.component == "layout":

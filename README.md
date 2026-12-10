@@ -1,6 +1,6 @@
 # ci-runners V3
 
-V3 使用 External Slurm 分配资源，由普通用户运行的提交器协调各设备执行器。提交器汇集测试报告，并持久化跨运行的测试依赖映射；执行器负责环境准备和独立 Job worker。
+V3 使用 External Slurm 分配私有集群资源，由普通用户运行的提交器协调各设备执行器。另可配置独立的机构原生 Slurm 算力池，由机构执行器调用 `sbatch`。提交器统一管理 Workflow、权限、日志及报告。
 
 ## 目录
 
@@ -14,8 +14,9 @@ ci_runner_v3/
 │   ├── ci/        # CI 的 server、admission、submitter、report
 │   ├── compute/   # 算例的 server、admission、submitter、report
 │   └── test/      # 提交器测试
-└── executor/      # 执行器、Job worker 和 pytest 进度
-    └── test/      # 执行器测试
+└── executor/      # 执行器
+    ├── local/     # 自有设备执行器、Job worker、pytest 进度及测试
+    └── slurm/     # 机构原生 Slurm 执行器及测试
 SLURM/             # 用户态 Slurm 构建及配置
 runner/            # GitHub 控制 Runner 管理
 deployment/       # 唯一部署入口及安装实现
@@ -70,14 +71,15 @@ RUNNER_TEST_REAL_SCOPES=1 PYTHONPATH=ci_runner_v3/submitter python3 -B ci_runner
 
 ```bash
 (cd ci_runner_v3/submitter && python3 -m unittest discover -s test -p '*_test.py' -v)
-(cd ci_runner_v3/executor && python3 -m unittest discover -s test -p '*_test.py' -v)
+(cd ci_runner_v3/executor/local && python3 -m unittest discover -s test -p '*_test.py' -v)
+(cd ci_runner_v3/executor/slurm && python3 -m unittest discover -s test -p '*_test.py' -v)
 python3 -m unittest discover -s deployment -p '*_test.py'
 ```
 
 也可在已安装 pytest 的环境中，从仓库根目录运行：
 
 ```bash
-python3 -m pytest ci_runner_v3/submitter/test ci_runner_v3/executor/test
+python3 -m pytest ci_runner_v3/submitter/test ci_runner_v3/executor/local/test ci_runner_v3/executor/slurm/test
 ```
 
 实际设备配置、注册凭据、官方二进制、独立消费者仓库及运行数据不进入 Git 历史。

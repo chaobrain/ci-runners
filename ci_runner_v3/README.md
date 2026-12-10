@@ -1,6 +1,6 @@
 # BrainCell CI External Slurm
 
-目标架构：CI Runner 只运行在提交器设备；Slurm 只分配资源；每台设备有一个普通用户执行器。所有跨设备通信与文件传输通过 SSH，不使用 NFS 或预创建 workspace。
+私有集群：CI Runner 只运行在提交器设备；External Slurm 只分配资源；每台设备有一个普通用户执行器。机构集群：选择独立算力池后，由机构账号下的原生 Slurm 执行器通过 `sbatch` 启动任务。提交器与两种执行器之间均使用 SSH 打包传输，不要求跨集群共享文件系统。
 
 完整设计见 [External Slurm CI 集群方案](../docs/ci-runners_v3.md)。提交器、执行器、worker、仓库 CI 转接及 [用户态 Slurm 部署](../SLURM/README.md) 已采用新架构。实际集群将部署到后续的新用户和环境。
 
@@ -44,13 +44,14 @@
 | [submitter/permission_client.py](submitter/permission_client.py) | 访问外部权限服务，获取算例用户授权和管理员查询权限。 |
 | [persistent_logs/allocation_ledger.py](persistent_logs/allocation_ledger.py) | 持久化 GPU 配额、预占及资源分配账本；运行时数据仍保存于 `<core_root>/persistent/allocation_ledger.jsonl`。 |
 | `.github/submit_slurm.py` | `send_ci_task_list_to_submitter()` 将完整任务列表接入提交器并显示进度，不直接调用 Slurm |
-| [executor/ci_pytest_progress.py](executor/ci_pytest_progress.py) | 执行器、CI 客户端和报告端共用的 pytest 事件聚合实现，保留原生 session 统计和历史 subtest 兼容。 |
+| [executor/local/ci_pytest_progress.py](executor/local/ci_pytest_progress.py) | 执行器、CI 客户端和报告端共用的 pytest 事件聚合实现，保留原生 session 统计和历史 subtest 兼容。 |
 | `.github/ci_linux.sh` | 统一测试入口，使用共享环境和 pip 锁，保留原有阶段依赖及执行顺序 |
 | `.github/ci_stages.sh` | 具体测试与报告整理命令 |
 | `.github/ci_install.py` | 当前 Python 环境中的阶段依赖准备，由 `ci_linux.sh` 加锁调用 |
 | `.github/ci_workflow_report.py` | 提交器本机合并整个 workflow 的报告及覆盖率、发布校验后的 test-map |
-| `executor.py` | 每设备一个父进程，按 workflow 接收源码、创建共享 venv 及 pip 安装锁、启动 `job_worker.py`、汇报和整理结果；`serve`、`receive-source`、`send-report` 为远端入口 |
-| `job_worker.py` | 每个 Job 一个独立 Python 程序，通过 stdin 接收 Job 描述，通过 stdout JSON 汇报进度和结果 |
+| [executor/local/executor.py](executor/local/executor.py) | 每设备一个父进程，按 workflow 接收源码、创建共享 venv 及 pip 安装锁、启动 `job_worker.py`、汇报和整理结果；`serve`、`receive-source`、`send-report` 为远端入口 |
+| [executor/local/job_worker.py](executor/local/job_worker.py) | 每个 Job 一个独立 Python 程序，通过 stdin 接收 Job 描述，通过 stdout JSON 汇报进度和结果 |
+| [executor/slurm/](executor/slurm/README.md) | 机构原生 Slurm 执行器：SSH 接收及回收文件、提交、状态查询、取消和用量采集 |
 | `config/submitter.toml`、`config/nodes/*.toml` | 本地提交器设置及每设备的资源配置，不入库 |
 | `../runner/` | 通用 CI Runner 管理脚本；部署后从 `ci_runner_core/source/runner/` 使用 |
 
@@ -117,7 +118,7 @@ python3 submitter/controller.py --config ../config/submitter.toml
 
 未指定 `partition` 时，从本地提交器配置的 `cpu_partitions` 或 `gpu_partitions` 选择默认分区；显式 `partition` 优先。未配置分区时应显式指定。
 
-本机自测：分别在 `submitter/` 和 `executor/` 下运行 `python3 -m unittest discover -s test -p '*_test.py' -v`。也可在仓库根目录运行 `python3 -m pytest ci_runner_v3/submitter/test ci_runner_v3/executor/test`（需安装 pytest）。无需连接真实 Slurm 或计算设备。
+本机自测：分别在 `submitter/`、`executor/local/` 和 `executor/slurm/` 下运行 `python3 -m unittest discover -s test -p '*_test.py' -v`。也可在仓库根目录运行 `python3 -m pytest ci_runner_v3/submitter/test ci_runner_v3/executor/local/test ci_runner_v3/executor/slurm/test`（需安装 pytest）。无需连接真实 Slurm 或计算设备。
 
 ### Stage 3 ordinary compute and administration
 

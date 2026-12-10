@@ -20,18 +20,20 @@ if not Path(__file__).with_name("test_map_store.py").is_file():
 from test_map_store import atomic_write
 from permission_client import read_local_compute_config
 from node_inventory import install_inventory
+from slurm_config import Pool_Load
 
 BUNDLE = Path(__file__).resolve().parent
 
 # Source role -> relative paths in the controller bundle and its runtime directory.
 CONTROLLER_PROGRAMS = {
-    "protocol": ("submission_protocol.py", "node_inventory.py", "node_admin.py", "compute_queries.py"),
+    "protocol": ("submission_protocol.py", "node_inventory.py", "node_admin.py", "compute_queries.py",
+                 "archive_transfer.py"),
     "persistent_logs": ("allocation_ledger.py",),
-    "executor": ("ci_pytest_progress.py", "service_logs.py"),
+    "executor/local": ("ci_pytest_progress.py", "service_logs.py"),
     "ci_client": ("test_map_store.py", "ci_slurm_output.py", "ci_client.py"),
     "compute_client": ("compute_client.py",),
     "submitter": (
-        "permission_client.py", "scheduler.py",
+        "permission_client.py", "scheduler.py", "slurm_config.py", "native_scheduler.py",
         *(f"{role}/{module}.py" for role in ("ci", "compute")
           for module in ("__init__", "report", "admission", "submitter", "server")),
         "controller.py",
@@ -191,6 +193,20 @@ def install_submitter(root: Path, source: Path) -> None:
     install_controller_programs(root, source)
     config_path.write_text(config_text, encoding="utf-8")
     shutil.copy2(source / "compute_submitter.toml.example", target)
+    slurm_template = source / "slurm.toml.example"
+    if slurm_template.is_file():
+        shutil.copy2(slurm_template, target)
+    # Pool capacities may be adjusted online; never overwrite the runtime
+    # file during a normal controller redeployment.
+    native_config = target / "slurm.toml"
+    if not native_config.is_file() and (source / "slurm.toml").is_file():
+        Pool_Load(source / "slurm.toml")
+        atomic_write(native_config, (source / "slurm.toml").read_bytes())
+        native_config.chmod(0o600)
+    for name in Pool_Load(native_config):
+        key_dir = ssh_root / name
+        key_dir.mkdir(mode=0o700, exist_ok=True)
+        key_dir.chmod(0o700)
     compute_config = source / "compute_submitter.toml"
     if compute_config.is_file():
         contents = compute_config.read_bytes()

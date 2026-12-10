@@ -73,6 +73,10 @@ class ComputeServer:
         self.socket_path = socket_path(settings, config_path)
         self.permission_client = PermissionClient(settings.get("permission_server_url", PERMISSION_SERVER_URL),
                                                   settings.get("permission_server_timeout", PERMISSION_SERVER_TIMEOUT))
+        if "permission_report_token_file" in settings:
+            token_file = Path(settings["permission_report_token_file"]).expanduser()
+            scheduler.native.Scheduler_Reporter(self.permission_client,
+                                                (config_path.parent / token_file).resolve())
         self.submitter = ComputeSubmitter(scheduler, settings)
         self.connections = set()
 
@@ -89,7 +93,8 @@ class ComputeServer:
         if "user_id" in request:
             path_component(request["user_id"])
         if action == "query_user_info":
-            requester, permission = await self.permission_client.query_user_permission(request["token"], request["user_id"])
+            requester, permission = await self.permission_client.query_user_permission(
+                request["token"], request["user_id"], request.get("pool", "local"))
             await send_message(writer, await query_user_info(self.scheduler, requester, permission, request))
             return
         if action == "query_usage":
@@ -102,11 +107,12 @@ class ComputeServer:
                 user = request.get("user_id")
             await send_message(writer, query_usage(self.scheduler, request, scope, user))
             return
-        permission = await self.permission_client.query_compute(request["token"])
+        permission = await self.permission_client.query_compute(
+            request["token"], request.get("pool", "local") if action == "query_user_status" else "local")
         if action in OWN_QUERY_ACTIONS:
             await send_message(writer, await query_compute(self.scheduler, permission, request))
             return
-        if action in NODE_ADMIN_ACTIONS | {"cancel_user_tasks", "query_service_logs"}:
+        if action in NODE_ADMIN_ACTIONS | {"cancel_user_tasks", "query_service_logs", "set_pool_capacity"}:
             if permission.role != "admin":
                 raise ValueError("permission_denied")
             if action == "cancel_user_tasks":
@@ -117,11 +123,18 @@ class ComputeServer:
                     raise ValueError("service log query unavailable")
                 response = {"type": "service_logs", **await asyncio.to_thread(
                     service.query, **{k: v for k, v in request.items() if k not in {"type", "token"}})}
+            elif action == "set_pool_capacity":
+                response = self.scheduler.native.Pool_Capacity(
+                    request["pool"], request["partition"], request["cpu_limit"],
+                    request["memory_limit_mib"], request["gpu_limit"])
             else:
+                if request.get("pool", "local") != "local":
+                    raise ValueError("institutional pools do not support private node administration")
                 service = getattr(self.scheduler, "node_admin", None)
                 if service is None:
                     raise ValueError("node administration unavailable")
-                response = await service.handle(action, {k: v for k, v in request.items() if k != "token"}, permission.user)
+                response = await service.handle(action, {k: v for k, v in request.items()
+                                                          if k not in {"token", "pool"}}, permission.user)
             await send_message(writer, response)
             return
         owner = None if action == "cancel_task" and permission.role == "admin" else permission.user

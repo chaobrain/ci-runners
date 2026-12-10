@@ -4,6 +4,26 @@
 
 示例中的 Token、用户、节点、路径、ID、资源数量及时间均为虚构示例，不代表实际集群配置。JSON 示例为便于阅读而换行，在线路上传输时应编码成单行。
 
+### 机构 Slurm 算力池（可选）
+
+配置独立的 `slurm.toml` 后，Compute 的 `workflow_context.pool` 与 CI 的 `ci_workflow_context.pool` 可指定其中一个算力池。未指定时为原私有算力池 `local`。同一个 Workflow 不跨池，机构 CI 只支持 CPU 分区；含 GPU Task 的整批机构 CI 请求被拒绝。
+
+- 机构任务沿用原有用户任务数、等待名额和最长时长检查。机构 Compute 仅在 Workflow 准入时检查余额，无预计费用或预扣；机构 CI 不检查余额。GPU、CPU 和内存的总额度来自池配置，已提交给机构 Slurm 的排队及运行 Task 都占用分区额度。
+- 机构资源由 `partition` 或 `gpu_type`/`gpu_group` 选择；未指定时按配置顺序选满足规格的分区。机构不接受私有节点钉扎、设备 Feature、constraint 或独占请求。
+- Compute/CI 的 `status`、Compute 的 `query_user_status`、`query_usage` 可以通过可选字段 `pool` 指定资源视图，缺省为 `local`；相应 CLI 支持 `--pool`。机构状态中的 `partitions` 包含 `limit`、`committed`、`remaining`（字段为 cpus、memory_mib、gpus）及 `gpu_model`、`ci`。节点是机构 Slurm 的只读观测结果，`executor_connected` 表示本次资源查询成功。机构没有私有 GPU 设备编号；实际使用未知时返回 null，统计不会伪造设备编号。
+- `query_workflow`、`query_history`、`query_user_info` 可选 `pool` 筛选；缺省保留跨池的任务和历史视图。`query_task`、`query_queue`、`attach`、`cancel_task` 仍按 Workflow/Task 标识定位，无须额外指定池。机构任务和 Workflow 结果带 `pool`；未获取可靠机构 Slurm 优先级时 `queue_position` 为 null。
+- 六项私有节点及 GPU 管理操作允许指定 `pool`，仅接受 local；不会在机构服务器上调用节点管理命令。
+
+管理员可通过 Compute Socket 在线调整机构平台分区额度：
+
+```json
+{"type":"set_pool_capacity","token":"<admin_token>","pool":"example","partition":"gpu","cpu_limit":12,"memory_limit_mib":24576,"gpu_limit":3}
+```
+
+响应为 `{"type":"pool_capacity","pool":"example","partition":"gpu","cpu_limit":12,"memory_limit_mib":24576,"gpu_limit":3}`；CLI 为 `set-pool-capacity example gpu 12 24576 3`。该操作保存到控制器的 `slurm.toml`，不修改机构 Slurm 配置，也不取消已提交任务。
+
+独立权限服务沿用 `query_compute_permission` / `query_user_permission`，可选 `pool` 字段用于返回对应的有效 `max_task_minutes` 和机构 `balance`。省略 pool 时保留旧协议。机构任务终止后由控制器使用专用上报凭据发送 `report_compute_usage`（用户、来源、池、Workflow/Task/Job ID、实际 `resources`、`elapsed_seconds`）；Compute 和 CI 都上报。权限服务负责统计及计费，本地调度器不计算费用。
+
 ## 1. 连接方式与通用约定
 
 ### 1.1 服务入口
@@ -71,23 +91,24 @@ python3 ../compute_client/compute_client.py --config "$CONFIG" history
 | --- | --- | --- | --- | --- |
 | `submit_compute` | `workflow_context`, `task_list` | `submit` | 已认证且满足计算准入；提交工作流 | `accepted: true`，随后事件流 |
 | `query_task` | `workflow_id`, `task_id` | `query` | 本人；单任务详情 | `task` |
-| `query_workflow` | `workflow_id?` | `query-workflow` | 本人；单个或全部活动 workflow | `workflows` |
+| `query_workflow` | `workflow_id?`, `pool?` | `query-workflow` | 本人；单个或全部活动 workflow | `workflows` |
 | `query_queue` | `workflow_id` | `query-queue` | 本人；任务队列信息及全局计数 | `queue` |
-| `query_user_status` | 无 | `user-status` | 本人；任务及资源使用、权限 | `user_status` |
-| `query_history` | `workflow_id?` | `history` | 本人；已结束 workflow | `history` |
-| `query_user_info` | `user_id`, `cursor?`, `limit?` | `query-user-info` | 管理员；查询指定用户详情（权限服务授权） | `user_info` |
-| `query_usage` | `start_time`, `end_time`, `scope?`, `user_id?` | `query-usage` | 个人统计；管理员可统计指定用户或全局 | `usage` |
-| `status` | 无 | `status` | 管理员；集群全局资源与活动任务快照 | `status` |
+| `query_user_status` | `pool?` | `user-status` | 本人；任务及资源使用、权限 | `user_status` |
+| `query_history` | `workflow_id?`, `pool?` | `history` | 本人；已结束 workflow | `history` |
+| `query_user_info` | `user_id`, `cursor?`, `limit?`, `pool?` | `query-user-info` | 管理员；查询指定用户详情（权限服务授权） | `user_info` |
+| `query_usage` | `start_time`, `end_time`, `scope?`, `user_id?`, `pool?` | `query-usage` | 个人统计；管理员可统计指定用户或全局 | `usage` |
+| `status` | `pool?` | `status` | 管理员；集群全局资源与活动任务快照 | `status` |
 | `cancel_task` | `workflow_id`, `task_id` | `cancel` | 本人或管理员；取消单个算例任务 | `task` |
 | `attach` | `workflow_id` | `attach` | 本人；接收后续实时终端输出 | `attached`，随后事件流 |
 | `cancel_user_tasks` | `user_id` | `cancel-user-tasks` | 管理员；批量取消指定用户任务 | `cancel_user_tasks` |
 | `query_service_logs` | `start_time?`, `end_time?`, `cursor?`, `limit?` | `query-service-logs` | 管理员；分页读取服务日志 | `service_logs` |
-| `drain_node` | `node`, `reason` | `drain-node` | 管理员；停止节点接收新任务 | `resource_state` |
-| `resume_node` | `node` | `resume-node` | 管理员；解除受管理的节点 drain | `resource_state` |
-| `drain_gpu` | `node`, `gpu_index`, `reason` | `drain-gpu` | 管理员；停止目标 GPU 的新分配 | `resource_state` |
-| `resume_gpu` | `node`, `gpu_index` | `resume-gpu` | 管理员；解除受管理的 GPU drain | `resource_state` |
-| `set_node_capacity` | `node`, `cpu_limit`, `memory_limit_mib` | `set-node-capacity` | 管理员；保存期望容量 | `node_capacity` |
-| `apply_node_capacity` | `node` | `apply-node-capacity` | 管理员；安全地应用已保存容量 | `node_capacity` |
+| `drain_node` | `node`, `reason`, `pool?` | `drain-node` | 管理员；停止私有节点接收新任务 | `resource_state` |
+| `resume_node` | `node`, `pool?` | `resume-node` | 管理员；解除受管理的节点 drain | `resource_state` |
+| `drain_gpu` | `node`, `gpu_index`, `reason`, `pool?` | `drain-gpu` | 管理员；停止目标 GPU 的新分配 | `resource_state` |
+| `resume_gpu` | `node`, `gpu_index`, `pool?` | `resume-gpu` | 管理员；解除受管理的 GPU drain | `resource_state` |
+| `set_node_capacity` | `node`, `cpu_limit`, `memory_limit_mib`, `pool?` | `set-node-capacity` | 管理员；保存私有节点期望容量 | `node_capacity` |
+| `apply_node_capacity` | `node`, `pool?` | `apply-node-capacity` | 管理员；安全地应用已保存容量 | `node_capacity` |
+| `set_pool_capacity` | `pool`, `partition`, `cpu_limit`, `memory_limit_mib`, `gpu_limit` | `set-pool-capacity` | 管理员；在线保存机构分区平台额度 | `pool_capacity` |
 
 CI socket 仅支持 `submit`、同一提交连接中的 `cancel` 和 `status`，不直接处理普通 Compute 的其他操作。
 
@@ -95,7 +116,7 @@ CI socket 仅支持 `submit`、同一提交连接中的 `cancel` 和 `status`，
 
 ### `submit_compute` — 提交普通计算任务
 
-权限：有效个人 Token、`compute_enabled=true`、允许 `local` 计算池及可用节点；整个任务批次需同时满足有效授权、任务数量限制、GPU 配额和资源准入条件；当前 GPU 配额已用尽的任务也可能先获准登记，再等待可调度额度。
+权限：有效个人 Token、`compute_enabled=true`、允许所选计算池。私有池还需可用授权节点及个人 GPU 配额；机构池只在 Workflow 准入时检查余额，资源受分区平台额度限制。整个任务批次需满足用户任务数量及时长限制，暂时无额度的任务可先获准登记再等待。
 
 Socket 请求的 JSON 头：
 
@@ -134,6 +155,7 @@ Socket 请求的 JSON 头：
 | `workflow_context.package.size` | integer | tar 文件的字节数，必须大于零。 |
 | `workflow_context.package.sha256` | string | tar 文件的实际 SHA-256，64 位小写十六进制字符串。 |
 | `workflow_context.environment.python_path` | string | 计算节点上可执行的 Python 解释器绝对路径；命令首项为 `python` 或 `python3` 时替换为该路径。 |
+| `workflow_context.pool` | string（可选） | 所选算力池，缺省 local。 |
 | `workflow_context.result_dir` | string（可选） | 控制端授权结果根目录下尚不存在的绝对路径，父目录必须已存在；省略则使用默认 workflow 结果目录。 |
 | `task_list` | array | 非空任务列表；普通算例的 Task ID 由服务端按顺序生成 `task-0`、`task-1` 等。 |
 | `task_list[].command` | string[] | 非空的程序及参数数组。 |
@@ -612,7 +634,7 @@ Slurm 队列查询失败时返回 `Slurm queue status unavailable`。
 
 ### `query_user_status` — 查询本人权限、配额、资源和活动任务统计
 
-无额外请求字段。仅显示权限允许且控制器登记的本地节点；禁用 Compute 或不允许 `local` 资源池时不查询节点，`nodes` 为空数组。
+可通过 `pool` 选择资源视图，缺省 local。仅显示权限允许的资源；禁用 Compute 或不允许所选资源池时不查询节点，`nodes` 为空数组。
 
 请求：
 
@@ -998,7 +1020,7 @@ Slurm 队列查询失败时返回 `Slurm queue status unavailable`。
 
 ### `status` — 管理员全局资源和工作流快照
 
-无额外请求字段。Compute 和 CI Socket 使用同一处理逻辑，并通过独立权限服务的 `query_status_permission` 验证管理权限；拥有 CI Socket 并不表示拥有管理员权限。
+可通过 `pool` 选择资源池，缺省 local。Compute 和 CI Socket 使用同一处理逻辑，并通过独立权限服务的 `query_status_permission` 验证管理权限；拥有 CI Socket 并不表示拥有管理员权限。
 
 请求：
 

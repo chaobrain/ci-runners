@@ -4,6 +4,9 @@
 default_waiting_limit = 2
 permission_server_url = "http://127.0.0.1:8765/compute/permission"
 permission_server_timeout = 5
+# Required when reporting usage from an institutional pool. Keep the
+# submitter credential in a private file, separate from user Token files.
+# permission_report_token_file = "/path/to/usage-report-token"
 
 [users]
 # Optional, non-credential overrides keyed by the authenticated user name.

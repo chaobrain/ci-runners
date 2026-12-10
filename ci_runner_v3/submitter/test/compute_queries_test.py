@@ -11,6 +11,8 @@ from unittest.mock import AsyncMock, Mock
 from compute.server import ComputeServer
 from permission_test_support import PermissionFixture, compute_policy
 from scheduler import Scheduler, SlurmJob, WorkflowContext
+from slurm_config import Pool_Load
+from slurm_config_test import POOL_FIXTURE
 from ci_server_test import MemoryWriter, StatusSlurm, config, status_node
 
 
@@ -330,6 +332,96 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mapping[ci.workflow_id]["source"], "ci")
         self.assertEqual(mapping[ci.workflow_id]["user"], "ci")
         self.assertEqual(self.permission.requests[0]["type"], "query_status_permission")
+
+    def _pool_enable(self):
+        path = self.root / "slurm.toml"
+        path.write_text(POOL_FIXTURE)
+        settings = replace(self.settings, native_pools=Pool_Load(path), native_config_path=path)
+        self.scheduler = Scheduler(settings, self.slurm)
+        reporter_token = self.root / "reporter"
+        reporter_token.write_text("fixture-reporter-token\n")
+        with self.config_path.open("a") as stream:
+            stream.write(f'permission_report_token_file={json.dumps(str(reporter_token))}\n')
+        self.submitter = ComputeServer(self.scheduler, self.config_path)
+        self.permission.policies["alice-token"]["allowed_pools"] = ["local", "example"]
+        self.permission.policies["alice-token"]["pool_policies"] = {
+            "example": {"balance": 1.5, "max_task_minutes": 60}}
+        self.scheduler.native.Scheduler_RPC = AsyncMock(return_value={
+            "type": "resources", "nodes": [{"node": "institution-node", "partition": "gpu_a", "state": "MIXED",
+                                          "cpus": 48, "memory_mib": 131072, "gres": "gpu:tesla:6"}]
+        })
+
+    def _pool_register(self, user):
+        tasks = [{"command": ["true"], "resources": {"cpus": 2, "gpus": 1, "memory": "2G", "minutes": 20,
+                                                    "partition": "gpu_a", "gpu_type": "H100"}}]
+        workflow = self.scheduler.register_workflow(source="compute", submitter=user,
+                                                      context=WorkflowContext(f"native-{user}", "", pool="example"),
+                                                      tasks=tasks, adapter=Mock(), waiting_limit=10, task_limit=10)
+        task = workflow.tasks[0]
+        record = self.scheduler.native._new_record(workflow, task)
+        return workflow, record
+
+    async def test_native_pool_query_routes_by_workflow_and_hides_other_jobs(self):
+        self._pool_enable()
+        local = self.register()
+        self.add_job(local, 0, 101)
+        native, first = self._pool_register("alice")
+        other, second = self._pool_register("bob")
+        self.scheduler.native._update(first, reserved=True, job_id=101, state="QUEUED")
+        self.scheduler.native._update(second, reserved=True, job_id=102, state="RUNNING")
+        self.slurm.calls.clear()
+        task = await self.request("query_task", workflow_id=native.workflow_id, task_id="task-0")
+        self.assertEqual((task["pool"], task["job_id"], task["state"]), ("example", 101, "QUEUED"))
+        self.assertIsNone(task["queue_position"])  # actual institution priorities are not available
+        queue = await self.request("query_queue", workflow_id=native.workflow_id)
+        self.assertEqual((queue["pool"], queue["pending_count"], queue["running_count"]), ("example", 1, 1))
+        self.assertNotIn(other.workflow_id, json.dumps(queue))
+        status = await self.request("query_user_status", pool="example")
+        self.assertEqual(status["balance"], 1.5)
+        self.assertEqual(status["max_task_minutes"], 60)
+        self.assertEqual(status["partitions"]["gpu_a"]["remaining"]["gpus"], 1)
+        self.assertIsNone(status["gpu_used"])
+        self.assertNotIn(other.workflow_id, json.dumps(status))
+        self.assertEqual(self.slurm.calls, [])
+        public = await self.request("status", "admin-token", pool="example")
+        self.assertTrue(public["success"])
+        self.assertEqual(public["snapshot"]["version"], 1)
+        self.assertEqual({row["workflow_id"] for row in public["snapshot"]["workflows"]},
+                         {native.workflow_id, other.workflow_id})
+        private = await self.request("status", "admin-token")
+        self.assertEqual({row["workflow_id"] for row in private["snapshot"]["workflows"]}, {local.workflow_id})
+        self.assertEqual((await self.request("query_task", workflow_id=local.workflow_id, task_id="task-0"))["queue_position"], 2)
+        rows = await self.request("query_workflow", pool="example")
+        self.assertEqual([row["workflow_id"] for row in rows["workflows"]], [native.workflow_id])
+
+    async def test_native_capacity_is_admin_only_and_not_node_administration(self):
+        self._pool_enable()
+        fields = dict(pool="example", partition="gpu_a", cpu_limit=10, memory_limit_mib=20480, gpu_limit=2)
+        with self.assertRaisesRegex(ValueError, "permission_denied"):
+            await self.request("set_pool_capacity", **fields)
+        self.assertEqual(self.scheduler.config.native_pools["example"].partitions["gpu_a"].gpus, 3)
+        response = await self.request("set_pool_capacity", "admin-token", **fields)
+        self.assertEqual(response["gpu_limit"], 2)
+        self.assertEqual(Pool_Load(self.root / "slurm.toml")["example"].partitions["gpu_a"].gpus, 2)
+        with self.assertRaisesRegex(ValueError, "private node administration"):
+            await self.request("drain_node", "admin-token", pool="example", node="institution-node", reason="fixture")
+        self.assertEqual(self.slurm.calls, [])
+
+    async def test_native_usage_uses_real_counts_without_private_indices(self):
+        self._pool_enable()
+        fields = {"workflow_id": "fixture", "task_id": "task-0", "job_id": 200, "source": "compute",
+                  "user": "alice", "node": "institution-node", "started_at": "2026-01-01T00:00:00Z",
+                  "ended_at": "2026-01-01T01:00:00Z", "start_confirmed": True, "end_confirmed": True}
+        native = dict(fields, pool="example", cpus=4, gpu_model_counts={"H100": 2}, elapsed_seconds=3600)
+        local = dict(fields, workflow_id="private", cpu_ids=[0, 1], gpu_ids=[], gpu_models={})
+        self.scheduler.usage_records = Mock(return_value=[native, local])
+        window = {"start_time": "2026-01-01T00:00:00Z", "end_time": "2026-01-01T01:00:00Z"}
+        result = await self.request("query_usage", pool="example", **window)
+        actual = result["sources"]["compute"]["confirmed"]
+        self.assertEqual((actual["cpu_hours"], actual["gpu_hours"]), (4, 2))
+        self.assertEqual(actual["by_gpu_device"], [])
+        self.assertEqual(actual["by_gpu_model"][0]["model"], "H100")
+        self.assertEqual((await self.request("query_usage", **window))["sources"]["compute"]["confirmed"]["cpu_hours"], 2)
 
 
 if __name__ == "__main__":

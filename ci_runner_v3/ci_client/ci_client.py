@@ -27,12 +27,15 @@ def connect_ci_server(config: ControllerPaths) -> socket.socket:
     return connection
 
 
-def query_ci_resource_status(config: ControllerPaths) -> dict:
+def query_ci_resource_status(config: ControllerPaths, pool="local") -> dict:
     """Request the fixed snapshot through the existing local service socket."""
     token = read_token()
     with connect_ci_server(config) as connection:
         connection.settimeout(60)
-        connection.sendall(encode_message({"type": "status", "token": token}))
+        request = {"type": "status", "token": token}
+        if pool != "local":
+            request["pool"] = path_component(pool)
+        connection.sendall(encode_message(request))
         with connection.makefile("rb") as stream:
             line = stream.readline(JSON_LINE_LIMIT + 1)
     if not line or len(line) > JSON_LINE_LIMIT:
@@ -149,7 +152,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("submitter.toml"))
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("status", help="read the administrator-only resource snapshot (requires personal Token file)")
+    status = commands.add_parser("status", help="read the administrator-only resource snapshot (requires personal Token file)")
+    status.add_argument("--pool", default="local")
     submit = commands.add_parser("submit")
     submit.add_argument("--output-format", choices=("jsonl", "actions"), default="jsonl")
     args = parser.parse_args()
@@ -158,7 +162,7 @@ def main() -> int:
             settings = tomllib.load(stream)
         paths = ControllerPaths(Path(settings["core_root"]).expanduser().resolve())
         if args.command == "status":
-            print(json.dumps(query_ci_resource_status(paths), ensure_ascii=False))
+            print(json.dumps(query_ci_resource_status(paths, args.pool), ensure_ascii=False))
             return 0
         request = json.load(sys.stdin)
         return submit_ci_task_list(paths, request["ci_task_list"], request["ci_workflow_context"], args.output_format)

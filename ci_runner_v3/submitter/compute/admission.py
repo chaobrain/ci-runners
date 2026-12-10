@@ -13,6 +13,7 @@ from scheduler import (
     path_component, slurm_resource_args,
 )
 from permission_client import ComputePermission, PermissionClient
+from slurm_config import Pool_ConstrainTasks
 from submission_protocol import validate_submit_context, validate_submit_request, validate_submit_tasks
 
 
@@ -80,28 +81,42 @@ class ComputeAdmission:
 
     async def check(self, request: dict, permissions: PermissionClient) -> ComputePlan:
         validate_submit_request(request)
-        # Serialize authorization with policy publication so a slower, older
-        # response cannot replace newer shared admission constraints.
-        async with self._policy_lock:
-            permission = await permissions.query_compute(request["token"])
-            self.scheduler.update_gpu_policy(permission.user, permission.gpu_limit, permission.gpu_model_limits)
-        if not permission.compute_enabled or "local" not in permission.allowed_pools or not permission.allowed_nodes:
-            raise ValueError("compute permission denied")
-        user = self.users.get(permission.user, ComputeUser(permission.user, self.default_waiting_limit, (), None))
         context = request["workflow_context"]
         validate_submit_context(context)
+        pool = context.get("pool", "local")
+        if pool == "local":
+            # Serialize authorization with policy publication so a slower, older
+            # response cannot replace newer shared admission constraints.
+            async with self._policy_lock:
+                permission = await permissions.query_compute(request["token"])
+                self.scheduler.update_gpu_policy(permission.user, permission.gpu_limit, permission.gpu_model_limits)
+        else:
+            permission = await permissions.query_compute(request["token"], pool)
+        if (not permission.compute_enabled or pool not in permission.allowed_pools
+                or pool == "local" and not permission.allowed_nodes):
+            raise ValueError("compute permission denied")
+        if pool != "local" and (permission.balance is None or permission.balance <= 0):
+            raise ValueError("institutional pool balance must be positive")
+        user = self.users.get(permission.user, ComputeUser(permission.user, self.default_waiting_limit, (), None))
         result_dir = allowed_result_dir(context["result_dir"], user) if "result_dir" in context else None
-        tasks = validate_compute_tasks(request["task_list"], self.scheduler, user)
-        validate_task_minutes(tasks, permission)
-        try:
-            snapshot = await collect_resource_status(self.scheduler.slurm, admission=True)
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
-            # Submission admission consults a global snapshot internally.
-            # Ordinary users must not receive its private node diagnostics.
-            raise ValueError("Slurm resource status unavailable") from None
-        tasks = constrain_tasks(tasks, self.scheduler.config, permission, snapshot)
+        if pool == "local":
+            tasks = validate_compute_tasks(request["task_list"], self.scheduler, user)
+            validate_task_minutes(tasks, permission)
+            try:
+                snapshot = await collect_resource_status(self.scheduler.slurm, admission=True)
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                # Ordinary users must not receive private operator diagnostics.
+                raise ValueError("Slurm resource status unavailable") from None
+            tasks = constrain_tasks(tasks, self.scheduler.config, permission, snapshot)
+        else:
+            if pool not in self.scheduler.config.native_pools:
+                raise ValueError("institutional pool unavailable")
+            tasks = request["task_list"]
+            validate_submit_tasks(tasks)
+            validate_task_minutes(tasks, permission)
+            tasks = Pool_ConstrainTasks(self.scheduler.config.native_pools[pool], tasks, "compute")
         prefix = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-compute")
-        workflow_context = WorkflowContext(prefix, "", python_path=context["environment"]["python_path"])
+        workflow_context = WorkflowContext(prefix, "", python_path=context["environment"]["python_path"], pool=pool)
         return ComputePlan(workflow_context, tasks, user, permission.task_limit, result_dir, context["package"])
 
 

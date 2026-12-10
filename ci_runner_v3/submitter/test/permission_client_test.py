@@ -6,7 +6,7 @@ import threading
 import time
 import unittest
 
-from permission_client import PermissionClient
+from permission_client import PermissionClient, read_local_compute_config
 
 
 def response(**changes):
@@ -124,6 +124,49 @@ class PermissionClientTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "permission_denied"):
             await self.client.query_user_permission("user-token", "fixture-user")
 
+    async def test_pool_permission_balance_signed_and_required(self):
+        for value in (-25.5, 0, 100):
+            self.reply = response(allowed_pools=["local", "institution"], balance=value, max_task_minutes=120)
+            permission = await self.client.query_compute("test-token", "institution")
+            self.assertEqual(permission.balance, value)
+            self.assertEqual(permission.max_task_minutes, 120)
+        self.assertEqual(self.requests[0][2], {
+            "type": "query_compute_permission", "token": "test-token", "pool": "institution",
+        })
+        for reply in (response(), response(balance=True), response(balance=None),
+                      response(balance="25"), response(balance=float("inf"))):
+            self.reply = reply
+            with self.assertRaises(ValueError):
+                await self.client.query_compute("test-token", "institution")
+        self.reply = response()
+        self.assertIsNone((await self.client.query_compute("test-token")).balance)
+
+    async def test_reverse_pool_lookup(self):
+        self.reply = {"accepted": True, "requester": "admin-user",
+                      "permission": {k: v for k, v in response(balance=-1, max_task_minutes=120).items()
+                                     if k != "authenticated"}}
+        _, permission = await self.client.query_user_permission("admin-token", "fixture-user", "institution")
+        self.assertEqual(permission.balance, -1)
+        self.assertEqual(self.requests[0][2]["pool"], "institution")
+
+    async def test_usage_report_contract(self):
+        record = {
+            "user": "fixture-user", "source": "compute", "pool": "institution",
+            "workflow_id": "workflow-001", "task_id": "task-0", "job_id": 99,
+            "resources": {"cpus": 4, "memory_mib": 8192, "gpus": {"H100": 1}},
+            "elapsed_seconds": 123,
+        }
+        self.reply = {"accepted": True}
+        await self.client.report_usage("reporter-token", record)
+        self.assertEqual(self.requests[0][2], {"type": "report_compute_usage", "token": "reporter-token", **record})
+        for reply in ({"accepted": False, "error": "permission_denied"}, {"accepted": 1}, {"accepted": True, "extra": 1}):
+            self.reply = reply
+            with self.assertRaises(ValueError):
+                await self.client.report_usage("reporter-token", record)
+        with self.assertRaisesRegex(ValueError, "invalid usage report"):
+            await self.client.report_usage("reporter-token", {**record, "token": "user-token"})
+        self.assertEqual(len(self.requests), 4)
+
     async def test_http_errors_redirect_and_timeout_fail_closed(self):
         self.status = 503
         with self.assertRaisesRegex(ValueError, "permission service unavailable"):
@@ -150,6 +193,12 @@ class PermissionClientTests(unittest.IsolatedAsyncioTestCase):
         for timeout in (0, -1, True, float("inf")):
             with self.assertRaises(ValueError):
                 PermissionClient(timeout=timeout)
+        self.assertEqual(read_local_compute_config(b'permission_report_token_file="/path/to/token"'),
+                         {"permission_report_token_file": "/path/to/token"})
+        for contents in (b'permission_report_token_file=123', b'permission_report_token_file=""',
+                         b'permission_report_token="secret"'):
+            with self.assertRaises(ValueError):
+                read_local_compute_config(contents)
 
 
 if __name__ == "__main__":

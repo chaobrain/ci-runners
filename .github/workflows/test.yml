@@ -48,7 +48,10 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Executor and job worker unit tests
-        working-directory: ci_runner_v3/executor
+        working-directory: ci_runner_v3/executor/local
+        run: python -m unittest discover -s test -p '*_test.py' -v
+      - name: Native Slurm executor example unit tests
+        working-directory: ci_runner_v3/executor/slurm
         run: python -m unittest discover -s test -p '*_test.py' -v
 
   unit:

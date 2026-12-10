@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 
 from scheduler import ControllerConfig, WorkflowContext, device_feature, slurm_resource_args
+from slurm_config import Pool_ConstrainTasks
 from submission_protocol import path_component
 
 from .report import relative_path, under
@@ -87,6 +88,7 @@ def validate_ci_reporting(tasks, context, checkout: Path):
 def admit_ci_tasks(config: ControllerConfig, ci_task_list: list[dict], ci_workflow_context: dict) -> CIPlan:
     if not isinstance(ci_task_list, list) or not ci_task_list:
         raise ValueError("CI task list is empty")
+    pool = path_component(ci_workflow_context.get("pool", "local"))
     task_ids = []
     for task in ci_task_list:
         task_ids.append(path_component(task["task_id"]))
@@ -94,13 +96,20 @@ def admit_ci_tasks(config: ControllerConfig, ci_task_list: list[dict], ci_workfl
             raise ValueError("CI task command is empty")
         if not all(isinstance(arg, str) for arg in task["command"]) or not task["command"][0]:
             raise ValueError("CI task command must contain a program and string arguments")
-        slurm_resource_args(config, task["resources"])
+        if pool == "local":
+            slurm_resource_args(config, task["resources"])
     exclusive = any(task["resources"].get("exclusive") is True for task in ci_task_list)
     if exclusive and len(ci_task_list) != 1:
         raise ValueError("exclusive workflow must contain exactly one task")
     if len(set(task_ids)) != len(task_ids):
         raise ValueError("CI task IDs must be distinct")
     device_filter = ci_device_filter_features(ci_workflow_context)
+    if pool != "local":
+        if pool not in config.native_pools:
+            raise ValueError("institutional pool unavailable")
+        if device_filter:
+            raise ValueError("institutional CI does not support private device filters")
+        ci_task_list = Pool_ConstrainTasks(config.native_pools[pool], ci_task_list, "ci")
     checkout = Path(ci_workflow_context["ci_checkout_dir"]).resolve(strict=True)
     if not checkout.is_dir():
         raise ValueError("CI checkout is not a directory")
@@ -111,7 +120,7 @@ def admit_ci_tasks(config: ControllerConfig, ci_task_list: list[dict], ci_workfl
          else "results/pytest-events.jsonl"}
         for task in ci_task_list
     ]
-    context = WorkflowContext(ci_workflow_id_prefix(ci_workflow_context), repository_name, device_filter)
+    context = WorkflowContext(ci_workflow_id_prefix(ci_workflow_context), repository_name, device_filter, pool=pool)
     steps = ci_workflow_context.get("workflow_report_steps", [])
     if not isinstance(steps, list):
         raise ValueError("workflow_report_steps must be a list")

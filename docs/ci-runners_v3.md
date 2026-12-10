@@ -25,6 +25,12 @@ GitHub CI → CI Runner → submit_slurm.py → 提交器 → Slurm External
 
 Slurm 控制服务运行在提交器设备上，计算设备以 `State=EXTERNAL` 加入集群，无需运行 slurmd。所有跨设备 SSH 连接均由提交器主动发起，私钥只保存在提交器，执行器端只需授权公钥。
 
+### 机构原生 Slurm 算力池
+
+上述 External Slurm 路径保持不变。可在独立的 `slurm.toml` 中配置机构算力池。Compute 的 `workflow_context.pool` 或 CI 的 `ci_workflow_context.pool` 选择一个池，缺省仍为 `local`。机构执行器位于 `ci_runner_v3/executor/slurm/`，按机构用户账号部署。它在机构共享文件系统准备工作目录，以普通 `sbatch` 提交任务，并查询终态、回传日志和打包结果。中心对机构任务独立入队和维护分区 CPU、内存及 GPU 总额度，已提交的排队、运行任务均占用额度。
+
+机构 Compute 在 Workflow 准入时检查一次正余额，CI 仅允许 CPU 且不查询余额。两个来源的机构任务均在 Slurm 终态后上报真实资源及耗时；控制器不估算或扣减费用。权限和管理协议见 [协议说明](../ci_runner_v3/protocol/README.md)，安装参数见 [部署说明](../deployment/README.md)。
+
 ## 2. CI 提交与调度
 
 ### 3.1 通用报告接口（向后兼容）

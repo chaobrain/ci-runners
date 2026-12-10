@@ -31,9 +31,10 @@ try:
     from service_logs import ServiceLogStore
 except ModuleNotFoundError:
     # Source checkout: canonical shared module lives with Executor.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "executor"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "executor/local"))
     from service_logs import ServiceLogStore
 from submission_protocol import ControllerPaths, JSON_LINE_LIMIT, encode_message, path_component, read_message, send_message
+from slurm_config import Pool_Config, Pool_Load
 
 ACTIVE_SLURM_STATES = {"PENDING", "CONFIGURING", "RUNNING"}
 GENERAL_FEATURE = "ci_general"
@@ -72,6 +73,8 @@ class ControllerConfig(ControllerPaths):
     service_log_interval: float = 15.0
     service_log_retention_days: int = 30
     service_log_max_records: int = 100000
+    native_pools: dict[str, Pool_Config] = field(default_factory=dict)
+    native_config_path: Path | None = None
 
     @property
     def repository_source_root(self) -> Path:
@@ -111,6 +114,10 @@ def load_controller_config(config_path: Path) -> ControllerConfig:
     names = frozenset(path_component(name) for name in settings["executor_names"])
     if not names:
         raise ValueError("executor_names is empty")
+    native_config_path = config_path.with_name("slurm.toml")
+    native_pools = Pool_Load(native_config_path)
+    if names & native_pools.keys():
+        raise ValueError("institutional pool names must not collide with local executor names")
     return ControllerConfig(
         core_root=Path(settings["core_root"]).expanduser().resolve(),
         slurm_bin_dir=Path(settings["slurm_bin_dir"]).expanduser().resolve(),
@@ -126,6 +133,8 @@ def load_controller_config(config_path: Path) -> ControllerConfig:
         service_log_interval=float(service_log_interval),
         service_log_retention_days=service_log_retention_days,
         service_log_max_records=service_log_max_records,
+        native_pools=native_pools,
+        native_config_path=native_config_path if native_config_path.is_file() else None,
     )
 
 
@@ -875,6 +884,7 @@ class WorkflowContext:
     repository_name: str
     device_filter: frozenset[str] = frozenset()
     python_path: str | None = None
+    pool: str = "local"
 
 
 @dataclass
@@ -992,8 +1002,10 @@ class Scheduler:
                 # Old final records are queryable history, but they did not
                 # guarantee that the Slurm reservation was actually released.
                 for row in record["task_list"]:
-                    if row["task_id"] in record["legacy_unverified_task_ids"]:
+                    if record.get("pool", "local") == "local" and row["task_id"] in record["legacy_unverified_task_ids"]:
                         self.legacy_unverified_tasks[(workflow_id, row["task_id"])] = (record["user"], row)
+        from native_scheduler import Native_Scheduler
+        self.native = Native_Scheduler(self)
 
     def update_gpu_policy(self, user: str, gpu_limit: int, gpu_model_limits: dict[str, int]) -> None:
         """Publish the newest authenticated numeric policy; no credential is persisted."""
@@ -1020,7 +1032,7 @@ class Scheduler:
             return not (requested.get("gpus") == 0 and not requested.get("exclusive"))
 
         for wid, record in self.recovered_workflows.items():
-            if record["user"] == user and any(
+            if record.get("pool", "local") == "local" and record["user"] == user and any(
                 row["task_id"] in record["unreleased_task_ids"] and unknown(wid, row, record.get("ledger_version") == 1)
                 for row in record["task_list"]
             ):
@@ -1275,8 +1287,19 @@ class Scheduler:
                     row["result_dir"] = None
             else:
                 row["result_dir"] = None
+        pool = registration.get("pool", "local")
+        if pool != "local":
+            for row in rows.values():
+                row["pool"] = pool
+                fact = self.allocation_ledger.allocations.get(task_key(workflow_id, row["task_id"]), {})
+                if fact.get("cpus") is not None and isinstance(fact.get("gpu_model_counts"), dict):
+                    row["allocation"] = {"cpus": fact["cpus"], "gpus": sum(fact["gpu_model_counts"].values()),
+                                         "memory_mib": fact.get("memory_mib")}
+                    row["elapsed_seconds"] = fact.get("elapsed_seconds")
+                    row["node"] = fact.get("node")
         return {
             "workflow_id": workflow_id, "user": owner, "source": "compute",
+            "pool": pool,
             "ledger_version": registration.get("ledger_version"),
             "report_dir": str(report_dir), "finished_at": final.get("finished_at") if final else None,
             "success": final["success"] if final else None, "finished": final is not None,
@@ -1293,6 +1316,10 @@ class Scheduler:
         gpu_model_limits: dict[str, int] | None = None,
     ) -> Workflow:
         """Reserve the ID and persist the complete admitted batch before publishing it."""
+        if context.pool != "local" and context.pool not in self.config.native_pools:
+            raise ValueError("unknown institutional pool")
+        if context.pool != "local" and (self.native.permission_client is None or self.native.report_token_file is None):
+            raise ValueError("institutional usage reporter is not configured")
         if source == "compute":
             if gpu_limit is not None:
                 self.update_gpu_policy(submitter, gpu_limit, gpu_model_limits or {})
@@ -1305,8 +1332,9 @@ class Scheduler:
             # Every new ordinary Task enforces its requested walltime at
             # the actual Slurm allocation start; recovered old records are
             # never redispatched. CI keeps its original timing contract.
-            tasks = [dict(task, resources={**task["resources"], "_compute_deadline": True})
-                     for task in tasks]
+            if context.pool == "local":
+                tasks = [dict(task, resources={**task["resources"], "_compute_deadline": True})
+                         for task in tasks]
         prefix = path_component(context.id_prefix)
         result_root = self.config.workflow_result_root
         result_root.mkdir(parents=True, exist_ok=True)
@@ -1334,12 +1362,16 @@ class Scheduler:
         custom_created = False
         try:
             registration = {"source": source, "submitter": submitter, "task_ids": [t["task_id"] for t in tasks]}
+            if context.pool != "local":
+                registration["pool"] = context.pool
+                registration["task_resources"] = {task["task_id"]: task["resources"] for task in tasks}
             if source == "compute" and submitter in self.allocation_ledger.policies:
                 registration["ledger_version"] = 1
-                registration["task_resources"] = {
-                    task["task_id"]: {key: task["resources"][key] for key in ("cpus", "memory", "gpus", "minutes", "exclusive")
-                                      if key in task["resources"]}
-                    for task in tasks}
+                if context.pool == "local":
+                    registration["task_resources"] = {
+                        task["task_id"]: {key: task["resources"][key] for key in ("cpus", "memory", "gpus", "minutes", "exclusive")
+                                          if key in task["resources"]}
+                        for task in tasks}
             if result_dir is not None:
                 result_dir.mkdir(mode=0o700)
                 custom_created = True
@@ -1371,7 +1403,10 @@ class Scheduler:
         if workflow.cancelled or workflow.workflow_phase not in {"REGISTERED", "UPLOADING"}:
             return False
         workflow.workflow_phase = "QUEUED"
-        self.pending_workflow_queue.append(workflow.workflow_id)
+        if workflow.context.pool == "local":
+            self.pending_workflow_queue.append(workflow.workflow_id)
+        else:
+            self.native.Scheduler_Enqueue(workflow)
         return True
 
     def release_waiting_slot(self, workflow: Workflow, task_id: str) -> None:
@@ -1456,6 +1491,13 @@ class Scheduler:
 
     def compute_task_status(self, workflow, task_id):
         record = workflow.compute_tasks[task_id]
+        if workflow.context.pool != "local":
+            native = self.native.Scheduler_Record(workflow.workflow_id, task_id)
+            if native is not None:
+                waiting = self.waiting_by_submitter.get(workflow.submitter, ())
+                return {**self.native.Task_Snapshot(native), "workflow_id": workflow.workflow_id,
+                        "wait_reason": record.wait_reason, "waiting": (workflow.workflow_id, task_id) in waiting,
+                        "submitter_waiting": len(waiting)}
         if record.job_id is None:
             state = record.state
             if state not in {"FAILED", "CANCELLED"}:
@@ -1483,11 +1525,16 @@ class Scheduler:
                 status["result_dir"] = None
         waiting = self.waiting_by_submitter.get(workflow.submitter, ())
         reservation = self.allocation_ledger.reservations.get(task_key(workflow.workflow_id, task_id), {})
+        if workflow.context.pool != "local":
+            status["pool"] = workflow.context.pool
         return {**status, "workflow_id": workflow.workflow_id,
                 "wait_reason": record.wait_reason, "gpu_committed": dict(reservation.get("models", {})),
                 "waiting": (workflow.workflow_id, task_id) in waiting, "submitter_waiting": len(waiting)}
 
     async def cancel_compute_task(self, workflow, task_id):
+        if workflow.context.pool != "local":
+            await self.native.Task_Cancel(workflow, task_id)
+            return self.compute_task_status(workflow, task_id)
         record = workflow.compute_tasks[task_id]
         job = self.slurm_jobs_by_id.get(record.job_id)
         if record.cancel_requested or record.state in {"FAILED", "CANCELLED"} or (job and job.conclusion):
@@ -2611,6 +2658,8 @@ class Scheduler:
         })
 
     async def console_boundaries(self, workflow):
+        if workflow.context.pool != "local":
+            return await self.native.Console_Boundaries(workflow)
         ends = {}
         nodes = {}
         for job_id in workflow.slurm_job_ids:
@@ -3112,6 +3161,9 @@ class Scheduler:
             await self.log_job(workflow, job, f"{job.task['task_id']}: cancelled before dispatch")
 
     async def cancel_workflow(self, workflow: Workflow, reason: str, *, kind="infrastructure") -> None:
+        if workflow.context.pool != "local":
+            await self.native.Workflow_Cancel(workflow, reason, kind)
+            return
         if workflow.workflow_phase == "FINISHED":
             return
         if not workflow.cancelled:
@@ -3146,6 +3198,9 @@ class Scheduler:
         await self.request_workflow_reports(workflow)
 
     async def request_workflow_reports(self, workflow: Workflow) -> None:
+        if workflow.context.pool != "local":
+            await self.native.Workflow_Finalize(workflow)
+            return
         if workflow.workflow_phase in {"COLLECTING_REPORTS", "FINISHED"}:
             self.maybe_finalize_workflow(workflow)
             return
@@ -3215,6 +3270,8 @@ class Scheduler:
             self.start_background(self.finalize_workflow(workflow))
 
     def job_index(self, workflow: Workflow) -> list[dict]:
+        if workflow.context.pool != "local":
+            return self.native.Workflow_Index(workflow)
         index = []
         for job_id in workflow.slurm_job_ids:
             job = self.slurm_jobs_by_id[job_id]
@@ -3241,16 +3298,24 @@ class Scheduler:
                 workflow.add_error("report", f"cannot aggregate console logs: {exc}")
             await self.cleanup_source(workflow)
         finally:
-            await self.release_device_filter(workflow)
-        success = (
-            not workflow.cancelled and not workflow.errors
-            and len(workflow.slurm_job_ids) == len(workflow.tasks)
-            and all(self.slurm_jobs_by_id[job_id].execution_exit_code == 0 for job_id in workflow.slurm_job_ids)
-            and (workflow.source != "compute"
-                 or all(self.slurm_jobs_by_id[job_id].conclusion == "PASSED" for job_id in workflow.slurm_job_ids))
-        )
+            if workflow.context.pool == "local":
+                await self.release_device_filter(workflow)
+        if workflow.context.pool != "local":
+            success = (not workflow.cancelled and not workflow.errors
+                       and len(index) == len(workflow.tasks)
+                       and all(row.get("state") == "PASSED" and row.get("exit_code") == 0 for row in index))
+        else:
+            success = (
+                not workflow.cancelled and not workflow.errors
+                and len(workflow.slurm_job_ids) == len(workflow.tasks)
+                and all(self.slurm_jobs_by_id[job_id].execution_exit_code == 0 for job_id in workflow.slurm_job_ids)
+                and (workflow.source != "compute"
+                     or all(self.slurm_jobs_by_id[job_id].conclusion == "PASSED" for job_id in workflow.slurm_job_ids))
+            )
         if not workflow.journal_failed:
-            submitted = {self.slurm_jobs_by_id[job_id].task["task_id"] for job_id in workflow.slurm_job_ids}
+            submitted = ({row["task_id"] for row in index if row.get("job_id") is not None}
+                         if workflow.context.pool != "local" else
+                         {self.slurm_jobs_by_id[job_id].task["task_id"] for job_id in workflow.slurm_job_ids})
             try:
                 details = {"finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds")} if workflow.source == "compute" else {}
                 self.append_event(workflow, "finished", success=success, cancelled=workflow.cancelled,
@@ -3293,15 +3358,23 @@ class Scheduler:
             if workflow.workflow_phase == "FINISHED" or now - workflow.last_heartbeat < 60:
                 continue
             workflow.last_heartbeat = now
-            jobs = [self.slurm_jobs_by_id[job_id] for job_id in workflow.slurm_job_ids]
-            finished = sum(job.finished for job in jobs)
+            if workflow.context.pool != "local":
+                jobs = self.native.Workflow_Records(workflow)
+                finished = sum(job["terminal"] for job in jobs)
+                submitted = sum(job["job_id"] is not None for job in jobs)
+            else:
+                jobs = [self.slurm_jobs_by_id[job_id] for job_id in workflow.slurm_job_ids]
+                finished = sum(job.finished for job in jobs)
+                submitted = len(jobs)
             await self.log(workflow, f"{workflow.workflow_phase}: {finished}/{len(workflow.tasks)} jobs finished",
                            event="workflow_status", phase=workflow.workflow_phase,
-                           job_count=len(workflow.tasks), submitted=len(jobs), finished=finished)
+                           job_count=len(workflow.tasks), submitted=submitted, finished=finished)
 
     def remove_expired_workflow_results(self) -> None:
         cutoff = time.time() - 10 * 24 * 3600
         retained = set(self.recovered_workflows) | {workflow_id for workflow_id, _ in self.legacy_unverified_tasks.copy()}
+        retained.update(row["workflow_id"] for row in self.native.records.values()
+                        if row["reserved"] or row.get("report_state") == "FAILED")
         for path in self.config.workflow_result_root.iterdir():
             if (
                 not re.match(r"^\d{8}-\d{6}-", path.name)
@@ -3354,7 +3427,7 @@ class Scheduler:
         config.workflow_result_root.mkdir(parents=True, exist_ok=True)
         config.ssh_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         config.ssh_root.chmod(0o700)
-        for executor_name in config.executor_names:
+        for executor_name in config.executor_names | config.native_pools.keys():
             key_dir = config.ssh_root / executor_name
             key_dir.mkdir(mode=0o700, exist_ok=True)
             key_dir.chmod(0o700)
@@ -3370,6 +3443,8 @@ class Scheduler:
         next_cleanup = 0.0
         next_device_restore = 0.0
         self.start_executor_channels()
+        if self.config.native_pools:
+            self.start_background(self.native.Scheduler_Run())
         self.log_service("info", "scheduler started")
         self.start_background(self.monitor_service_logs())
         if any(self.gpu_indices.values()):

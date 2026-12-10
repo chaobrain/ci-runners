@@ -18,23 +18,24 @@ OWN_QUERY_ACTIONS = frozenset({"query_task", "query_workflow", "query_queue",
                                "query_user_status", "query_history"})
 CONTROL_FIELDS = {
     "query_task": ({"workflow_id", "task_id"}, set()),
-    "query_workflow": (set(), {"workflow_id"}),
+    "query_workflow": (set(), {"workflow_id", "pool"}),
     "query_queue": ({"workflow_id"}, set()),
-    "query_user_status": (set(), set()),
-    "query_history": (set(), {"workflow_id"}),
+    "query_user_status": (set(), {"pool"}),
+    "query_history": (set(), {"workflow_id", "pool"}),
     "cancel_task": ({"workflow_id", "task_id"}, set()),
     "attach": ({"workflow_id"}, set()),
-    "status": (set(), set()),
-    "drain_node": ({"node", "reason"}, set()),
-    "resume_node": ({"node"}, set()),
-    "drain_gpu": ({"node", "gpu_index", "reason"}, set()),
-    "resume_gpu": ({"node", "gpu_index"}, set()),
-    "set_node_capacity": ({"node", "cpu_limit", "memory_limit_mib"}, set()),
-    "apply_node_capacity": ({"node"}, set()),
+    "status": (set(), {"pool"}),
+    "drain_node": ({"node", "reason"}, {"pool"}),
+    "resume_node": ({"node"}, {"pool"}),
+    "drain_gpu": ({"node", "gpu_index", "reason"}, {"pool"}),
+    "resume_gpu": ({"node", "gpu_index"}, {"pool"}),
+    "set_node_capacity": ({"node", "cpu_limit", "memory_limit_mib"}, {"pool"}),
+    "apply_node_capacity": ({"node"}, {"pool"}),
+    "set_pool_capacity": ({"pool", "partition", "cpu_limit", "memory_limit_mib", "gpu_limit"}, set()),
     "cancel_user_tasks": ({"user_id"}, set()),
     "query_service_logs": (set(), {"start_time", "end_time", "cursor", "limit"}),
-    "query_user_info": ({"user_id"}, {"cursor", "limit"}),
-    "query_usage": ({"start_time", "end_time"}, {"scope", "user_id"}),
+    "query_user_info": ({"user_id"}, {"cursor", "limit", "pool"}),
+    "query_usage": ({"start_time", "end_time"}, {"scope", "user_id", "pool"}),
 }
 
 
@@ -77,6 +78,10 @@ def validate_control_request(request):
     required = required | {"type", "token"}
     if not required <= request.keys() <= required | optional:
         raise ValueError("invalid compute control request")
+    if "pool" in request:
+        path_component(request["pool"])
+    if action == "set_pool_capacity":
+        path_component(request["partition"])
     return action
 
 
@@ -87,8 +92,10 @@ def validate_submit_request(request):
 
 
 def validate_submit_context(context):
-    if not isinstance(context, dict) or set(context) - {"package", "environment", "result_dir"}:
+    if not isinstance(context, dict) or set(context) - {"package", "environment", "result_dir", "pool"}:
         raise ValueError("invalid compute workflow_context")
+    if "pool" in context:
+        path_component(context["pool"])
     environment = context["environment"]
     if not isinstance(environment, dict) or set(environment) != {"python_path"}:
         raise ValueError("environment must specify python_path")

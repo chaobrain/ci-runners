@@ -11,6 +11,7 @@ import tempfile
 from scheduler import Scheduler, Workflow
 from permission_client import PermissionClient
 from submission_protocol import CHUNK_SIZE, relative_path
+from archive_transfer import Archive_Extract
 
 from .admission import ComputeAdmission
 from .report import write_job_index
@@ -50,7 +51,7 @@ def enqueue_live(queue, message):
     return True
 
 
-def publish_source(stream, destination: Path) -> None:
+def publish_source(stream, destination: Path, preserve_links=False) -> None:
     with stream:
         destination.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=destination.parent) as staging:
@@ -62,8 +63,11 @@ def publish_source(stream, destination: Path) -> None:
                 return tarfile.data_filter(member, target)
 
             try:
-                with tarfile.open(fileobj=stream, mode="r:") as archive:
-                    archive.extractall(checkout, filter=selected_member)
+                if preserve_links:
+                    Archive_Extract(stream, checkout)
+                else:
+                    with tarfile.open(fileobj=stream, mode="r:") as archive:
+                        archive.extractall(checkout, filter=selected_member)
             except (tarfile.TarError, EOFError, KeyError, OverflowError) as exc:
                 raise ValueError(f"invalid source archive: {exc}") from exc
             if os.path.lexists(destination):
@@ -83,7 +87,10 @@ class ComputeSubmission:
 
     async def prepare_source(self, workflow: Workflow) -> None:
         stream, self.archive = self.archive, None
-        await asyncio.to_thread(publish_source, stream, workflow.repository_source_dir)
+        if workflow.context.pool == "local":
+            await asyncio.to_thread(publish_source, stream, workflow.repository_source_dir)
+        else:
+            await asyncio.to_thread(publish_source, stream, workflow.repository_source_dir, True)
 
     async def infrastructure_failure(self, workflow: Workflow, reason: str) -> None:
         await self.scheduler.cancel_workflow(workflow, reason)

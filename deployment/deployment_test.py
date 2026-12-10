@@ -57,7 +57,7 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(config["executor_root_dir"], str(root))
         self.assertEqual(config["slurm_cpu_to_os_cpu"], {"0": 0, "1": 1})
         for name in ("executor.py", "job_worker.py", "ci_pytest_progress.py", "gpu_occupancy.py"):
-            self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/executor" / name).read_bytes())
+            self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/executor/local" / name).read_bytes())
         controller_lock = root / "pip.lock"
         controller_lock_inode = controller_lock.stat().st_ino
         controller_lock.write_text("preserve control lock\n")
@@ -79,6 +79,31 @@ class DeploymentTest(unittest.TestCase):
             self.assertTrue((environment / ".venv").is_dir())
             self.assertTrue((environment / "pip.lock").is_file())
             self.assertTrue((environment / ".venv-ready").is_file())
+
+    def test_native_executor_installs_separately_without_controller_credentials(self):
+        root = self.root / "slurm executor"
+        (self.config / "slurm.toml").write_text(
+            '[pools.example]\nssh_target="user@slurm.example.invalid"\n'
+            f'executor_root={json.dumps(str(root))}\nbase_python_path={json.dumps(sys.executable)}\n'
+            '[pools.example.partitions.cpu]\ncpus=36\nmemory_mib=409600\ngpus=0\nci=true\n'
+        )
+        self.run_deploy("slurm-executor", "--pool", "example", "--config-dir", self.config)
+        target = root / "executor"
+        runtime = tomllib.loads((target / "executor.toml").read_text())
+        self.assertEqual(runtime["pool"], "example")
+        self.assertEqual(runtime["executor_root"], str(root))
+        self.assertEqual(runtime["partitions"]["cpu"]["cpus"], 36)
+        self.assertNotIn("ssh_target", runtime)
+        self.assertFalse((target / "executor.py").exists())
+        for name in ("slurm_executor.py", "batch_job.sh", "archive_transfer.py", "ci_pytest_progress.py"):
+            self.assertTrue((target / name).is_file())
+        result = subprocess.run([str(target / "run.sh"), "--help"],
+                                check=True, capture_output=True, text=True)
+        self.assertIn("rpc", result.stdout)
+        state = root / "saved-result"
+        state.write_text("preserve\n")
+        self.run_deploy("slurm-executor", "--pool", "example", "--config-dir", self.config)
+        self.assertEqual(state.read_text(), "preserve\n")
 
     def test_gpu_occupancy_monitor_deployment_overrides_and_persists_per_node(self):
         root = self.root / "executor"
@@ -161,7 +186,7 @@ class DeploymentTest(unittest.TestCase):
             self.assertFalse((target / old).exists(), old)
         self.assertEqual((target / "allocation_ledger.py").read_bytes(),
                          (REPO / "ci_runner_v3/persistent_logs/allocation_ledger.py").read_bytes())
-        self.assertEqual((target / "service_logs.py").read_bytes(), (REPO / "ci_runner_v3/executor/service_logs.py").read_bytes())
+        self.assertEqual((target / "service_logs.py").read_bytes(), (REPO / "ci_runner_v3/executor/local/service_logs.py").read_bytes())
         for name in ("submission_protocol.py", "compute_queries.py", "node_admin.py", "node_inventory.py"):
             self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/protocol" / name).read_bytes())
         self.assertEqual((target / "compute_client.py").read_bytes(),
@@ -246,7 +271,7 @@ class DeploymentTest(unittest.TestCase):
         for name in ("ci_client.py", "test_map_store.py", "ci_slurm_output.py"):
             self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/ci_client" / name).read_bytes())
         self.assertEqual((target / "ci_pytest_progress.py").read_bytes(),
-                         (REPO / "ci_runner_v3/executor/ci_pytest_progress.py").read_bytes())
+                         (REPO / "ci_runner_v3/executor/local/ci_pytest_progress.py").read_bytes())
         self.assertFalse((target / "gpu_occupancy.py").exists())
 
     def test_core_assembly_contains_only_selected_configuration_and_fresh_vendor(self):

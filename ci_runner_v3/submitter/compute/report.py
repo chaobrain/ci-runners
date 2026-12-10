@@ -18,6 +18,8 @@ def write_job_index(workflow: Workflow, index: list[dict]) -> None:
                 "state": record.state if record.state in {"FAILED", "CANCELLED", "TIMEOUT", "INFRA_ERROR"} else "UNKNOWN",
                 "exit_code": None, "error": record.error,
             }
+            if workflow.context.pool != "local":
+                by_task[task_id]["pool"] = workflow.context.pool
     index[:] = [by_task[t["task_id"]] for t in workflow.tasks]
     temporary = None
     try:

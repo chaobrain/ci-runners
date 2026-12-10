@@ -9,6 +9,7 @@
 - `config/submitter.toml`：控制器根路径、执行器 SSH 连接及默认分区。使用 `templates/submitter.toml.example` 作为起点。
 - `config/compute_submitter.toml` 可选。完整部署安装算例配置模板，首次安装可随附权限服务地址、超时、等待名额及结果目录配置。用户令牌和授权表由独立权限服务管理，不随控制器部署。再次部署保留运行目录已有的算例配置；旧版配置须将 `token_sha256` 手动迁移至权限服务并移除本地摘要。算例的客户端调用和节点解释器要求见 [CI 与算例的两个专用提交器](../docs/ci-runners_v3.md#ci-与算例的两个专用提交器)。
 - `config/inventory.toml`：Slurm 节点及分区资源。使用 `templates/inventory.toml.example` 作为起点。
+- `config/slurm.toml` 可选：机构算力池的独立配置，使用 `templates/slurm.toml.example` 为起点。未提供时保持私有集群行为。实际登录地址、Lustre 路径、Python、Account、QoS、GPU 参数留待机构确认；在线调整额度保存在控制器运行目录的同名配置中，普通重新部署不覆盖。机构任务接入前还须在 `compute_submitter.toml` 指定 `permission_report_token_file`，由控制器使用专用凭据上报 Compute 和 CI 的实际用量。
 - `config/nodes/<node>.toml`：该执行器的本地拓扑、Python 路径及部署根目录。使用 `templates/executor.toml.example` 作为起点。
 - `config/runner.conf`、`config/proxy.toml`：可选控制 Runner 和代理设置，模板位于 `templates/`。已有运行配置不覆盖。
 - 控制器需要 `vendor/slurm-26.11.0.tar.bz2` 和干净的 `vendor/runner-template-2.338.2/`。Slurm 编译脚本使用 `SLURM/SHA256SUMS` 校验归档。
@@ -46,6 +47,16 @@ python3 deployment/deploy.py executor --node node-a --root /path/to/ci_runner --
 `--root` 和 `--python` 可按本机配置省略。执行器只需本节点配置及执行器源码，不需要 Slurm 或 Runner 分发物。目标目录兼容之前的生产布置，可保留既有任务目录、pip 配置和报告。
 
 从仓库级环境升级到 workflow 级隔离时，先等待现有 workflow 和报告回传结束，再同步更新提交器和所有执行器的源码与运行副本，最后启动提交器。新 `receive-source <repository> <workflow_id>` 接口与旧执行器不混用。保留节点配置、Slurm 配置、控制端安装锁、已保存报告以及持久化 test map；旧任务目录按确认的结束状态单独归档或清理，不会自动迁移，也不需要重新注册 GitHub Runner。
+
+### 机构 Slurm 执行器
+
+在机构登录节点的普通账号下，从同一源码树使用已填写的 `config/slurm.toml`：
+
+```bash
+python3 deployment/deploy.py slurm-executor --pool institution
+```
+
+按所选池的 `executor_root` 部署到登录节点与计算节点共同可见的 Lustre 目录。控制器通过该目录下的 `executor/run.sh` 进行 SSH 调用，不需要安装私有 Slurm、注册 Runner 或拥有机构管理员权限。可用 `--root`、`--python` 覆盖实际安装路径，但控制器中的 `executor_root` 必须与之相同。登录地址等控制器专用参数不写入远端执行器配置。
 
 ## 启动
 

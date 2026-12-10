@@ -1,8 +1,12 @@
 import tempfile
 import unittest
 from pathlib import Path
+import sys
 import tomllib
 
+controller_dir = Path(__file__).resolve().parents[1]
+if not (controller_dir / "node_inventory.py").is_file():
+    sys.path.insert(0, str(controller_dir.parent / "protocol"))
 from node_inventory import capacity_config, install_inventory, node_arguments, set_capacity
 
 

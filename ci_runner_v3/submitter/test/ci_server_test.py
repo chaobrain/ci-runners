@@ -16,7 +16,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID
 
-from submitter import Submitter, prepare_repository_source, query_resource_status, submit_ci_task_list
+from client_paths import CI_CLIENT_DIR, add_client_paths
+
+add_client_paths()
+from ci_client import query_ci_resource_status, submit_ci_task_list
+from controller import serve_submission_sockets
+from ci.server import CIServer
+from ci.submitter import CISubmitter, prepare_ci_checkout
 from permission_client import PermissionClient
 from permission_test_support import PermissionFixture, compute_policy
 from scheduler import (
@@ -28,7 +34,7 @@ from scheduler import (
     Scheduler,
     Slurm,
     SlurmJob,
-    SubmitterConfig,
+    ControllerConfig,
     collect_resource_status,
     executor_ssh_command,
     gpu_resources,
@@ -55,7 +61,7 @@ class MemoryWriter:
 
 
 def config(root):
-    return SubmitterConfig(root, root / "slurm/bin", root / "slurm/etc/slurm.conf", frozenset({"node-a"}),
+    return ControllerConfig(root, root / "slurm/bin", root / "slurm/etc/slurm.conf", frozenset({"node-a"}),
                            cpu_partitions="cpu", gpu_partitions="gpu")
 
 
@@ -152,7 +158,7 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_status_cli_uses_service_without_slurm_authentication(self):
         settings = self.settings
-        settings.submitter_socket_path.parent.mkdir(parents=True)
+        settings.ci_socket_path.parent.mkdir(parents=True)
         config_path = self.root / "submitter.toml"
         config_path.write_text("\n".join([
             f"core_root = {json.dumps(str(settings.core_root))}",
@@ -160,13 +166,13 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
             f"slurm_conf_path = {json.dumps(str(settings.slurm_conf_path))}",
             f"executor_names = {json.dumps(sorted(settings.executor_names))}",
         ]))
-        service = Submitter(Scheduler(settings, self.slurm), self.permission_client)
-        server = await asyncio.start_unix_server(service.handle_submitter_connection,
-                                                path=settings.submitter_socket_path)
+        service = CIServer(Scheduler(settings, self.slurm), self.permission_client)
+        server = await asyncio.start_unix_server(service.handle_connection,
+                                                path=settings.ci_socket_path)
         async with server:
             env = {k: v for k, v in os.environ.items() if k not in ("SLURM_CONF", "SLURM_SACK_SOCKET")}
             env["COMPUTE_SUBMITTER_TOKEN_FILE"] = str(self.token_file)
-            process = await asyncio.create_subprocess_exec(sys.executable, str(Path(__file__).resolve().parents[1] / "submitter.py"),
+            process = await asyncio.create_subprocess_exec(sys.executable, str(CI_CLIENT_DIR / "ci_client.py"),
                 "--config", str(config_path), "status", env=env,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             stdout, stderr = await asyncio.wait_for(process.communicate(), 10)
@@ -177,7 +183,7 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(service.scheduler.slurm_jobs_by_id)
             self.assertEqual(self.permission.requests, [{"type": "query_status_permission", "token": "admin-fixture"}])
             # Extra request parameters are rejected before any scheduler query.
-            reader, writer = await asyncio.open_unix_connection(settings.submitter_socket_path)
+            reader, writer = await asyncio.open_unix_connection(settings.ci_socket_path)
             writer.write(b'{"type":"status","command":"unexpected"}\n')
             await writer.drain()
             reply = json.loads(await reader.readline())
@@ -187,7 +193,7 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.slurm.calls), 4)
 
     async def test_status_error_does_not_return_private_details(self):
-        service = Submitter(Scheduler(self.settings, self.slurm), self.permission_client)
+        service = CIServer(Scheduler(self.settings, self.slurm), self.permission_client)
         self.slurm.run = AsyncMock(side_effect=RuntimeError("private /path/details"))
         reader = asyncio.StreamReader()
         reader.feed_data(b'{"type":"status","token":"admin-fixture"}\n')
@@ -196,12 +202,12 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
         writer.drain = AsyncMock()
         writer.wait_closed = AsyncMock()
         with redirect_stderr(io.StringIO()):
-            await service.handle_submitter_connection(reader, writer)
+            await service.handle_connection(reader, writer)
         reply = json.loads(writer.write.call_args.args[0])
         self.assertEqual(reply, {"type": "status", "success": False, "error": "Slurm resource status unavailable"})
 
     async def test_status_auth_failure_precedes_every_slurm_query(self):
-        service = Submitter(Scheduler(self.settings, self.slurm), self.permission_client)
+        service = CIServer(Scheduler(self.settings, self.slurm), self.permission_client)
         cases = ({"type": "status"}, {"type": "status", "token": "invalid"},
                  {"type": "status", "token": "user-fixture"})
         for request in cases:
@@ -212,7 +218,7 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
                 writer = Mock()
                 writer.drain = AsyncMock()
                 writer.wait_closed = AsyncMock()
-                await service.handle_submitter_connection(reader, writer)
+                await service.handle_connection(reader, writer)
                 reply = json.loads(writer.write.call_args.args[0])
                 self.assertFalse(reply["success"])
                 self.assertNotIn("snapshot", reply)
@@ -224,7 +230,7 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
         writer = Mock()
         writer.drain = AsyncMock()
         writer.wait_closed = AsyncMock()
-        await service.handle_submitter_connection(reader, writer)
+        await service.handle_connection(reader, writer)
         self.assertFalse(json.loads(writer.write.call_args.args[0])["success"])
         self.assertEqual(self.slurm.calls, [])
 
@@ -240,11 +246,11 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
                 gpu_resources(dict(data, GresUsed=used), set())
 
     def test_older_service_is_not_silently_accepted(self):
-        with patch("submitter.connect_submitter") as connect, patch("submitter.read_token", return_value="admin-fixture"):
+        with patch("ci_client.connect_ci_server") as connect, patch("ci_client.read_token", return_value="admin-fixture"):
             connection = connect.return_value.__enter__.return_value
             connection.makefile.return_value = io.BytesIO(b'{"type":"result","success":false}\n')
             with self.assertRaisesRegex(RuntimeError, "does not support resource status"):
-                query_resource_status(self.settings)
+                query_ci_resource_status(self.settings)
 
 
 class SlurmAllocationTest(unittest.IsolatedAsyncioTestCase):
@@ -493,7 +499,6 @@ class SubmitterGpuOccupancyTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(temporary.cleanup)
         self.slurm = GpuOccupancySlurm()
         self.scheduler = Scheduler(config(Path(temporary.name)), self.slurm)
-        self.submitter = Submitter(self.scheduler)
 
     async def report(self, states):
         # Simulate the authenticated connection; no GPU management call
@@ -513,16 +518,16 @@ class SubmitterGpuOccupancyTest(unittest.IsolatedAsyncioTestCase):
             })
             raise RuntimeError("stop before listening")
 
-        with patch("submitter.asyncio.start_unix_server", side_effect=listen):
+        with patch("controller.asyncio.start_unix_server", side_effect=listen):
             with self.assertRaisesRegex(RuntimeError, "stop before listening"):
-                await self.submitter.serve_submitter()
+                await serve_submission_sockets(CIServer(self.scheduler))
         self.assertEqual(self.slurm.updates, [("node-a", 0, True), ("node-a", 2, True)])
 
     async def test_startup_drain_failure_does_not_open_submission_socket(self):
         self.slurm.fail_before_update = ("node-a", 0)
-        with patch("submitter.asyncio.start_unix_server", new_callable=AsyncMock) as listen:
+        with patch("controller.asyncio.start_unix_server", new_callable=AsyncMock) as listen:
             with self.assertRaisesRegex(RuntimeError, "command unavailable"):
-                await self.submitter.serve_submitter()
+                await serve_submission_sockets(CIServer(self.scheduler))
         listen.assert_not_awaited()
 
     async def test_busy_free_unknown_and_manual_drain_are_reconciled_without_duplicate_writes(self):
@@ -680,8 +685,8 @@ class SubmitterClientTest(unittest.TestCase):
             response = b"".join((json.dumps(message) + "\n").encode() for message in messages)
             selection = {"mode": "affected", "selected_tests": ["pkg/a_test.py"], "shards": [0]}
             output = io.BytesIO()
-            with patch("submitter.connect_submitter") as connect, \
-                    patch("submitter.sys.stdout", SimpleNamespace(buffer=output)):
+            with patch("ci_client.connect_ci_server") as connect, \
+                    patch("ci_client.sys.stdout", SimpleNamespace(buffer=output)):
                 connection = connect.return_value.__enter__.return_value
                 connection.makefile.return_value = io.BytesIO(response)
                 self.assertEqual(submit_ci_task_list(settings, [], {"selection": selection}), 1)
@@ -707,7 +712,7 @@ class SubmitterClientTest(unittest.TestCase):
             tasks = [{"task_id": "check", "resources": {"cpus": 1}}]
             context = {"repository_name": "repo", "workflow_name": "CI", "reporting": {"version": 1}}
             output = io.StringIO()
-            with patch("submitter.connect_submitter") as connect, redirect_stdout(output), \
+            with patch("ci_client.connect_ci_server") as connect, redirect_stdout(output), \
                     patch.dict(os.environ, {"GITHUB_OUTPUT": str(root / "outputs"),
                                             "GITHUB_STEP_SUMMARY": str(root / "summary")}):
                 connection = connect.return_value.__enter__.return_value
@@ -723,7 +728,7 @@ class SubmitterClientTest(unittest.TestCase):
             # A newer CLI must not accept success from an older daemon which
             # ignored the 3.1 reporting declarations.
             (report / "item_durations.json").unlink()
-            with patch("submitter.connect_submitter") as connect, redirect_stdout(io.StringIO()), \
+            with patch("ci_client.connect_ci_server") as connect, redirect_stdout(io.StringIO()), \
                     patch.dict(os.environ, {"GITHUB_OUTPUT": str(root / "outputs"),
                                             "GITHUB_STEP_SUMMARY": str(root / "summary")}):
                 connection = connect.return_value.__enter__.return_value
@@ -740,11 +745,11 @@ class WorkflowSourceTest(unittest.TestCase):
             (checkout / "version").write_text("first")
             (checkout / ".venv").mkdir()
             destination = root / "source" / "one"
-            prepare_repository_source(checkout, destination)
+            prepare_ci_checkout(checkout, destination)
             self.assertFalse((destination / ".venv").exists())
             (checkout / "version").write_text("second")
             with self.assertRaises(FileExistsError):
-                prepare_repository_source(checkout, destination)
+                prepare_ci_checkout(checkout, destination)
             self.assertEqual((destination / "version").read_text(), "first")
 
     def test_snapshot_excludes_controller_python_caches(self):
@@ -762,7 +767,7 @@ class WorkflowSourceTest(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(relative)
             destination = root / "source" / "one"
-            prepare_repository_source(checkout, destination)
+            prepare_ci_checkout(checkout, destination)
             for relative in (".venv", ".pytest_cache", "package/__pycache__", "package/.pytest_cache"):
                 with self.subTest(excluded_directory=relative):
                     self.assertFalse((destination / relative).exists())
@@ -786,9 +791,9 @@ class WorkflowSourceTest(unittest.TestCase):
                 (staging / "partial").touch()
                 raise OSError("copy interrupted")
 
-            with patch("submitter.shutil.copytree", side_effect=interrupted_copy):
+            with patch("ci.submitter.shutil.copytree", side_effect=interrupted_copy):
                 with self.assertRaisesRegex(OSError, "copy interrupted"):
-                    prepare_repository_source(checkout, destination)
+                    prepare_ci_checkout(checkout, destination)
             self.assertFalse(destination.exists())
             self.assertEqual(list(destination.parent.iterdir()), [])
 
@@ -858,7 +863,7 @@ class WorkflowDeviceFilterTest(unittest.IsolatedAsyncioTestCase):
         self.writers = {}
         self.slurm = DeviceFilterSlurm()
         self.scheduler = Scheduler(replace(config(root), executor_names=frozenset(self.slurm.nodes)), self.slurm)
-        self.submitter = Submitter(self.scheduler)
+        self.submitter = CISubmitter(self.scheduler)
         self.tasks = [{"task_id": "test", "command": ["true"],
                        "resources": {"cpus": 1, "gpus": 0, "memory": "1G", "minutes": 5}}]
         self.context = {"repository_name": "repo", "workflow_name": "CI",
@@ -869,7 +874,7 @@ class WorkflowDeviceFilterTest(unittest.IsolatedAsyncioTestCase):
         if labels is not None:
             context["device_filter"] = labels
         writer = MemoryWriter()
-        workflow = await self.submitter.enqueue_ci_task_list(self.tasks, context, writer)
+        workflow = await self.submitter.submit(self.tasks, context, writer)
         self.writers[workflow.workflow_id] = writer
         return workflow
 
@@ -1025,9 +1030,9 @@ class WorkflowDeviceFilterTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(self.is_general(node) for node in self.slurm.nodes))
             raise RuntimeError("stop before listening")
 
-        with patch("submitter.asyncio.start_unix_server", side_effect=listen):
+        with patch("controller.asyncio.start_unix_server", side_effect=listen):
             with self.assertRaisesRegex(RuntimeError, "stop before listening"):
-                await self.submitter.serve_submitter()
+                await serve_submission_sockets(CIServer(self.scheduler))
         self.assertEqual(self.scheduler.device_filter_tokens, {})
 
 
@@ -1039,7 +1044,7 @@ class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):
         checkout = root / "checkout"
         checkout.mkdir()
         self.scheduler = Scheduler(config(root))
-        self.submitter = Submitter(self.scheduler)
+        self.submitter = CISubmitter(self.scheduler)
         self.tasks = [{"task_id": "test", "command": ["python3", "-m", "pytest"],
                        "resources": {"cpus": 1, "gpus": 0, "memory": "1G", "minutes": 5}}]
         self.context = {"repository_name": "repo", "workflow_name": "Main CI",
@@ -1047,13 +1052,13 @@ class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):
         self.prefix = "20261127-120000-repo-Main-CI-"
 
     async def enqueue(self, writer=None):
-        return await self.submitter.enqueue_ci_task_list(self.tasks, self.context, writer or MemoryWriter())
+        return await self.submitter.submit(self.tasks, self.context, writer or MemoryWriter())
 
     async def test_generic_reports_participate_in_the_final_verdict(self):
         task = {**self.tasks[0], "group": "reference", "reports": {"artifacts": {"database": "temp/db"}}}
         for present in (True, False):
             writer = MemoryWriter()
-            workflow = await self.submitter.enqueue_ci_task_list(
+            workflow = await self.submitter.submit(
                 [task], {**self.context, "reporting": {"version": 1}}, writer,
             )
             job_id = 101 + int(present)
@@ -1091,7 +1096,7 @@ class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(first.repository_source_dir, second.repository_source_dir)
         for workflow in (first, second):
             self.assertEqual(workflow.repository_source_dir,
-                             self.submitter.config.repository_source_root / workflow.workflow_id)
+                             self.scheduler.config.repository_source_root / workflow.workflow_id)
         self.assertEqual(list(self.scheduler.pending_workflow_queue), [first.workflow_id, second.workflow_id])
 
     async def test_same_repository_workflows_prepare_and_submit_independently(self):
@@ -1101,7 +1106,7 @@ class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):
         other_checkout.mkdir()
         (other_checkout / "version").write_text("second")
         first = await self.enqueue()
-        second = await self.submitter.enqueue_ci_task_list(
+        second = await self.submitter.submit(
             self.tasks, {**self.context, "ci_checkout_dir": str(other_checkout)}, MemoryWriter(),
         )
         self.scheduler.slurm.submit_slurm_external_job = AsyncMock(side_effect=[101, 102])
@@ -1141,11 +1146,12 @@ class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(second.repository_source_dir.is_dir())
 
     async def test_report_commands_serialize_without_blocking_workflow_submission(self):
+        self.context["workflow_report_steps"] = [{"command": ["true"]}]
         first, second = await self.enqueue(), await self.enqueue()
         first_started, release_first, second_waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
         events = []
 
-        async def report_commands(workflow, _index):
+        async def report_commands(workflow, _index, _plan):
             events.append((workflow.workflow_id, "start"))
             if workflow is first:
                 first_started.set()
@@ -1154,12 +1160,10 @@ class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):
 
         async def second_report():
             second_waiting.set()
-            await self.submitter.run_workflow_report_steps(second, second.workflow_result_dir / "job_index.json")
+            await second.adapter.finalize_reports(second, [])
 
-        self.submitter.run_report_commands = report_commands
-        first_report = asyncio.create_task(self.submitter.run_workflow_report_steps(
-            first, first.workflow_result_dir / "job_index.json",
-        ))
+        self.submitter.reports.run_commands = report_commands
+        first_report = asyncio.create_task(first.adapter.finalize_reports(first, []))
         await first_started.wait()
         pending_report = asyncio.create_task(second_report())
         await second_waiting.wait()
@@ -1178,21 +1182,20 @@ class WorkflowIdentifierTest(unittest.IsolatedAsyncioTestCase):
                                   (second.workflow_id, "start"), (second.workflow_id, "end")])
 
     async def test_cancelled_workflow_skips_report_after_waiting_for_lock(self):
+        self.context["workflow_report_steps"] = [{"command": ["true"]}]
         workflow = await self.enqueue()
-        self.submitter.run_report_commands = AsyncMock()
-        async with self.submitter.report_command_lock:
-            report = asyncio.create_task(self.submitter.run_workflow_report_steps(
-                workflow, workflow.workflow_result_dir / "job_index.json",
-            ))
+        self.submitter.reports.run_commands = AsyncMock()
+        async with self.submitter.reports.command_lock:
+            report = asyncio.create_task(workflow.adapter.finalize_reports(workflow, []))
             await asyncio.sleep(0)
             self.assertFalse(report.done())
             workflow.cancelled = True
         await report
-        self.submitter.run_report_commands.assert_not_awaited()
+        self.submitter.reports.run_commands.assert_not_awaited()
 
     async def test_existing_result_directory_is_never_reused(self):
         previous, fresh = UUID(int=1), UUID(int=2)
-        old_result = self.submitter.config.workflow_result_root / (self.prefix + previous.hex)
+        old_result = self.scheduler.config.workflow_result_root / (self.prefix + previous.hex)
         old_result.mkdir(parents=True)
         (old_result / "summary.json").write_text("previous report")
         with patch("scheduler.uuid4", side_effect=[previous, fresh]):
@@ -1224,7 +1227,7 @@ class SubmitterLifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.slurm.query_slurm_jobs = AsyncMock(return_value={})
         self.slurm.read_terminal_end_time = AsyncMock(return_value=None)
         self.scheduler = Scheduler(config(root), self.slurm)
-        self.submitter = Submitter(self.scheduler)
+        self.submitter = CISubmitter(self.scheduler)
         self.ci_writer, self.executor_writer = MemoryWriter(), MemoryWriter()
         self.scheduler.executor_channels_by_name["node-a"] = self.executor_writer
         ci_task = {
@@ -1235,7 +1238,7 @@ class SubmitterLifecycleTest(unittest.IsolatedAsyncioTestCase):
             "repository_name": "repo", "workflow_name": "CI",
             "workflow_started_at": "20261127-120000", "ci_checkout_dir": str(checkout),
         }
-        self.workflow = await self.submitter.enqueue_ci_task_list([ci_task], context, self.ci_writer)
+        self.workflow = await self.submitter.submit([ci_task], context, self.ci_writer)
         self.workflow.workflow_phase = "EXECUTING"
         self.workflow.submission_complete = True
         self.workflow.slurm_job_ids.append(42)
@@ -1422,7 +1425,7 @@ class ExclusiveWorkflowTest(unittest.IsolatedAsyncioTestCase):
         self.slurm.release_slurm_job = AsyncMock()
         self.slurm.query_slurm_jobs = AsyncMock(return_value={})
         self.scheduler = Scheduler(config(self.root), self.slurm)
-        self.submitter = Submitter(self.scheduler)
+        self.submitter = CISubmitter(self.scheduler)
         self.executor_writer = MemoryWriter()
         self.scheduler.executor_channels_by_name["node-a"] = self.executor_writer
         self.context = {"repository_name": "repo", "workflow_name": "Pool",
@@ -1438,7 +1441,7 @@ class ExclusiveWorkflowTest(unittest.IsolatedAsyncioTestCase):
     async def new_workflow(self, job_id, exclusive=True):
         task = self.task(exclusive)
         writer = MemoryWriter()
-        workflow = await self.submitter.enqueue_ci_task_list([task], self.context, writer)
+        workflow = await self.submitter.submit([task], self.context, writer)
         workflow.workflow_phase = "EXECUTING"
         workflow.submission_complete = True
         workflow.slurm_job_ids.append(job_id)
@@ -1592,7 +1595,7 @@ class ExclusiveWorkflowTest(unittest.IsolatedAsyncioTestCase):
         first, second = self.task(), self.task(False)
         second["task_id"] = "another"
         with self.assertRaisesRegex(ValueError, "exactly one task"):
-            await self.submitter.enqueue_ci_task_list([first, second], self.context, MemoryWriter())
+            await self.submitter.submit([first, second], self.context, MemoryWriter())
 
     async def test_exclusive_gate_holds_for_report_and_cleanup(self):
         workflow, job, result = await self.new_workflow(42)

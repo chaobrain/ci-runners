@@ -11,10 +11,10 @@ IFS= read -r PATH < "$instance/.path"
 export PATH
 unset PYTHONHOME PYTHONPATH VIRTUAL_ENV
 unset ACTIONS_RUNNER_HOOK_JOB_STARTED ACTIONS_RUNNER_HOOK_JOB_COMPLETED ACTIONS_RUNNER_CONTAINER_HOOKS
-# The launcher on the controller owns private Slurm authentication. CI talks
-# only to the deployed submitter, which forwards tasks to Slurm/SSH executors.
+# The CI client connects to the controller's CI socket. The controller owns
+# Slurm authentication and the SSH connections to executors.
 export CI_RUNNER_CORE_ROOT="$core_root"
-export CI_SUBMITTER_PATH="${CI_SUBMITTER_PATH:-$core_root/runner/submitter/submitter.py}"
+export CI_SUBMITTER_PATH="${CI_SUBMITTER_PATH:-$core_root/runner/submitter/ci_client.py}"
 export CI_SUBMITTER_CONFIG="${CI_SUBMITTER_CONFIG:-$core_root/runner/submitter/submitter.toml}"
 # Controller report dependency installs use the root lock, independently of
 # workflow test locks. Merely export the path; the executor owns that directory.

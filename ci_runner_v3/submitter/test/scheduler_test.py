@@ -11,12 +11,41 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+from client_paths import CI_CLIENT_DIR
 from scheduler import Scheduler, Slurm, WorkflowAdapter, WorkflowContext
-from submitter import Submitter
-from submitter_test import MemoryWriter, config
+from ci.server import CIServer
+from ci_server_test import MemoryWriter, config
 
 
 class WorkflowRegistrationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_ready_notification_is_idempotent_before_and_after_dispatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scheduler = Scheduler(config(Path(directory)))
+            adapter = AsyncMock(spec=WorkflowAdapter)
+            adapter.prepare_source.side_effect = OSError("snapshot unavailable")
+            adapter.infrastructure_failure.side_effect = scheduler.cancel_workflow
+            for source, phase in (("ci", "REGISTERED"), ("compute", "UPLOADING")):
+                with self.subTest(source=source):
+                    workflow = scheduler.register_workflow(
+                        source=source, submitter=source, context=WorkflowContext("batch", ""),
+                        tasks=[{"task_id": "one", "resources": {}}], adapter=adapter, waiting_limit=1,
+                    )
+                    self.assertEqual(workflow.workflow_phase, phase)
+                    self.assertFalse(scheduler.pending_workflow_queue)
+                    self.assertTrue(scheduler.enqueue_workflow(workflow))
+                    self.assertFalse(scheduler.enqueue_workflow(workflow))
+                    self.assertEqual(list(scheduler.pending_workflow_queue), [workflow.workflow_id])
+                    await scheduler.submit_queued_workflows()
+                    self.assertEqual(workflow.workflow_phase, "EXECUTING")
+                    self.assertFalse(scheduler.enqueue_workflow(workflow))
+                    while scheduler.background_tasks:
+                        await asyncio.gather(*tuple(scheduler.background_tasks))
+                    adapter.prepare_source.assert_awaited_once_with(workflow)
+                    adapter.prepare_source.reset_mock()
+                    self.assertEqual(workflow.workflow_phase, "FINISHED")
+                    self.assertFalse(scheduler.enqueue_workflow(workflow))
+                    self.assertFalse(scheduler.pending_workflow_queue)
+
     async def test_registration_and_events_use_the_submitting_adapter(self):
         with tempfile.TemporaryDirectory() as directory:
             scheduler = Scheduler(config(Path(directory)))
@@ -209,7 +238,7 @@ class SchedulerIntegrationTest(unittest.IsolatedAsyncioTestCase):
         slurm = Slurm(self.settings)
         slurm.run = self.slurm_command
         self.core = Scheduler(self.settings, slurm)
-        self.ci = Submitter(self.core)
+        self.ci = CIServer(self.core)
         self.node = MemoryWriter()
         self.core.executor_channels_by_name["node-a"] = self.node
         self.core.transfer_ssh = self.transfer_report
@@ -217,9 +246,9 @@ class SchedulerIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.states = {}
         self.releases = []
         self.clients = []
-        self.settings.submitter_socket_path.parent.mkdir(parents=True)
-        self.server = await asyncio.start_unix_server(self.ci.handle_submitter_connection,
-                                                     path=self.settings.submitter_socket_path)
+        self.settings.ci_socket_path.parent.mkdir(parents=True)
+        self.server = await asyncio.start_unix_server(self.ci.handle_connection,
+                                                     path=self.settings.ci_socket_path)
 
     async def asyncTearDown(self):
         for process in self.clients:
@@ -271,7 +300,7 @@ class SchedulerIntegrationTest(unittest.IsolatedAsyncioTestCase):
 
     async def start_cli(self, tasks, context, *options, env=None):
         process = await asyncio.create_subprocess_exec(
-            sys.executable, str(Path(__file__).resolve().parents[1] / "submitter.py"), "--config", str(self.config_path), "submit",
+            sys.executable, str(CI_CLIENT_DIR / "ci_client.py"), "--config", str(self.config_path), "submit",
             *options, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         self.clients.append(process)
@@ -326,7 +355,7 @@ class SchedulerIntegrationTest(unittest.IsolatedAsyncioTestCase):
             "event": "registered", "source": "ci", "submitter": "ci", "workflow_id": workflow.workflow_id,
             "task_ids": shards,
         }])
-        prepare = self.ci.prepare_source
+        prepare = workflow.adapter.prepare_source
         entered, resume = asyncio.Event(), asyncio.Event()
 
         async def delayed_snapshot(wf):
@@ -334,7 +363,7 @@ class SchedulerIntegrationTest(unittest.IsolatedAsyncioTestCase):
             await resume.wait()
             await prepare(wf)
 
-        with patch.object(self.ci, "prepare_source", delayed_snapshot):
+        with patch.object(workflow.adapter, "prepare_source", delayed_snapshot):
             await self.core.submit_queued_workflows()
             await asyncio.wait_for(entered.wait(), 2)
             try:
@@ -364,6 +393,8 @@ class SchedulerIntegrationTest(unittest.IsolatedAsyncioTestCase):
             ([valid | {"command": ["python", 42]}], {}, "string arguments"),
             ([valid | {"resources": valid["resources"] | {"cpus": 0}}], {}, "CPU"),
             ([valid], {"reporting": {"version": 0}}, "reporting"),
+            ([valid], {"workflow_report_steps": [{"command": "true"}]}, "command"),
+            ([valid], {"workflow_report_steps": [{"command": ["true"], "env": []}]}, "env"),
         ]:
             with self.subTest(error=error):
                 process, event = await self.cli(tasks, **context)
@@ -576,6 +607,10 @@ class Stage3CommitmentAndUsageTest(unittest.IsolatedAsyncioTestCase):
         self.scheduler = Scheduler(self.settings, self.slurm)
         self.adapter = AsyncMock(spec=WorkflowAdapter)
 
+    async def asyncTearDown(self):
+        while self.scheduler.background_tasks:
+            await asyncio.gather(*tuple(self.scheduler.background_tasks))
+
     def register(self, tasks, user="alice", total=2, models=None):
         return self.scheduler.register_workflow(
             source="compute", submitter=user, context=WorkflowContext("stage3", "", python_path="/fixture/python"),
@@ -595,8 +630,6 @@ class Stage3CommitmentAndUsageTest(unittest.IsolatedAsyncioTestCase):
         self.slurm.submit_slurm_external_job.assert_not_awaited()
         self.assertEqual(workflow.compute_tasks["task-0"].state, "FAILED")
         self.assertIn("GPU policy unavailable", workflow.compute_tasks["task-0"].error)
-        while self.scheduler.background_tasks:
-            await asyncio.gather(*tuple(self.scheduler.background_tasks))
 
     async def test_cross_workflow_durable_commitment_and_policy_change(self):
         one = self.register([self.gpu()])

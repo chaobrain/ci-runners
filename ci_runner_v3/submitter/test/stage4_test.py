@@ -12,11 +12,15 @@ from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
+from client_paths import COMPUTE_CLIENT_DIR, add_client_paths
+
+add_client_paths()
 from ci_slurm_output import SlurmOutput
-from compute_submitter import ComputeSubmitter
-from compute_submitter_test import LocalComputeCase, wait_for
+from compute.server import ComputeServer
+from compute_server_test import LocalComputeCase, wait_for
 from scheduler import Scheduler, SubmissionUnknown
-from submitter import Submitter
+from controller import serve_submission_sockets
+from ci.server import CIServer
 
 
 class TaskControlTest(LocalComputeCase):
@@ -61,7 +65,7 @@ class TaskControlTest(LocalComputeCase):
         return response
 
     async def cli(self, *args):
-        cli = Path(__file__).resolve().parents[1] / "compute_submitter.py"
+        cli = COMPUTE_CLIENT_DIR / "compute_client.py"
         proc = await asyncio.create_subprocess_exec(
             sys.executable, str(cli), "--config", str(self.config), *args,
             env={**os.environ, "COMPUTE_SUBMITTER_TOKEN_FILE": str(self.credential)},
@@ -97,8 +101,8 @@ class TaskControlTest(LocalComputeCase):
         self.server.cancel()
         await asyncio.gather(self.server, return_exceptions=True)
         self.core = Scheduler(self.settings, self.slurm)
-        self.compute = ComputeSubmitter(self.core, self.config)
-        self.server = asyncio.create_task(Submitter(self.core).serve_submitter(self.compute))
+        self.compute = ComputeServer(self.core, self.config)
+        self.server = asyncio.create_task(serve_submission_sockets(CIServer(self.core), self.compute))
         await wait_for(lambda: self.compute.socket_path.exists() and len(self.core.executor_channels_by_name) == 2)
         self.assertEqual((await self.task_control(wf, "cancel_task"))["state"], "CANCELLED")
         self.assertFalse((await self.task_control(wf, "query_task", name="bob"))["accepted"])

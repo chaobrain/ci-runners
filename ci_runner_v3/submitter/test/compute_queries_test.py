@@ -8,10 +8,10 @@ import time
 import unittest
 from unittest.mock import AsyncMock, Mock
 
-from compute_submitter import ComputeSubmitter
+from compute.server import ComputeServer
 from permission_test_support import PermissionFixture, compute_policy
 from scheduler import Scheduler, SlurmJob, WorkflowContext
-from submitter_test import MemoryWriter, StatusSlurm, config, status_node
+from ci_server_test import MemoryWriter, StatusSlurm, config, status_node
 
 
 class QuerySlurm(StatusSlurm):
@@ -57,7 +57,7 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.permission.close)
         self.config_path = self.root / "compute_submitter.toml"
         self.config_path.write_text(f'default_waiting_limit=10\npermission_server_url="{self.permission.url}"\n')
-        self.submitter = ComputeSubmitter(self.scheduler, self.config_path)
+        self.submitter = ComputeServer(self.scheduler, self.config_path)
 
     def register(self, user="alice", count=1, *, source="compute"):
         tasks = [{"command": ["true"], "resources": {"cpus": 1, "gpus": 1, "memory": "1G", "minutes": 30}}
@@ -83,7 +83,7 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
 
     async def request(self, type_, token="alice-token", **fields):
         writer = MemoryWriter()
-        await self.submitter.control({"type": type_, "token": token, **fields}, writer)
+        await self.submitter.handle_control({"type": type_, "token": token, **fields}, writer)
         self.assertEqual(len(writer.messages), 1)
         return writer.messages[0]
 
@@ -183,7 +183,7 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         other = self.completed("bob")
         unfinished = self.register()
         self.scheduler = Scheduler(self.settings, self.slurm)
-        self.submitter = ComputeSubmitter(self.scheduler, self.config_path)
+        self.submitter = ComputeServer(self.scheduler, self.config_path)
         response = await self.request("query_history")
         results = {row["workflow_id"]: row for row in response["workflows"]}
         self.assertEqual(set(results), {mine.workflow_id, old.workflow_id})
@@ -270,6 +270,7 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         mine = self.register(count=2)
         other = self.register("bob")
         ci = self.register("alice", source="ci")
+        self.scheduler.enqueue_workflow(ci)
         with self.assertRaisesRegex(ValueError, "permission_denied"):
             await self.request("cancel_user_tasks", user_id="alice")
         result = await self.request("cancel_user_tasks", "admin-token", user_id="alice")
@@ -285,7 +286,7 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         workflow = self.register()
         self.scheduler.append_event(workflow, "task_state", task_id="task-0", state="RUNNING", job_id=101)
         self.scheduler = Scheduler(self.settings, self.slurm)
-        self.submitter = ComputeSubmitter(self.scheduler, self.config_path)
+        self.submitter = ComputeServer(self.scheduler, self.config_path)
         self.scheduler.cancel_compute_task = AsyncMock()
         result = await self.request("cancel_user_tasks", "admin-token", user_id="alice")
         self.assertEqual(result["counts"], {"requested": 0, "skipped": 0, "failed": 1})

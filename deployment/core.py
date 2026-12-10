@@ -14,11 +14,40 @@ from pathlib import Path
 
 import tomllib
 
+if not Path(__file__).with_name("test_map_store.py").is_file():
+    runner_source = Path(__file__).resolve().parents[1] / "ci_runner_v3"
+    sys.path[:0] = [str(runner_source / role) for role in ("ci_client", "protocol", "submitter")]
 from test_map_store import atomic_write
 from permission_client import read_local_compute_config
 from node_inventory import install_inventory
 
 BUNDLE = Path(__file__).resolve().parent
+
+# Source role -> relative paths in the controller bundle and its runtime directory.
+CONTROLLER_PROGRAMS = {
+    "protocol": ("submission_protocol.py", "node_inventory.py", "node_admin.py", "compute_queries.py"),
+    "persistent_logs": ("allocation_ledger.py",),
+    "executor": ("ci_pytest_progress.py", "service_logs.py"),
+    "ci_client": ("test_map_store.py", "ci_slurm_output.py", "ci_client.py"),
+    "compute_client": ("compute_client.py",),
+    "submitter": (
+        "permission_client.py", "scheduler.py",
+        *(f"{role}/{module}.py" for role in ("ci", "compute")
+          for module in ("__init__", "report", "admission", "submitter", "server")),
+        "controller.py",
+    ),
+}
+
+# Remove these paths only from the controller role.
+RETIRED_CONTROLLER_PROGRAMS = (
+    "submitter.py", "compute_submitter.py", "ci_server.py", "compute_server.py",
+    "compute_admission.py", "ci_workflow_report.py", "workflow_report.py",
+)
+
+
+def remove_retired_programs(directory: Path) -> None:
+    for name in RETIRED_CONTROLLER_PROGRAMS:
+        (directory / name).unlink(missing_ok=True)
 
 
 def copy_bundle(root: Path) -> Path:
@@ -129,20 +158,17 @@ def runtime_submitter_config(source_config: Path, target_config: Path, root: Pat
     return settings, config_text
 
 
-def install_client_files(root: Path, source: Path) -> None:
-    """Install the V3 map store and compatible CLI without touching the daemon."""
+def install_controller_programs(root: Path, source: Path) -> None:
     target = root / "runner" / "submitter"
     (root / "persistent" / "test_maps").mkdir(parents=True, exist_ok=True)
-    for name in ("test_map_store.py", "ci_pytest_progress.py", "workflow_report.py", "ci_slurm_output.py",
-                 "permission_client.py", "compute_admission.py", "compute_queries.py",
-                 "allocation_ledger.py", "node_admin.py", "node_inventory.py", "service_logs.py",
-                 "submission_protocol.py", "compute_client.py", "scheduler.py", "compute_submitter.py", "submitter.py"):
-        origin = source / name
-        if name in {"ci_pytest_progress.py", "service_logs.py"} and not origin.is_file():
-            # In a source checkout this module is shared with the executor;
-            # deployment bundles already contain the same file next to us.
-            origin = source.parent / "executor" / name
-        atomic_write(target / name, origin.read_bytes())
+    for role, names in CONTROLLER_PROGRAMS.items():
+        for name in names:
+            origin = source / name
+            if not origin.is_file():
+                # A development checkout keeps shared modules in their source role.
+                origin = source.parent / role / name
+            atomic_write(target / name, origin.read_bytes())
+    remove_retired_programs(target)
 
 
 def install_submitter(root: Path, source: Path) -> None:
@@ -162,7 +188,7 @@ def install_submitter(root: Path, source: Path) -> None:
         key_dir.chmod(0o700)
     # Install the client and report helpers with replacement, so a running CLI never
     # imports a partially copied module and the deploying user owns the copy.
-    install_client_files(root, source)
+    install_controller_programs(root, source)
     config_path.write_text(config_text, encoding="utf-8")
     shutil.copy2(source / "compute_submitter.toml.example", target)
     compute_config = source / "compute_submitter.toml"
@@ -187,7 +213,7 @@ def install_launchers(root: Path, source: Path, python: str, port: int) -> list[
     slurm_deploy = [python, str(source / "SLURM/deploy.py"), "--prefix", str(root / "slurm"), "--port", str(port),
                     "--inventory", str(root / "persistent/inventory.toml"),
                     "--admin-state", str(root / "persistent/node_admin.json")]
-    submitter = [python, str(target / "submitter.py"), "--config", str(target / "submitter.toml"), "serve"]
+    submitter = [python, str(target / "controller.py"), "--config", str(target / "submitter.toml")]
     create_launcher(target / "run-slurm.sh", "exec " + shlex.join(slurm_deploy + ["run"]))
     create_launcher(target / "run-submitter.sh", '\n'.join([
         'slurm_env="$(' + shlex.join(slurm_deploy + ["env"]) + ')"',
@@ -210,6 +236,7 @@ def deploy(root: Path, python: str, port: int, jobs: int, deps_prefix: Path | No
             read_local_compute_config(config.read_bytes())
     root.mkdir(parents=True, exist_ok=True)
     source = copy_bundle(root)
+    remove_retired_programs(source)
     install_inventory(source / "SLURM/inventory.toml", root / "persistent/inventory.toml")
     install_submitter(root, source)
     # Runner helpers source this default before their persistent runner.conf;
@@ -238,7 +265,7 @@ def main() -> int:
     parser.add_argument("--deps-prefix", type=Path)
     parser.add_argument("--layout-only", action="store_true", help="prepare files and configuration without building Slurm")
     parser.add_argument("--map-store-only", action="store_true",
-                        help="install the map store and submit CLI in an existing controller without restarting it")
+                        help="refresh controller programs and the map store without restarting the service")
     args = parser.parse_args()
     try:
         if args.map_store_only:
@@ -247,7 +274,7 @@ def main() -> int:
             root = args.root.expanduser().resolve()
             if not (root / "runner/submitter/submitter.toml").is_file():
                 raise ValueError("map-store-only requires an existing V3 controller")
-            install_client_files(root, BUNDLE)
+            install_controller_programs(root, BUNDLE)
             print(f"V3 test map store installed at {root / 'persistent/test_maps'}", flush=True)
             return 0
         python = shutil.which(os.path.expanduser(args.python))

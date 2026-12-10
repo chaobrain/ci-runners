@@ -56,7 +56,7 @@ class PrivacyTest(unittest.TestCase):
         output = self.run_masks({
             "PATH": f"{venv_python.parent}{os.pathsep}{self.environment['PATH']}",
             "CI_RUNNER_CORE_ROOT": str(alias), "CI_RUNNER_INSTANCE_DIR": str(instance),
-            "CI_SUBMITTER_PATH": str(submitter / "submitter.py"),
+            "CI_SUBMITTER_PATH": str(submitter / "ci_client.py"),
             "CI_SUBMITTER_CONFIG": str(submitter / "submitter.toml"), "CI_PIP_LOCK": str(lock),
             "GITHUB_WORKSPACE": str(workspace), "RUNNER_TEMP": str(work / "_temp"),
             "RUNNER_TOOL_CACHE": str(work / "_tool"),
@@ -67,7 +67,7 @@ class PrivacyTest(unittest.TestCase):
             self.assertIn(str(path), masks)
         self.assertEqual(len(set(masks)), len(masks))
         self.assertIn("%25", output)
-        example = (f"Checkout in {workspace}\nFile \"{core}/runner/submitter/submitter.py\", line 10\n"
+        example = (f"Checkout in {workspace}\nFile \"{core}/runner/submitter/ci_client.py\", line 10\n"
                    f"File \"{python_root}/lib/python3.13/subprocess.py\", line 20\nRuntimeError: test error")
         for value in sorted(masks, key=len, reverse=True):
             example = example.replace(value, "***")
@@ -94,6 +94,7 @@ class PrivacyTest(unittest.TestCase):
         launcher.write_text("""#!/bin/bash
 set -eu
 printf '%s\\n' "$ACTIONS_RUNNER_HOOK_JOB_STARTED" "${ACTIONS_RUNNER_HOOK_JOB_COMPLETED-unset}" "${ACTIONS_RUNNER_CONTAINER_HOOKS-unset}"
+printf '%s\\n' "$CI_SUBMITTER_PATH"
 export GITHUB_WORKSPACE="$CI_RUNNER_INSTANCE_DIR/_work/repo/repo"
 export RUNNER_TEMP="$CI_RUNNER_INSTANCE_DIR/_work/_temp"
 bash "$ACTIONS_RUNNER_HOOK_JOB_STARTED"
@@ -110,8 +111,9 @@ bash "$ACTIONS_RUNNER_HOOK_JOB_STARTED"
         directory = self.root / "public-runtime"
         process, instance = self.runner_fixture(directory)
         self.assertEqual(process.returncode, 0, process.stderr)
-        hook_path, completed, container, output = process.stdout.split("\n", 3)
+        hook_path, completed, container, ci_client, output = process.stdout.split("\n", 4)
         self.assertEqual((completed, container), ("unset", "unset"))
+        self.assertEqual(Path(ci_client), instance.parents[1] / "runner/submitter/ci_client.py")
         hook = Path(hook_path)
         self.assertEqual(hook, directory / "mask-job-paths.sh")
         self.assertEqual(hook.read_bytes(), (RUNNER / hook.name).read_bytes())

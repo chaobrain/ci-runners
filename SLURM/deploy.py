@@ -22,7 +22,7 @@ try:
     from node_inventory import capacity_config, node_arguments, cpu_indices
 except ModuleNotFoundError:
     # Source checkout; both packaged roles carry the same implementation.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ci_runner_v3/submitter"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ci_runner_v3/protocol"))
     from node_inventory import capacity_config, node_arguments, cpu_indices
 
 HERE = Path(__file__).resolve().parent

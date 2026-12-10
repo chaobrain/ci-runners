@@ -15,10 +15,14 @@ ci_runner_core/
 ├── slurm/                     # 用户态 Slurm 安装及运行状态
 ├── runner/
 │   ├── submitter/
-│   │   ├── submitter.py
-│   │   ├── compute_submitter.py
+│   │   ├── controller.py           # run-submitter.sh 启动的常驻进程
+│   │   ├── ci/                     # CI 的 server.py、admission.py、submitter.py、report.py
+│   │   ├── compute/                # 算例的四个对应模块
+│   │   ├── ci_client.py            # Runner 使用的 CI 客户端
+│   │   ├── ci_slurm_output.py
+│   │   ├── compute_client.py       # 算力客户端
+│   │   ├── submission_protocol.py
 │   │   ├── permission_client.py
-│   │   ├── compute_admission.py
 │   │   ├── compute_queries.py
 │   │   ├── scheduler.py
 │   │   ├── test_map_store.py
@@ -39,7 +43,9 @@ ci_runner_core/
 
 在普通用户环境先启动 `runner/submitter/run-slurm.sh`，等待 `READY`，再启动 `runner/submitter/run-submitter.sh`。控制 Runner 按 `source/runner/README.md` 说明独立注册和启动。管理 `status` 使用管理员个人 Token，CI 提交仍不依赖权限服务。
 
-在已安装的 `source/` 下也可以独立运行 `python3 deploy.py --root <core_root> --map-store-only`，仅更新测试映射存储和提交 CLI（不重启常驻服务）。
+首次从旧的平铺目录切换时，使用控制器安装命令更新启动脚本。后续在已安装的 `source/` 下也可以独立运行 `python3 deploy.py --root <core_root> --map-store-only`，更新控制器的程序文件、客户端和测试映射工具。常驻服务在下次启动时加载新版本。
+
+控制器交付包中的 `docs/ci-consumer-migration.md` 说明被测仓库如何切换提交脚本和覆盖率导入。
 
 ### Stage 3 migration
 

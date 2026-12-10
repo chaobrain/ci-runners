@@ -11,6 +11,7 @@ from scheduler import (
     GPU_STATUS_TTL, TERMINAL_TASK_STATES, collect_node_status, collect_queue_status, collect_resource_status,
     path_component, queue_positions,
 )
+from submission_protocol import validate_control_request
 
 READ_ERRORS = (OSError, RuntimeError, ValueError, TypeError, KeyError)
 NOT_FOUND = "unknown compute workflow or task"
@@ -514,7 +515,11 @@ def status_workflows(scheduler):
 
 async def query_status(scheduler, permission_client, request):
     """Both Unix socket paths use the same independently authenticated handler."""
-    if set(request) != {"type", "token"} or request["type"] != "status":
+    try:
+        action = validate_control_request(request)
+    except ValueError:
+        action = None
+    if action != "status":
         return {"type": "status", "success": False, "error": "invalid status request"}
     if permission_client is None:
         return {"type": "status", "success": False, "error": "permission service unavailable"}

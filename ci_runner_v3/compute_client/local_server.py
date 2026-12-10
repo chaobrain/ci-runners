@@ -7,6 +7,8 @@ import signal
 import sys
 import tomllib
 
+if not Path(__file__).with_name("submission_protocol.py").is_file():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "protocol"))
 from submission_protocol import open_submission_socket, send_message, socket_path
 
 BUFFER_SIZE = 64 * 1024

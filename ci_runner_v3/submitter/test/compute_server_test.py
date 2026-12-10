@@ -16,12 +16,17 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
-from compute_submitter import ComputeSubmitter, pack_source
+from client_paths import COMPUTE_CLIENT_DIR, add_client_paths
+
+add_client_paths()
+from compute_client import pack_source
+from compute.server import ComputeServer
 from permission_client import PermissionClient
 from permission_test_support import PermissionFixture, compute_policy
 from scheduler import Scheduler, Slurm, encode_message
-from submitter import Submitter
-from submitter_test import config
+from controller import serve_submission_sockets
+from ci.server import CIServer
+from ci_server_test import config
 
 
 class LocalSlurm(Slurm):
@@ -122,7 +127,7 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
                                 executors={n: {"ssh_target": "fixture", "executor_root": "/unused"} for n in self.node_names})
         self.slurm = LocalSlurm(self.settings)
         self.core = Scheduler(self.settings, self.slurm)
-        self.compute = ComputeSubmitter(self.core, self.config)
+        self.compute = ComputeServer(self.core, self.config)
         self.node = self.root / "node"
         node_configs = {}
         for name in self.node_names:
@@ -155,7 +160,7 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
                     "--config", str(node_configs[name]), command, *args]
 
         self.enterContext(patch("scheduler.executor_ssh_command", side_effect=local_ssh))
-        self.server = asyncio.create_task(Submitter(self.core).serve_submitter(self.compute))
+        self.server = asyncio.create_task(serve_submission_sockets(CIServer(self.core), self.compute))
         self.clients = []
         self.writers = []
         await wait_for(lambda: self.server.done() or set(self.node_names) == self.core.executor_channels_by_name.keys())
@@ -212,7 +217,7 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
         self.fail("connection closed before result")
 
     async def start_cli(self, plan, program=None):
-        cli = Path(__file__).resolve().parents[1] / "compute_submitter.py"
+        cli = COMPUTE_CLIENT_DIR / "compute_client.py"
         argv = ([sys.executable, str(cli),
                  "--config", str(self.config), "submit", "--output-format", "jsonl"] if program is None else program)
         proc = await asyncio.create_subprocess_exec(
@@ -227,6 +232,24 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
         return proc
 
 class ComputeTest(LocalComputeCase):
+    async def test_cli_and_controller_reject_the_same_malformed_task(self):
+        plan = self.plan()
+        plan["task_list"][0]["command"] = "python3 run.py"
+        message = "command must contain a program and string arguments"
+
+        offline = self.root / "offline.toml"
+        offline.write_text(f'socket_path = "{self.root / "no-controller.sock"}"\n')
+        cli = COMPUTE_CLIENT_DIR / "compute_client.py"
+        client = await self.start_cli(plan, [sys.executable, str(cli), "--config", str(offline), "submit"])
+        stdout, stderr = await asyncio.wait_for(client.communicate(), 5)
+        self.assertEqual(client.returncode, 1, stderr)
+        self.assertEqual(json.loads(stdout), {"accepted": False, "error": message})
+
+        request, _ = self.wire(plan)
+        response, _, _ = await self.open_request(request)
+        self.assertEqual(response, json.loads(stdout))
+        self.assertFalse(self.core.workflows_by_id)
+
     async def test_cli_executes_project_with_selected_python_and_collects_actual_logs(self):
         managed = self.root / "user env/bin"
         managed.mkdir(parents=True)
@@ -285,6 +308,9 @@ class ComputeTest(LocalComputeCase):
         request, package = self.wire(plan)
         ack, _, writer = await self.open_request(request)
         workflow = self.core.workflows_by_id[ack["workflow_id"]]
+        self.assertEqual(workflow.workflow_phase, "UPLOADING")
+        self.assertNotIn(workflow.workflow_id, self.core.pending_workflow_queue)
+        self.assertFalse(self.slurm.submissions)
         writer.write(package)
         await writer.drain()
         writer.close()
@@ -303,7 +329,25 @@ class ComputeTest(LocalComputeCase):
                          ["SUBMITTED", "ALLOCATED", "RUNNING", "PASSED"])
         self.assertFalse(workflow.cancelled)
 
+    async def test_upload_completed_after_cancellation_cannot_restart_workflow(self):
+        request, package = self.wire()
+        ack, reader, writer = await self.open_request(request)
+        workflow = self.core.workflows_by_id[ack["workflow_id"]]
+        await self.core.cancel_workflow(workflow, "withdrawn during upload", kind="cancelled")
+        await wait_for(lambda: workflow.workflow_phase == "FINISHED")
+        writer.write(package)
+        await writer.drain()
+        events = []
+        result = await self.read_result(reader, events=events)
+        self.assertTrue(result["cancelled"])
+        self.assertNotIn("source_received", [event["type"] for event in events])
+        self.assertIsNone(workflow.adapter.archive)
+        self.assertFalse(self.core.waiting_by_submitter)
+        self.assertFalse(self.core.pending_workflow_queue)
+        self.assertFalse(self.slurm.submissions)
+
     async def test_upload_failures_release_every_slot_before_slurm(self):
+        self.slurm.auto_allocate = True
         for error in ("short", "digest", "tar", "missing_hardlink"):
             with self.subTest(error=error):
                 request, package = self.wire(self.plan(3))
@@ -357,7 +401,7 @@ class ComputeTest(LocalComputeCase):
             "type": "submit", "ci_task_list": [dict(self.task(), task_id="ci-shard")],
             "ci_workflow_context": {"repository_name": "repo", "workflow_name": "build",
                                     "workflow_started_at": "20261127-120000", "ci_checkout_dir": str(self.project)},
-        }, self.settings.submitter_socket_path)
+        }, self.settings.ci_socket_path)
         self.assertEqual(ci["type"], "submitted")
         self.assertEqual(len(self.core.waiting_by_submitter["alice"]), 3)
         ongoing.write(package)
@@ -521,7 +565,7 @@ class ComputeTest(LocalComputeCase):
         ]:
             response, _, _ = await self.open_request(invalid)
             self.assertFalse(response["accepted"])
-        ci, _, _ = await self.open_request(request, self.settings.submitter_socket_path)
+        ci, _, _ = await self.open_request(request, self.settings.ci_socket_path)
         self.assertFalse(ci["success"])
         self.assertFalse(self.core.workflows_by_id)
         self.assertFalse(self.core.waiting_by_submitter)
@@ -594,7 +638,7 @@ class ComputeTest(LocalComputeCase):
         self.assertFalse(self.core.waiting_by_submitter)
 
     async def test_daemon_stops_with_an_idle_ci_connection_and_partial_compute_upload(self):
-        _, idle = await asyncio.open_unix_connection(self.settings.submitter_socket_path)
+        _, idle = await asyncio.open_unix_connection(self.settings.ci_socket_path)
         self.writers.append(idle)
         request, package = self.wire()
         ack, _, upload = await self.open_request(request)
@@ -607,7 +651,7 @@ class ComputeTest(LocalComputeCase):
         self.assertFalse(self.core.waiting_by_submitter)
         self.assertFalse(self.slurm.submissions)
         self.assertFalse(self.compute.socket_path.exists())
-        self.assertFalse(self.settings.submitter_socket_path.exists())
+        self.assertFalse(self.settings.ci_socket_path.exists())
 
     async def test_second_listener_cannot_replace_a_socket_bound_during_initialization(self):
         directory = self.root / "second"
@@ -616,7 +660,7 @@ class ComputeTest(LocalComputeCase):
         scheduler = Scheduler(settings, LocalSlurm(settings))
         config = directory / "compute_submitter.toml"
         config.write_text(self.config.read_text())
-        compute = ComputeSubmitter(scheduler, config)
+        compute = ComputeServer(scheduler, config)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as other:
             async def occupy_socket():
                 other.bind(str(compute.socket_path))
@@ -624,9 +668,9 @@ class ComputeTest(LocalComputeCase):
 
             with patch.object(scheduler, "initialize", occupy_socket), patch.object(scheduler, "run", new_callable=AsyncMock):
                 with self.assertRaises(OSError) as caught:
-                    await Submitter(scheduler).serve_submitter(compute)
+                    await serve_submission_sockets(CIServer(scheduler), compute)
             self.assertEqual(caught.exception.errno, errno.EADDRINUSE)
-            self.assertFalse(settings.submitter_socket_path.exists())
+            self.assertFalse(settings.ci_socket_path.exists())
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 client.connect(str(compute.socket_path))
                 connection, _ = other.accept()

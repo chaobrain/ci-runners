@@ -8,8 +8,12 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from client_paths import add_client_paths
+
+add_client_paths()
 from ci_slurm_output import SlurmOutput
-from workflow_report import combine_coverage, organize_report, validate_reporting
+from ci.admission import validate_ci_reporting
+from ci.report import combine_coverage, organize_ci_report
 
 
 class ReportTest(unittest.TestCase):
@@ -58,13 +62,13 @@ class ReportTest(unittest.TestCase):
 
     def result(self, *pairs, reporting=None):
         tasks, rows = zip(*((task, row) for task, row, _ in pairs))
-        return organize_report(self.report, self.checkout, tasks, rows, reporting or self.policy)
+        return organize_ci_report(self.report, self.checkout, tasks, rows, reporting or self.policy)
 
     def test_declaration_validation(self):
         task, _, _ = self.task(reports={"junit": ["temp/**/*.xml"], "pytest_events": "results/events.jsonl"})
         context = {"reporting": self.policy}
-        self.assertEqual(validate_reporting([task], context, self.checkout), self.policy)
-        self.assertIsNone(validate_reporting([{}], {}, self.checkout))
+        self.assertEqual(validate_ci_reporting([task], context, self.checkout), self.policy)
+        self.assertIsNone(validate_ci_reporting([{}], {}, self.checkout))
         for invalid in (
             {**task, "group": ""},
             {**task, "reports": {"junit": ["../x.xml"]}},
@@ -73,11 +77,11 @@ class ReportTest(unittest.TestCase):
             {**task, "reports": {"pytest_events": "temp/*.jsonl"}},
         ):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                validate_reporting([invalid], context, self.checkout)
+                validate_ci_reporting([invalid], context, self.checkout)
         with self.assertRaisesRegex(ValueError, "legacy"):
-            validate_reporting([task], {**context, "workflow_report_steps": []}, self.checkout)
+            validate_ci_reporting([task], {**context, "workflow_report_steps": []}, self.checkout)
         with self.assertRaisesRegex(ValueError, "participating"):
-            validate_reporting([task], {"reporting": {**self.policy, "coverage": self.coverage_policy}}, self.checkout)
+            validate_ci_reporting([task], {"reporting": {**self.policy, "coverage": self.coverage_policy}}, self.checkout)
 
     def test_report_collects_junit_timing_and_opaque_artifacts(self):
         first = self.task(reports={"junit": ["temp/junit.xml"], "pytest_events": "results/events.jsonl",
@@ -189,12 +193,12 @@ class ReportTest(unittest.TestCase):
         second = self.task("other", reports={"junit": ["temp/junit.xml"], "coverage": "temp/cov"})
         self.junit(second[2], '<testcase><skipped/></testcase>')
         reporting = {**self.policy, "coverage": self.coverage_policy}
-        with patch("workflow_report.combine_coverage", return_value={"status": "PASSED", "total": "98%"}) as combine:
+        with patch("ci.report.combine_coverage", return_value={"status": "PASSED", "total": "98%"}) as combine:
             summary = self.result(first, second, reporting=reporting)
             self.assertEqual(summary["errors"], [])
             combine.assert_called_once_with(self.report, self.checkout, self.coverage_policy, [coverage])
         self.junit(second[2])
-        with patch("workflow_report.combine_coverage") as combine:
+        with patch("ci.report.combine_coverage") as combine:
             summary = self.result(first, second, reporting=reporting)
             self.assertTrue(any("missing coverage data" in e for e in summary["errors"]))
             combine.assert_not_called()
@@ -203,13 +207,13 @@ class ReportTest(unittest.TestCase):
         completed = lambda code=0, out="", err="": subprocess.CompletedProcess([], code, out, err)
         input_file = self.root / "coverage.data"
         input_file.touch()
-        with patch("workflow_report.subprocess.run", side_effect=[completed(), completed(), completed(2, "TOTAL 10 2 80%\n")]) as run:
+        with patch("ci.report.subprocess.run", side_effect=[completed(), completed(), completed(2, "TOTAL 10 2 80%\n")]) as run:
             result = combine_coverage(self.report, self.checkout, self.coverage_policy, [input_file])
             self.assertEqual(result["status"], "FAILED")
             self.assertIn("coverage==7.17.0", run.call_args_list[0].args[0])
             self.assertIn("--fail-under=90", run.call_args_list[2].args[0])
             self.assertIn("80%", (self.report / "coverage.txt").read_text())
-        with patch("workflow_report.subprocess.run", side_effect=[completed(), completed(err="partial combination")]):
+        with patch("ci.report.subprocess.run", side_effect=[completed(), completed(err="partial combination")]):
             with self.assertRaisesRegex(ValueError, "partial combination"):
                 combine_coverage(self.report, self.checkout, self.coverage_policy, [input_file])
 

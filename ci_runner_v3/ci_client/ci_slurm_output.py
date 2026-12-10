@@ -22,11 +22,14 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import sys
 import time
 from uuid import uuid4
 import math
 
-from workflow_report import EXTRA, PRIMARY
+if not Path(__file__).with_name("ci_pytest_progress.py").is_file():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "executor"))
+from ci_pytest_progress import EXTRA, PRIMARY
 
 
 ANSI = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")

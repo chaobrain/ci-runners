@@ -15,7 +15,7 @@ user/
 
 ## 用户
 
-从 `user/workspace/submit.py` 提交矩阵算例时，CLI 将 `cluster_job/` 打包交给本地服务。本地服务通过独立的 Unix Socket 连接把同一份请求和返回流转发给控制器的算例入口。CI 通过 CI Runner 直接使用控制器的 `submitter.py` 与 `submitter.sock`。[本地服务的配置与启动](user/local_server/README.md) · [工作区示例](user/workspace/README.md)
+从 `user/workspace/submit.py` 提交矩阵算例时，CLI 将 `cluster_job/` 打包交给本地服务。本地服务把请求和返回流转发给控制器 `compute/server.py` 监听的 `compute_submitter.sock`。CI Runner 使用 `ci_client.py`，通过 `submitter.sock` 直接连接控制器的 `ci/server.py`。[本地服务的配置与启动](user/local_server/README.md) · [工作区示例](user/workspace/README.md)
 
 ## 从开发源码重新导出
 

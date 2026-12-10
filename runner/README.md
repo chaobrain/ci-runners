@@ -68,7 +68,7 @@ bash run-instance.sh controller-slurm-01
 依赖映射的存储 CLI 为 `CI_SUBMITTER_PATH` 同目录下的 `test_map_store.py`，使用
 `CI_RUNNER_CORE_ROOT/persistent/test_maps/`。GitHub Runner 无需为这个接口增加新环境变量或重启。
 
-仓库 CI 使用 `CI_BACKEND=slurm`，匹配 `[self-hosted, linux, x64, slurm]`。如需显式设置 GitHub 仓库的 `CI_SUBMITTER_PATH` 和 `CI_SUBMITTER_CONFIG` 变量，使用 `ROOT/runner/submitter/submitter.py` 和 `ROOT/runner/submitter/submitter.toml` 的实际绝对路径。旧的计划/执行 hook 不再使用。
+仓库 CI 使用 `CI_BACKEND=slurm`，匹配 `[self-hosted, linux, x64, slurm]`。如需显式设置 GitHub 仓库的 `CI_SUBMITTER_PATH` 和 `CI_SUBMITTER_CONFIG` 变量，使用 `ROOT/runner/submitter/ci_client.py` 和 `ROOT/runner/submitter/submitter.toml` 的实际绝对路径。旧的计划/执行 hook 不再使用。
 
 ## 公开日志路径隐私
 

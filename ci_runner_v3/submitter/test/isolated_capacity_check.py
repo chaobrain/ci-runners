@@ -20,12 +20,12 @@ from types import SimpleNamespace
 HERE = Path(__file__).resolve()
 REPO = HERE.parents[3]
 sys.path.insert(0, str(HERE.parents[1]))
-from scheduler import Slurm, SubmitterConfig
+from scheduler import Slurm, ControllerConfig
 from node_admin import NodeAdmin, actual_capacity, state_flags
 
 
 async def check(prefix, inventory, port):
-    config = SubmitterConfig(prefix, prefix / "bin", prefix / "etc/slurm.conf",
+    config = ControllerConfig(prefix, prefix / "bin", prefix / "etc/slurm.conf",
                              frozenset({"node-a", "node-b"}), inventory_path=inventory)
     slurm = Slurm(config)
     states = {0: "free", 1: "busy"}

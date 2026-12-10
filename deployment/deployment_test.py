@@ -149,14 +149,27 @@ class DeploymentTest(unittest.TestCase):
         self.assertFalse(root.exists())
 
     def assert_installed_entries(self, target):
-        for name in ("scheduler.py", "compute_submitter.py", "permission_client.py", "compute_admission.py", "compute_queries.py",
-                     "allocation_ledger.py", "node_admin.py", "node_inventory.py"):
-            self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/submitter" / name).read_bytes())
+        source = REPO / "ci_runner_v3/submitter"
+        for name in ("scheduler.py", "controller.py", "permission_client.py"):
+            self.assertEqual((target / name).read_bytes(), (source / name).read_bytes())
+        for role in ("ci", "compute"):
+            for module in ("__init__", "server", "admission", "submitter", "report"):
+                name = Path(role) / f"{module}.py"
+                self.assertEqual((target / name).read_bytes(), (source / name).read_bytes())
+        for old in ("submitter.py", "compute_submitter.py", "ci_server.py", "compute_server.py",
+                    "workflow_report.py", "ci_workflow_report.py", "compute_admission.py"):
+            self.assertFalse((target / old).exists(), old)
+        self.assertEqual((target / "allocation_ledger.py").read_bytes(),
+                         (REPO / "ci_runner_v3/persistent_logs/allocation_ledger.py").read_bytes())
         self.assertEqual((target / "service_logs.py").read_bytes(), (REPO / "ci_runner_v3/executor/service_logs.py").read_bytes())
-        result = subprocess.run([sys.executable, "-E", str(target / "submitter.py"), "--help"],
+        for name in ("submission_protocol.py", "compute_queries.py", "node_admin.py", "node_inventory.py"):
+            self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/protocol" / name).read_bytes())
+        self.assertEqual((target / "compute_client.py").read_bytes(),
+                         (REPO / "ci_runner_v3/compute_client/compute_client.py").read_bytes())
+        result = subprocess.run([sys.executable, "-E", str(target / "ci_client.py"), "--help"],
                                 cwd=self.root, check=True, capture_output=True, text=True)
-        self.assertIn("{serve,status,submit}", result.stdout)
-        result = subprocess.run([sys.executable, "-E", str(target / "compute_submitter.py"), "submit", "--help"],
+        self.assertIn("{status,submit}", result.stdout)
+        result = subprocess.run([sys.executable, "-E", str(target / "compute_client.py"), "submit", "--help"],
                                 cwd=self.root, check=True, capture_output=True, text=True)
         self.assertIn("--output-format {jsonl}", result.stdout)
 
@@ -171,14 +184,24 @@ class DeploymentTest(unittest.TestCase):
         local = layout / "user/local_server"
         workspace = layout / "user/workspace"
         self.assertEqual({p.name for p in local.glob("*.py")}, {"local_server.py", "compute_submitter.py", "submission_protocol.py"})
+        self.assertEqual((controller / "SLURM/node_inventory.py").read_bytes(),
+                         (REPO / "ci_runner_v3/protocol/node_inventory.py").read_bytes())
+        self.assertEqual((local / "submission_protocol.py").read_bytes(),
+                         (controller / "submission_protocol.py").read_bytes())
+        self.assertEqual((local / "compute_submitter.py").read_bytes(),
+                         (REPO / "ci_runner_v3/compute_client/compute_client.py").read_bytes())
+        self.assertEqual((local / "local_server.py").read_bytes(),
+                         (REPO / "ci_runner_v3/compute_client/local_server.py").read_bytes())
         self.assertTrue((workspace / "cluster_job/data/matrix_input.json").is_file())
         (workspace / "submit.py").write_text("# customized\n")
         (workspace / "cluster_job/run.py").unlink()
         (local / "compute_submitter.toml").write_text('socket_path = "/example/user.sock"\n')
         shutil.copy2(self.config / "submitter.toml", controller)
         shutil.copy2(self.config / "inventory.toml", controller / "SLURM")
+        (controller / "compute_submitter.py").touch()
         shutil.copy2(self.config / "nodes/node-a.toml", node / "nodes")
         self.run_deploy("layout", "--root", layout)
+        self.assertFalse((controller / "compute_submitter.py").exists())
         self.assertEqual((workspace / "submit.py").read_text(), "# customized\n")
         self.assertFalse((workspace / "cluster_job/run.py").exists())
         self.assertEqual((local / "compute_submitter.toml").read_text(), 'socket_path = "/example/user.sock"\n')
@@ -186,8 +209,24 @@ class DeploymentTest(unittest.TestCase):
                              (node, ["--root", str(self.root / "node"), "--node", "node-a"])]:
             subprocess.run([sys.executable, "-E", str(source / "deploy.py"), *args, "--python", sys.executable],
                            cwd=self.root, check=True, capture_output=True, text=True)
-        self.assert_installed_entries(self.root / "core/runner/submitter")
+        target = self.root / "core/runner/submitter"
+        self.assert_installed_entries(target)
+        self.assertIn(str(target / "controller.py"), (target / "run-submitter.sh").read_text())
         self.assertTrue((self.root / "node/executor/run.sh").is_file())
+        guide = (REPO / "docs/ci-consumer-migration.md").read_bytes()
+        for docs in (controller / "docs", self.root / "core/source/docs"):
+            self.assertEqual((docs / "ci-consumer-migration.md").read_bytes(), guide)
+        check_coverage_import = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "client = Path(os.environ['CI_SUBMITTER_PATH']).resolve(strict=True)\n"
+            "sys.path.insert(0, str(client.parent))\n"
+            "from ci.report import combine_coverage\n"
+            "assert combine_coverage.__module__ == 'ci.report'\n"
+            "assert 'scheduler' not in sys.modules"
+        )
+        subprocess.run([sys.executable, "-I", "-c", check_coverage_import], cwd=workspace,
+                       env={**os.environ, "CI_SUBMITTER_PATH": str(target / "ci_client.py")}, check=True)
 
     def test_map_only_requires_no_vendor_and_preserves_existing_configuration(self):
         root = self.root / "core"
@@ -195,6 +234,8 @@ class DeploymentTest(unittest.TestCase):
         target.mkdir(parents=True)
         (target / "submitter.toml").write_text("existing = true\n")
         (target / "compute_submitter.toml").write_text("default_waiting_limit = 7\n[users]\n")
+        (target / "submitter.py").touch()
+        (target / "workflow_report.py").touch()
         self.run_deploy("core", "--root", root, "--map-store-only",
                         "--config-dir", self.root / "missing-config", "--vendor-dir", self.root / "missing-vendor")
         self.assertEqual((target / "submitter.toml").read_text(), "existing = true\n")
@@ -202,8 +243,8 @@ class DeploymentTest(unittest.TestCase):
         self.assertTrue((root / "persistent/test_maps").is_dir())
         self.assertFalse((root / "slurm").exists())
         self.assert_installed_entries(target)
-        for name in ("submitter.py", "test_map_store.py", "workflow_report.py", "ci_slurm_output.py"):
-            self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/submitter" / name).read_bytes())
+        for name in ("ci_client.py", "test_map_store.py", "ci_slurm_output.py"):
+            self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/ci_client" / name).read_bytes())
         self.assertEqual((target / "ci_pytest_progress.py").read_bytes(),
                          (REPO / "ci_runner_v3/executor/ci_pytest_progress.py").read_bytes())
         self.assertFalse((target / "gpu_occupancy.py").exists())
@@ -250,21 +291,24 @@ class DeploymentTest(unittest.TestCase):
     def test_installed_daemon_admits_both_installed_clients_through_separate_sockets(self):
         core = self.root / "core"
         target = core / "runner/submitter"
-        target.mkdir(parents=True)
-        slurm_bin = core / "slurm/bin"
-        slurm_bin.mkdir(parents=True)
-        settings = (self.config / "submitter.toml").read_text().replace("/path/to/ci_runner_core", str(core))
-        (target / "submitter.toml").write_text(settings.replace("poll_interval = 5", "poll_interval = 0.02"))
-        self.run_deploy("core", "--root", core, "--map-store-only")
-        self.assertFalse((target / "compute_submitter.toml").exists())
+        layout = self.root / "distribution"
+        self.run_deploy("layout", "--root", layout)
+        controller = layout / "server/controller"
+        settings = (self.config / "submitter.toml").read_text()
+        (controller / "submitter.toml").write_text(settings.replace("poll_interval = 5", "poll_interval = 0.02"))
+        shutil.copy2(self.config / "inventory.toml", controller / "SLURM")
         token = secrets.token_hex(32)
         permissions = PermissionFixture({token: compute_policy("example", ["node-a"], task_limit=1)})
         self.addCleanup(permissions.close)
         credential = self.root / "credential"
         credential.write_text(token + "\n")
-        (target / "compute_submitter.toml").write_text(
+        (controller / "compute_submitter.toml").write_text(
             f'default_waiting_limit = 1\npermission_server_url = "{permissions.url}"\n'
         )
+        subprocess.run([sys.executable, "-E", str(controller / "deploy.py"), "--root", str(core),
+                        "--layout-only", "--python", sys.executable], cwd=self.root, check=True, capture_output=True)
+        slurm_bin = core / "slurm/bin"
+        slurm_bin.mkdir(exist_ok=True)
         (slurm_bin / "scontrol").write_text(
             "#!/bin/sh\ncase \"$2\" in\n"
             "nodes) echo 'NodeName=node-a Gres=(null) AvailableFeatures=ci_general ActiveFeatures=ci_general "
@@ -280,14 +324,17 @@ class DeploymentTest(unittest.TestCase):
         project = self.root / "project"
         project.mkdir()
         task = {"command": ["true"], "resources": {"cpus": 1, "gpus": 0, "memory": "1G", "minutes": 1}}
-        plans = {
-            "compute_submitter.py": {"workflow_context": {"source": {"root": str(project)},
-                                                          "environment": {"python_path": sys.executable}}, "task_list": [task]},
-            "submitter.py": {"ci_workflow_context": {"ci_checkout_dir": str(project), "repository_name": "repo",
-                                                     "workflow_name": "build", "workflow_started_at": "20261127-120000"},
-                             "ci_task_list": [dict(task, task_id="ci-shard")]},
-        }
-        with subprocess.Popen([sys.executable, "-E", str(target / "submitter.py"), "serve"],
+        compute_plan = {"workflow_context": {"source": {"root": str(project)},
+                                            "environment": {"python_path": sys.executable}}, "task_list": [task]}
+        ci_plan = {"ci_workflow_context": {"ci_checkout_dir": str(project), "repository_name": "repo",
+                                          "workflow_name": "build", "workflow_started_at": "20261127-120000"},
+                   "ci_task_list": [dict(task, task_id="ci-shard")]}
+        runner = self.root / "ci-client-only"
+        runner.mkdir()
+        for name in ("ci_client.py", "ci_slurm_output.py", "test_map_store.py", "ci_pytest_progress.py", "submission_protocol.py"):
+            shutil.copy2(target / name, runner / name)
+        (runner / "submitter.toml").write_text(f'core_root = {json.dumps(str(core))}\n')
+        with subprocess.Popen([sys.executable, "-E", str(target / "controller.py")],
                               cwd=project, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as daemon:
             try:
                 deadline = time.monotonic() + 5
@@ -297,18 +344,19 @@ class DeploymentTest(unittest.TestCase):
                     if time.monotonic() >= deadline:
                         self.fail("installed daemon did not open both entry points")
                     time.sleep(.02)
-                for name, plan in plans.items():
+                for program, plan in ((target / "compute_client.py", compute_plan), (target / "ci_client.py", ci_plan),
+                                      (runner / "ci_client.py", ci_plan)):
                     env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPUTE_SUBMITTER_", "GITHUB_"))}
-                    if name.startswith("compute"):
+                    if program.name == "compute_client.py":
                         env["COMPUTE_SUBMITTER_TOKEN_FILE"] = str(credential)
-                    result = subprocess.run([sys.executable, "-E", str(target / name), "submit"], input=json.dumps(plan),
+                    result = subprocess.run([sys.executable, "-E", str(program), "submit"], input=json.dumps(plan),
                                             cwd=project, env=env, text=True, capture_output=True, timeout=8)
                     messages = list(map(json.loads, result.stdout.splitlines()))
                     self.assertEqual(result.returncode, 1, result.stderr)
                     self.assertTrue(any("fixture rejected job" in error for error in messages[-1]["errors"]))
                     journal = Path(messages[0]["report_dir"]) / "scheduler.jsonl"
                     registration = json.loads(journal.read_text().splitlines()[0])
-                    if name.startswith("compute"):
+                    if program.name == "compute_client.py":
                         self.assertTrue(messages[0]["accepted"])
                         self.assertEqual((registration["source"], registration["task_ids"]), ("compute", ["task-0"]))
                     else:

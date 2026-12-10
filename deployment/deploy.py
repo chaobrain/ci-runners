@@ -15,17 +15,24 @@ import tomllib
 REPO = Path(__file__).resolve().parents[1]
 SUBMITTER = REPO / "ci_runner_v3/submitter"
 EXECUTOR = REPO / "ci_runner_v3/executor"
+COMPUTE_CLIENT = REPO / "ci_runner_v3/compute_client"
+PROTOCOL = REPO / "ci_runner_v3/protocol"
 RUNNER_VERSION = "2.338.2"
 SLURM_VERSION = "26.11.0"
 
 sys.path.insert(0, str(SUBMITTER))
 from permission_client import read_local_compute_config
+if __package__:
+    from .core import CONTROLLER_PROGRAMS, remove_retired_programs
+else:
+    from core import CONTROLLER_PROGRAMS, remove_retired_programs
 
 
 def copy_files(source: Path, target: Path, names: tuple[str, ...]) -> None:
-    target.mkdir(parents=True, exist_ok=True)
     for name in names:
-        shutil.copy2(source / name, target / name)
+        destination = target / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source / name, destination)
 
 
 def copy_local_config(source: Path, target: Path) -> None:
@@ -44,11 +51,8 @@ def copy_local_config(source: Path, target: Path) -> None:
 
 
 def copy_controller_programs(bundle: Path) -> None:
-    copy_files(SUBMITTER, bundle, ("submitter.py", "scheduler.py", "compute_submitter.py", "compute_client.py",
-                                  "permission_client.py", "compute_admission.py", "compute_queries.py",
-                                  "allocation_ledger.py", "node_admin.py", "node_inventory.py",
-                                  "submission_protocol.py", "test_map_store.py", "workflow_report.py", "ci_slurm_output.py"))
-    copy_files(EXECUTOR, bundle, ("ci_pytest_progress.py", "service_logs.py"))
+    for role, names in CONTROLLER_PROGRAMS.items():
+        copy_files(REPO / "ci_runner_v3" / role, bundle, names)
     shutil.copy2(REPO / "deployment/core.py", bundle / "deploy.py")
 
 
@@ -56,22 +60,22 @@ def copy_controller_tools(bundle: Path) -> None:
     shutil.copy2(REPO / "deployment/core.md", bundle / "README.md")
     shutil.copy2(REPO / "templates/compute_submitter.toml.example", bundle)
     copy_files(REPO / "SLURM", bundle / "SLURM", ("README.md", "SHA256SUMS", "build.sh", "deploy.py", "gpu_topology.py"))
-    copy_files(SUBMITTER, bundle / "SLURM", ("node_inventory.py",))
+    copy_files(PROTOCOL, bundle / "SLURM", ("node_inventory.py",))
     copy_files(REPO / "runner", bundle / "runner", (
         "README.md", "common.sh", "configure-python.sh", "configure-proxy.py", "register.sh", "run-instance.sh",
         "services.sh", "mask-job-paths.sh",
     ))
     shutil.copy2(REPO / "templates/runner.conf.example", bundle / "runner/runner.conf.example")
     shutil.copy2(REPO / "templates/proxy.toml.example", bundle / "runner/proxy.toml.example")
-    copy_files(REPO / "docs", bundle / "docs", ("ci-runners_v3.md",))
+    copy_files(REPO / "docs", bundle / "docs", ("ci-runners_v3.md", "ci-consumer-migration.md"))
 
 
 def prepare_core(bundle: Path, config: Path, vendor: Path, map_only: bool) -> None:
     copy_controller_programs(bundle)
     copy_files(SUBMITTER / "test", bundle / "test", (
-        "submitter_test.py", "scheduler_test.py", "test_map_store_test.py", "workflow_report_test.py",
+        "ci_server_test.py", "scheduler_test.py", "test_map_store_test.py", "ci_workflow_report_test.py",
         "permission_test_support.py", "permission_client_test.py", "compute_admission_test.py", "compute_queries_test.py",
-        "compute_submitter_test.py", "local_server_test.py", "stage4_test.py", "node_inventory_test.py",
+        "compute_server_test.py", "local_server_test.py", "stage4_test.py", "node_inventory_test.py", "client_paths.py",
     ))
     if map_only:
         return
@@ -129,16 +133,22 @@ def export_layout(root: Path) -> None:
         shutil.copy2(REPO / "templates/inventory.toml.example", controller / "SLURM")
         copy_executor_programs(executor)
         copy_files(REPO / "templates", executor / "nodes", ("executor.toml.example",))
-        copy_files(SUBMITTER, local, ("local_server.py", "submission_protocol.py"))
-        shutil.copy2(SUBMITTER / "compute_client.py", local / "compute_submitter.py")
+        copy_files(COMPUTE_CLIENT, local, ("local_server.py",))
+        copy_files(PROTOCOL, local, ("submission_protocol.py",))
+        shutil.copy2(COMPUTE_CLIENT / "compute_client.py", local / "compute_submitter.py")
         shutil.copy2(REPO / "templates/local_server.toml.example", local / "compute_submitter.toml.example")
         shutil.copy2(REPO / "deployment/local-server.md", local / "README.md")
         shutil.copy2(REPO / "deployment/layout.md", roles / "README.md")
-        for file in roles.rglob("*"):
+        # Publish dependencies before entry points, using the full role-relative path.
+        controller_paths = (controller / name for names in CONTROLLER_PROGRAMS.values() for name in names)
+        publish_order = {path: index for index, path in enumerate(controller_paths)}
+        publish_order[local / "submission_protocol.py"] = 0
+        for file in sorted(roles.rglob("*"), key=lambda path: publish_order.get(path, len(publish_order))):
             if file.is_file():
                 target = root / file.relative_to(roles)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 file.replace(target)
+        remove_retired_programs(root / "server/controller")
         if not workspace.exists():
             # Publish the example once. Future exports never write into user projects.
             sample = REPO / "examples/workspace"
@@ -206,7 +216,7 @@ def main() -> int:
     core.add_argument("--deps-prefix", type=Path)
     modes = core.add_mutually_exclusive_group()
     modes.add_argument("--layout-only", action="store_true", help="install files/config without building Slurm")
-    modes.add_argument("--map-store-only", action="store_true", help="update only the map store and submit CLI")
+    modes.add_argument("--map-store-only", action="store_true", help="refresh controller programs and the map store without restarting the service")
     executor.add_argument("--node", required=True, help="name of the TOML file in config/nodes/")
     executor.add_argument("--root", type=Path, help="override the local executor root")
     args = parser.parse_args()

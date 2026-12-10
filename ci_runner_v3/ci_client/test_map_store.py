@@ -89,6 +89,8 @@ def write_selection(report_dir: Path, selection: dict) -> None:
 
 
 class TestMapStore:
+    __test__ = False  # pytest also scans this CLI module by filename.
+
     def __init__(self, core_root: Path):
         self.root = core_root / "persistent" / "test_maps"
 

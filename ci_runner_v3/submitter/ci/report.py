@@ -1,6 +1,7 @@
 """Standard, stage-neutral reports for one completed workflow."""
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import os
@@ -12,12 +13,17 @@ import tempfile
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from scheduler import Scheduler, Workflow
+    from .admission import CIPlan
 
 try:
     from ci_pytest_progress import PRIMARY, EXTRA, PytestProgress
 except ModuleNotFoundError:
-    # Source checkout; deployment installs the same module beside this file.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "executor"))
+    # In a checkout the shared progress reader lives with the executor.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "executor"))
     from ci_pytest_progress import PRIMARY, EXTRA, PytestProgress
 
 
@@ -37,54 +43,6 @@ def under(root: Path, value: str) -> Path:
     if not path.is_relative_to(root.resolve()) or path == root.resolve():
         raise ValueError(f"report path is outside its directory: {value!r}")
     return path
-
-
-def validate_reporting(tasks, context, checkout: Path):
-    """Validate declarations once, before any job can be scheduled."""
-    if "reporting" not in context:
-        return None
-    reporting = context["reporting"]
-    if not isinstance(reporting, dict) or type(reporting.get("version")) is not int or reporting["version"] != 1:
-        raise ValueError("unsupported reporting version")
-    if set(reporting) - {"version", "coverage"} or "workflow_report_steps" in context:
-        raise ValueError("generic reporting is incompatible with legacy report steps")
-    coverage = reporting.get("coverage")
-    participants = False
-    for task in tasks:
-        if not isinstance(task.get("group"), str) or not task["group"].strip() or any(ord(c) < 32 for c in task["group"]):
-            raise ValueError("every reported task must declare a nonempty group")
-        reports = task.get("reports")
-        if not isinstance(reports, dict) or set(reports) - {"junit", "pytest_events", "coverage", "artifacts"}:
-            raise ValueError("invalid task reports declaration")
-        if "junit" in reports:
-            if not isinstance(reports["junit"], list) or not reports["junit"]:
-                raise ValueError("junit must declare at least one path or glob")
-            for path in reports["junit"]:
-                relative_path(path, glob=True)
-        for name in ("pytest_events", "coverage"):
-            if name in reports:
-                relative_path(reports[name])
-        participants |= "coverage" in reports
-        artifacts = reports.get("artifacts", {})
-        if not isinstance(artifacts, dict):
-            raise ValueError("artifacts must be a mapping")
-        for name, path in artifacts.items():
-            if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name in {".", ".."}:
-                raise ValueError("invalid artifact name")
-            relative_path(path)
-    if participants != ("coverage" in reporting):
-        raise ValueError("coverage policy and participating tasks must both be declared")
-    if participants:
-        if not isinstance(coverage, dict) or set(coverage) != {"version", "config", "minimum"}:
-            raise ValueError("invalid coverage policy")
-        version, minimum = coverage["version"], coverage["minimum"]
-        if not isinstance(version, str) or not re.fullmatch(r"[0-9][A-Za-z0-9.+!_-]*", version):
-            raise ValueError("invalid coverage tool version")
-        if type(minimum) not in (int, float) or not 0 <= minimum <= 100:
-            raise ValueError("invalid coverage minimum")
-        if not under(checkout, relative_path(coverage["config"])).is_file():
-            raise ValueError("coverage configuration is missing")
-    return reporting
 
 
 def read_events(path, *, successful):
@@ -222,7 +180,7 @@ def combine_coverage(report, checkout, policy, inputs):
         return result
 
 
-def organize_report(report: Path, checkout: Path, tasks, index, reporting, *, cancelled=False):
+def organize_ci_report(report: Path, checkout: Path, tasks, index, reporting, *, cancelled=False):
     """Produce one normalized report; raw framework artifacts remain untouched."""
     expected = {task["task_id"]: task for task in tasks}
     jobs = {job["task_id"]: job for job in index}
@@ -320,3 +278,66 @@ def organize_report(report: Path, checkout: Path, tasks, index, reporting, *, ca
     for name, value in (("summary.json", summary), ("item_durations.json", timing), ("artifacts.json", artifact_manifest)):
         (report / name).write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return summary
+
+
+class CIReport:
+    """Collect per-workflow reports and serialize repository commands on this controller."""
+
+    def __init__(self, scheduler: Scheduler):
+        self.scheduler = scheduler
+        self.command_lock = asyncio.Lock()
+
+    async def finalize(self, workflow: Workflow, index: list[dict], plan: CIPlan) -> None:
+        try:
+            if plan.reporting is not None:
+                groups = {task["task_id"]: task["group"] for task in workflow.tasks}
+                for entry in index:
+                    entry["group"] = groups[entry["task_id"]]
+            job_index_path = workflow.workflow_result_dir / "job_index.json"
+            job_index_path.write_text(json.dumps(index, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            if plan.reporting is not None:
+                await self.scheduler.log(workflow, "Generating workflow reports", event="report_step", state="RUNNING")
+                summary = await asyncio.to_thread(
+                    organize_ci_report, workflow.workflow_result_dir, plan.checkout,
+                    workflow.tasks, index, plan.reporting, cancelled=workflow.cancelled,
+                )
+                for error in summary["errors"]:
+                    workflow.add_error("report", error)
+                await self.scheduler.log(workflow, "Finished workflow reports", event="report_step", state="FINISHED",
+                                         exit_code=int(bool(summary["errors"])))
+            elif plan.report_steps and not workflow.cancelled:
+                # Report commands can install into the shared controller Python.
+                async with self.command_lock:
+                    if not workflow.cancelled:
+                        await self.run_commands(workflow, job_index_path, plan)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            workflow.add_error("report", f"report processing failed: {exc}")
+
+    async def run_commands(self, workflow: Workflow, job_index_path: Path, plan: CIPlan) -> None:
+        for step in plan.report_steps:
+            command = step["command"]
+            await self.scheduler.log(workflow, "Generating workflow reports", event="report_step", state="RUNNING")
+            env = {
+                **os.environ, **step.get("env", {}),
+                "CI_WORKFLOW_RESULT_DIR": str(workflow.workflow_result_dir),
+                "CI_WORKFLOW_JOB_INDEX": str(job_index_path),
+                "CI_WORKFLOW_ID": workflow.workflow_id,
+            }
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    *command, cwd=plan.checkout, env=env,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                )
+                assert process.stdout is not None
+                async for line in process.stdout:
+                    await self.scheduler.log(workflow, line.decode(errors="replace").rstrip("\r\n"), event="report_output")
+                exit_code = await process.wait()
+                if exit_code:
+                    workflow.add_error("report_command", f"report command {command!r} exited with {exit_code}",
+                                       exit_code=exit_code)
+                await self.scheduler.log(workflow, f"Report command exited with {exit_code}", event="report_step",
+                                         state="FINISHED", exit_code=exit_code)
+            except (OSError, ValueError, TypeError) as exc:
+                workflow.add_error("report", f"report command {command!r}: {exc}")
+                await self.scheduler.log(workflow, "Report command could not run", event="report_step", state="FAILED")

@@ -1,11 +1,122 @@
-"""Project server-authorized resource candidates onto the existing Slurm request."""
+"""Authorize ordinary compute submissions against user policy and Slurm inventory."""
 from __future__ import annotations
 
+import asyncio
 from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
 import re
 
-from permission_client import ComputePermission
-from scheduler import allocation_walltime_minutes, device_feature, path_component, slurm_resource_args
+from scheduler import (
+    Scheduler, WorkflowContext, allocation_walltime_minutes, collect_resource_status, device_feature,
+    path_component, slurm_resource_args,
+)
+from permission_client import ComputePermission, PermissionClient
+from submission_protocol import validate_submit_context, validate_submit_request, validate_submit_tasks
+
+
+@dataclass(frozen=True)
+class ComputeUser:
+    name: str
+    waiting_limit: int
+    result_roots: tuple[Path, ...]
+    account: str | None
+
+
+def waiting_limit(value) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError("waiting limit must be a nonnegative integer")
+    return value
+
+
+def load_users(settings: dict) -> dict[str, ComputeUser]:
+    default_limit = waiting_limit(settings["default_waiting_limit"])
+    users = {}
+    policies = settings.get("users", {})
+    if not isinstance(policies, dict):
+        raise ValueError("users must be a table of compute submitters")
+    for name, policy in policies.items():
+        path_component(name)
+        if not isinstance(policy, dict):
+            raise ValueError(f"expected a policy table for {name}")
+        if set(policy) - {"waiting_limit", "result_roots", "account"}:
+            raise ValueError("local compute user policies may only specify waiting_limit, result_roots and account; migrate credentials to the permission server")
+        roots = policy.get("result_roots", [])
+        if not isinstance(roots, list) or any(not isinstance(p, str) or not Path(p).is_absolute() for p in roots):
+            raise ValueError("result_roots must be a list of absolute directories")
+        account = path_component(policy["account"]) if "account" in policy else None
+        users[name] = ComputeUser(name, waiting_limit(policy.get("waiting_limit", default_limit)),
+                                    tuple(Path(p).resolve() for p in roots), account)
+    return users
+
+
+def allowed_result_dir(value: str, user: ComputeUser) -> Path:
+    path = Path(value)
+    if not path.is_absolute() or ".." in path.parts or not path.name:
+        raise ValueError("result_dir must be an absolute path under an authorized result root")
+    parent = path.parent.resolve(strict=True)
+    if not any(parent.is_relative_to(root) for root in user.result_roots):
+        raise ValueError("result_dir is outside the submitter's authorized result roots")
+    return parent / path.name
+
+
+@dataclass(frozen=True)
+class ComputePlan:
+    context: WorkflowContext
+    tasks: list[dict]
+    user: ComputeUser
+    task_limit: int
+    result_dir: Path | None
+    package: dict
+
+
+class ComputeAdmission:
+    def __init__(self, scheduler: Scheduler, settings: dict):
+        self.scheduler = scheduler
+        self.default_waiting_limit = waiting_limit(settings["default_waiting_limit"])
+        self.users = load_users(settings)
+        self._policy_lock = asyncio.Lock()
+
+    async def check(self, request: dict, permissions: PermissionClient) -> ComputePlan:
+        validate_submit_request(request)
+        # Serialize authorization with policy publication so a slower, older
+        # response cannot replace newer shared admission constraints.
+        async with self._policy_lock:
+            permission = await permissions.query_compute(request["token"])
+            self.scheduler.update_gpu_policy(permission.user, permission.gpu_limit, permission.gpu_model_limits)
+        if not permission.compute_enabled or "local" not in permission.allowed_pools or not permission.allowed_nodes:
+            raise ValueError("compute permission denied")
+        user = self.users.get(permission.user, ComputeUser(permission.user, self.default_waiting_limit, (), None))
+        context = request["workflow_context"]
+        validate_submit_context(context)
+        result_dir = allowed_result_dir(context["result_dir"], user) if "result_dir" in context else None
+        tasks = validate_compute_tasks(request["task_list"], self.scheduler, user)
+        validate_task_minutes(tasks, permission)
+        try:
+            snapshot = await collect_resource_status(self.scheduler.slurm, admission=True)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            # Submission admission consults a global snapshot internally.
+            # Ordinary users must not receive its private node diagnostics.
+            raise ValueError("Slurm resource status unavailable") from None
+        tasks = constrain_tasks(tasks, self.scheduler.config, permission, snapshot)
+        prefix = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-compute")
+        workflow_context = WorkflowContext(prefix, "", python_path=context["environment"]["python_path"])
+        return ComputePlan(workflow_context, tasks, user, permission.task_limit, result_dir, context["package"])
+
+
+def validate_compute_tasks(tasks, scheduler: Scheduler, user: ComputeUser) -> list[dict]:
+    validate_submit_tasks(tasks)
+    normalized = []
+    for task in tasks:
+        resources = dict(task["resources"])
+        if user.account is not None:
+            resources["account"] = user.account
+        slurm_resource_args(scheduler.config, resources)
+        if resources.get("exclusive") and len(tasks) != 1:
+            raise ValueError("exclusive workflow must contain exactly one task")
+        normalized.append({**task, "resources": resources})
+    return normalized
 
 
 def _memory_mib(value: str) -> int:

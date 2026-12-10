@@ -1,12 +1,10 @@
 """Resource admission constrains actual scheduling, not only request syntax."""
 from dataclasses import replace
 from types import SimpleNamespace
-import asyncio
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from compute_admission import constrain_tasks
-from compute_submitter import ComputeSubmitter
+from compute.admission import ComputeAdmission, constrain_tasks
 from permission_client import ComputePermission
 from scheduler import parse_slurm_job_allocation, slurm_resource_args
 
@@ -127,13 +125,10 @@ class ComputeAdmissionTests(unittest.TestCase):
 
 class AdmissionDiagnosticTests(unittest.IsolatedAsyncioTestCase):
     async def test_resource_snapshot_failure_is_private(self):
-        submitter = ComputeSubmitter.__new__(ComputeSubmitter)
-        submitter.scheduler = Mock(config=SimpleNamespace(cpu_partitions="cpu", gpu_partitions="gpu"))
-        submitter.scheduler.config.cpu_partitions = "cpu"
-        submitter.users = {}
-        submitter._policy_lock = asyncio.Lock()
-        submitter.default_waiting_limit = 2
-        submitter.authenticate = AsyncMock(return_value=ComputePermission(
+        scheduler = Mock(config=SimpleNamespace(cpu_partitions="cpu", gpu_partitions="gpu"))
+        admission = ComputeAdmission(scheduler, {"default_waiting_limit": 2})
+        permissions = Mock()
+        permissions.query_compute = AsyncMock(return_value=ComputePermission(
             "fixture", "user", True, ("local",), (), ("node-a",), 0, {}, 2, 60
         ))
         request = {"type": "submit_compute", "token": "fixture-token", "workflow_context": {
@@ -141,11 +136,11 @@ class AdmissionDiagnosticTests(unittest.IsolatedAsyncioTestCase):
         }, "task_list": [{"command": ["fixture"], "resources": {
             "cpus": 1, "gpus": 0, "memory": "1G", "minutes": 5
         }}]}
-        with patch("compute_submitter.collect_resource_status",
+        with patch("compute.admission.collect_resource_status",
                    side_effect=RuntimeError("private operator diagnostic")):
             with self.assertRaisesRegex(ValueError, "^Slurm resource status unavailable$"):
-                await submitter.admit(request, None)
-        submitter.scheduler.register_workflow.assert_not_called()
+                await admission.check(request, permissions)
+        scheduler.register_workflow.assert_not_called()
 
 
 if __name__ == "__main__":

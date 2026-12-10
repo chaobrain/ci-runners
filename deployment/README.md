@@ -25,13 +25,15 @@ python3 deployment/deploy.py core --root /path/to/ci_runner_core --python /path/
 
 默认构建并配置 Slurm。`--deps-prefix` 指定私有编译依赖；`--jobs` 指定编译并行数，`--port` 指定 Slurm 私有端口。`--layout-only` 仅生成源码和配置，不编译 Slurm。详见 [Slurm 说明](../SLURM/README.md)。
 
-已有控制器只需更新提交 CLI 与测试映射存储时：
+从旧的平铺目录迁移时，先执行上面的控制器安装以更新 `run-submitter.sh` 和 Runner 启动脚本。已有 Slurm 安装可以使用 `--layout-only`。
+
+后续可以单独刷新程序文件和测试映射工具。
 
 ```bash
 python3 deployment/deploy.py core --root /path/to/ci_runner_core --map-store-only
 ```
 
-这个模式不需要第三方依赖，不会重启常驻进程或修改现有 Slurm 配置。
+这个模式从源码安装两个服务包、调度器和客户端。正在运行的控制器在下次启动时加载新版本。
 
 ## 执行器
 

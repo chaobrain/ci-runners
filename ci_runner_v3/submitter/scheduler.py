@@ -22,6 +22,10 @@ from uuid import uuid4
 
 import tomllib
 
+if not Path(__file__).with_name("submission_protocol.py").is_file():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "protocol"))
+if not Path(__file__).with_name("allocation_ledger.py").is_file():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "persistent_logs"))
 from allocation_ledger import AllocationLedger, task_key, utc_epoch, utc_now
 try:
     from service_logs import ServiceLogStore
@@ -29,7 +33,7 @@ except ModuleNotFoundError:
     # Source checkout: canonical shared module lives with Executor.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "executor"))
     from service_logs import ServiceLogStore
-from submission_protocol import JSON_LINE_LIMIT, encode_message, read_message, send_message
+from submission_protocol import ControllerPaths, JSON_LINE_LIMIT, encode_message, path_component, read_message, send_message
 
 ACTIVE_SLURM_STATES = {"PENDING", "CONFIGURING", "RUNNING"}
 GENERAL_FEATURE = "ci_general"
@@ -45,12 +49,6 @@ TERMINAL_SLURM_STATES = {
 TERMINAL_TASK_STATES = {"PASSED", "FAILED", "INFRA_ERROR", "TIMEOUT", "CANCELLED"}
 
 
-def path_component(value: str) -> str:
-    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", value) or value in {".", ".."}:
-        raise ValueError(f"invalid path component: {value!r}")
-    return value
-
-
 def device_feature(value: str) -> str:
     """A device selector names one stable feature, not a constraint expression."""
     feature = path_component(value)
@@ -60,8 +58,7 @@ def device_feature(value: str) -> str:
 
 
 @dataclass(frozen=True)
-class SubmitterConfig:
-    core_root: Path
+class ControllerConfig(ControllerPaths):
     slurm_bin_dir: Path
     slurm_conf_path: Path
     executor_names: frozenset[str]
@@ -77,16 +74,8 @@ class SubmitterConfig:
     service_log_max_records: int = 100000
 
     @property
-    def submitter_socket_path(self) -> Path:
-        return self.core_root / "runner" / "submitter" / "submitter.sock"
-
-    @property
     def repository_source_root(self) -> Path:
         return self.core_root / "runner" / "source"
-
-    @property
-    def workflow_result_root(self) -> Path:
-        return self.core_root / "result"
 
     @property
     def ssh_root(self) -> Path:
@@ -97,7 +86,7 @@ class SubmitterConfig:
         return self.core_root / "persistent" / "exclusive_owners"
 
 
-def load_submitter_config(config_path: Path) -> SubmitterConfig:
+def load_controller_config(config_path: Path) -> ControllerConfig:
     with config_path.open("rb") as stream:
         settings = tomllib.load(stream)
     poll_interval = float(settings.get("poll_interval", 5))
@@ -122,7 +111,7 @@ def load_submitter_config(config_path: Path) -> SubmitterConfig:
     names = frozenset(path_component(name) for name in settings["executor_names"])
     if not names:
         raise ValueError("executor_names is empty")
-    return SubmitterConfig(
+    return ControllerConfig(
         core_root=Path(settings["core_root"]).expanduser().resolve(),
         slurm_bin_dir=Path(settings["slurm_bin_dir"]).expanduser().resolve(),
         slurm_conf_path=Path(settings["slurm_conf_path"]).expanduser().resolve(),
@@ -140,7 +129,7 @@ def load_submitter_config(config_path: Path) -> SubmitterConfig:
     )
 
 
-def executor_ssh_command(config: SubmitterConfig, executor_name: str, *args: str) -> list[str]:
+def executor_ssh_command(config: ControllerConfig, executor_name: str, *args: str) -> list[str]:
     settings = config.executors[executor_name]
     identity = config.ssh_root / executor_name / "id_ed25519"
     remote_program = str(Path(settings["executor_root"]) / "executor/run.sh")
@@ -329,7 +318,7 @@ def allocation_walltime_minutes(resources: dict, *, compute: bool = False) -> in
     return resources["minutes"] + (EXCLUSIVE_CLEANUP_GRACE_MINUTES if resources.get("exclusive") else 0)
 
 
-def slurm_resource_args(config: SubmitterConfig, resources: dict) -> list[str]:
+def slurm_resource_args(config: ControllerConfig, resources: dict) -> list[str]:
     cpus, gpus, minutes = (resources[key] for key in ("cpus", "gpus", "minutes"))
     if any(type(value) is not int for value in (cpus, gpus, minutes)) or cpus < 1 or gpus < 0 or minutes < 1:
         raise ValueError("invalid Slurm CPU/GPU/time request")
@@ -454,7 +443,7 @@ class SubmissionUnknown(RuntimeError):
 class Slurm:
     """Run client commands in the configured Slurm environment, without executing jobs."""
 
-    def __init__(self, config: SubmitterConfig):
+    def __init__(self, config: ControllerConfig):
         self.config = config
 
     async def run(self, command: str, *args: str) -> str:
@@ -918,7 +907,7 @@ class Workflow:
     offline_report_nodes: set[str] = field(default_factory=set)
     source_transfers_in_flight: set[str] = field(default_factory=set)
     source_transfer_uncertain_nodes: set[str] = field(default_factory=set)
-    workflow_phase: str = "QUEUED"
+    workflow_phase: str = "REGISTERED"
     submission_complete: bool = False
     source_prepared: bool = False
     cancelled: bool = False
@@ -950,7 +939,7 @@ class Workflow:
 class Scheduler:
     """All state transitions happen on the serve process's asyncio event loop."""
 
-    def __init__(self, config: SubmitterConfig, slurm: Slurm | None = None):
+    def __init__(self, config: ControllerConfig, slurm: Slurm | None = None):
         self.config = config
         self.slurm = slurm if slurm is not None else Slurm(config)
         self.pending_workflow_queue: deque[str] = deque()
@@ -1373,9 +1362,17 @@ class Scheduler:
             self.waiting_by_submitter.setdefault(submitter, set()).update(
                 (workflow_id, task["task_id"]) for task in tasks
             )
-        else:
-            self.pending_workflow_queue.append(workflow_id)
         return workflow
+
+    def enqueue_workflow(self, workflow: Workflow) -> bool:
+        """Publish a registered workflow exactly once when its submitter declares it ready."""
+        if self.workflows_by_id.get(workflow.workflow_id) is not workflow:
+            raise ValueError("workflow is not registered with this scheduler")
+        if workflow.cancelled or workflow.workflow_phase not in {"REGISTERED", "UPLOADING"}:
+            return False
+        workflow.workflow_phase = "QUEUED"
+        self.pending_workflow_queue.append(workflow.workflow_id)
+        return True
 
     def release_waiting_slot(self, workflow: Workflow, task_id: str) -> None:
         waiting = self.waiting_by_submitter.get(workflow.submitter)
@@ -1826,7 +1823,7 @@ class Scheduler:
         # not the repository name, determines when its tasks can run.
         while self.pending_workflow_queue:
             workflow = self.workflows_by_id[self.pending_workflow_queue.popleft()]
-            if workflow.workflow_phase != "QUEUED":
+            if workflow.cancelled or workflow.workflow_phase != "QUEUED":
                 continue
             workflow.workflow_phase = "EXECUTING"
             self.start_background(self.prepare_and_submit_workflow(workflow))
@@ -3122,7 +3119,7 @@ class Scheduler:
             self.gpu_quota_changed.set()
             workflow.add_error(kind, reason)
             await self.log(workflow, reason, event="workflow_issue", kind=kind)
-            if workflow.workflow_phase in {"QUEUED", "UPLOADING"}:
+            if workflow.workflow_phase in {"REGISTERED", "QUEUED", "UPLOADING"}:
                 workflow.submission_complete = True
                 for task in workflow.tasks:
                     task_id = task["task_id"]

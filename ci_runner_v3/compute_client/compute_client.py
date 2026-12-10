@@ -11,18 +11,13 @@ import tarfile
 import tempfile
 import tomllib
 
-from submission_protocol import JSON_LINE_LIMIT, encode_message, socket_path, validate_control_request
-
-CHUNK_SIZE = 256 * 1024
-
-
-def relative_path(value: str) -> Path:
-    if not isinstance(value, str) or not value or "\0" in value:
-        raise ValueError("expected a relative path")
-    path = Path(value)
-    if path.is_absolute() or ".." in path.parts:
-        raise ValueError("expected a path inside the selected directory")
-    return path
+# Role exports place the shared protocol beside this script.
+if not Path(__file__).with_name("submission_protocol.py").is_file():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "protocol"))
+from submission_protocol import (
+    CHUNK_SIZE, JSON_LINE_LIMIT, encode_message, read_token, relative_path, socket_path,
+    validate_control_request, validate_submit_context, validate_submit_request, validate_submit_tasks,
+)
 
 
 def pack_source(source: dict, stream) -> dict:
@@ -52,16 +47,6 @@ def pack_source(source: dict, stream) -> dict:
     digest = hashlib.file_digest(stream, "sha256").hexdigest()
     stream.seek(0)
     return {"size": size, "sha256": digest}
-
-
-def read_token():
-    token_file = os.environ.get("COMPUTE_SUBMITTER_TOKEN_FILE")
-    if not token_file:
-        raise ValueError("set COMPUTE_SUBMITTER_TOKEN_FILE to the personal credential file")
-    token = Path(token_file).read_text(encoding="utf-8").strip()
-    if not token:
-        raise ValueError("empty compute credential")
-    return token
 
 
 def client_settings(config):
@@ -113,10 +98,17 @@ def submit(config: Path, plan: dict) -> int:
     token, path = client_settings(config)
     with tempfile.TemporaryFile() as stream:
         context["package"] = pack_source(context.pop("source"), stream)
+        request = {"type": "submit_compute", "token": token, "workflow_context": context, "task_list": plan["task_list"]}
+        try:
+            validate_submit_request(request)
+            validate_submit_context(context)
+            validate_submit_tasks(request["task_list"])
+        except (KeyError, ValueError) as exc:
+            print(json.dumps({"accepted": False, "error": str(exc)}, ensure_ascii=False), flush=True)
+            return 1
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
             connection.connect(str(path))
-            connection.sendall(encode_message({"type": "submit_compute", "token": token,
-                                              "workflow_context": context, "task_list": plan["task_list"]}))
+            connection.sendall(encode_message(request))
             with connection.makefile("rb") as responses:
                 first = responses.readline(JSON_LINE_LIMIT + 1)
                 accepted = json.loads(first)

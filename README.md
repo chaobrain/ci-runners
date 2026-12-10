@@ -6,7 +6,13 @@ V3 使用 External Slurm 分配资源，由普通用户运行的提交器协调�
 
 ```text
 ci_runner_v3/
-├── submitter/     # CI 与算例提交器、用户本地服务、调度、SSH、报告和 test map
+├── ci_client/     # CI Runner 提交分片、显示结果及管理测试映射
+├── compute_client/ # 算例用户 CLI 和本地转发服务
+├── protocol/      # 共享提交协议、控制机查询与节点管理
+├── persistent_logs/ # 算力分配账本
+├── submitter/     # 控制器与共享 Scheduler
+│   ├── ci/        # CI 的 server、admission、submitter、report
+│   ├── compute/   # 算例的 server、admission、submitter、report
 │   └── test/      # 提交器测试
 └── executor/      # 执行器、Job worker 和 pytest 进度
     └── test/      # 执行器测试
@@ -32,6 +38,8 @@ python3 deployment/deploy.py executor --node node-a --root /path/to/ci_runner --
 每台设备执行其对应的部署命令；控制设备也可以部署执行器。源码只维护一份，安装过程自动组装临时文件并直接生成目标运行目录，不需要仓库中的 `deploy/`。
 
 详细步骤见 [部署说明](deployment/README.md)、[计算模块说明](ci_runner_v3/README.md) 和 [V3 架构](docs/ci-runners_v3.md)。
+
+被测仓库升级 CI 客户端路径、提交脚本和覆盖率导入时，参阅[被测仓库适配指南](docs/ci-consumer-migration.md)。
 
 ## 本地验证
 

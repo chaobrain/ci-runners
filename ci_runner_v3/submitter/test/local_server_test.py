@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import unittest
 
-from compute_submitter_test import LocalComputeCase, wait_for
+from compute_server_test import LocalComputeCase, wait_for
 
 
 class LocalServerTest(LocalComputeCase):

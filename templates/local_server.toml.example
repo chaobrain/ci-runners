@@ -1,4 +1,6 @@
-# Copy to the user's compute_submitter.toml.
-# By default, the local listener and CLI use compute_submitter.sock next to this file.
-# socket_path = "/absolute/path/to/user/compute_submitter.sock"
-controller_socket_path = "/path/to/ci_runner_core/runner/submitter/compute_submitter.sock"
+# Copy to the user's compute_submitter.toml (or source config/local_server.toml).
+# Use the controller's fixed address; it must match the server certificate.
+controller_host = "192.0.2.10"
+controller_port = 8766
+# Public CA certificate trusted by the client, relative to this config or absolute.
+tls_ca_file = "controller-ca.pem"

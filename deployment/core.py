@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -19,7 +20,7 @@ if not Path(__file__).with_name("test_map_store.py").is_file():
     sys.path[:0] = [str(runner_source / role) for role in ("ci_client", "protocol", "submitter")]
 from test_map_store import atomic_write
 from permission_client import read_local_compute_config
-from node_inventory import install_inventory
+from node_inventory import Inventory_Prepare, durable_write
 from slurm_config import Pool_Load
 
 BUNDLE = Path(__file__).resolve().parent
@@ -160,6 +161,107 @@ def runtime_submitter_config(source_config: Path, target_config: Path, root: Pat
     return settings, config_text
 
 
+def Runner_ValidateConfig(path: Path, proxy_program: Path) -> None:
+    """Validate either Runner shell settings or the proxy's own TOML schema."""
+    if not path.is_file():
+        raise ValueError("expected a configuration file")
+    if path.name == "runner.conf":
+        environment = {key: value for key, value in os.environ.items() if key not in ("BASH_ENV", "ENV")}
+        result = subprocess.run(["bash", "--noprofile", "--norc", "-n", str(path)],
+                                env=environment, capture_output=True, check=False)
+        if result.returncode:
+            raise ValueError("invalid Shell configuration syntax")
+    else:
+        spec = importlib.util.spec_from_file_location("configure_proxy", proxy_program)
+        proxy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(proxy)
+        proxy.load_settings(path)
+
+
+def _core_validate_compute(path: Path, root: Path, *, effective=True) -> None:
+    """Check the actual compute configuration without opening a listener."""
+    from compute.admission import load_users
+    from permission_client import (
+        Compute_ParseNetwork, PERMISSION_SERVER_TIMEOUT, PERMISSION_SERVER_URL, PermissionClient,
+    )
+
+    settings = read_local_compute_config(path.read_bytes())
+    # The portable installer copies its input bundle. A previously installed
+    # source snapshot must likewise never contain the designated private key.
+    value = settings.get("tls_key_file")
+    if isinstance(value, str):
+        key = Path(value)
+        for directory in (BUNDLE, root / "source"):
+            if (key.absolute().is_relative_to(directory.absolute())
+                    or key.resolve().is_relative_to(directory.resolve())):
+                raise ValueError("tls_key_file must be outside the controller bundle and installed source snapshot")
+    if effective:
+        load_users(settings)
+        PermissionClient(settings.get("permission_server_url", PERMISSION_SERVER_URL),
+                         settings.get("permission_server_timeout", PERMISSION_SERVER_TIMEOUT))
+        Compute_ParseNetwork(settings, path)
+
+
+def _core_prepare_configs(root: Path) -> tuple[dict, str, str]:
+    """Resolve and validate the configuration that will actually be installed."""
+    from scheduler import Controller_ParseConfig
+
+    source = root / "source"
+    target = root / "runner/submitter"
+
+    def _core_source_config(name: str) -> Path:
+        path = BUNDLE / name
+        return path if path.is_file() else source / name
+
+    def _core_read(path, read):
+        try:
+            return read()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            raise ValueError(f"{path}: {error}") from None
+
+    source_submitter = _core_source_config("submitter.toml")
+    runtime_submitter = target / "submitter.toml"
+    submitter_label = f"{source_submitter} (runtime: {runtime_submitter})"
+    settings, config_text = _core_read(submitter_label, lambda: runtime_submitter_config(
+        source_submitter, runtime_submitter, root))
+    native_config = target / "slurm.toml"
+    if not native_config.is_file():
+        native_config = _core_source_config("slurm.toml")
+    pools = _core_read(native_config, lambda: Pool_Load(native_config))
+    controller = _core_read(submitter_label, lambda: Controller_ParseConfig(
+        tomllib.loads(config_text), native_config, pools))
+    source_inventory = _core_source_config("SLURM/inventory.toml")
+    runtime_inventory = root / "persistent/inventory.toml"
+
+    def _core_read_inventory():
+        text = Inventory_Prepare(source_inventory, runtime_inventory)
+        inventory = tomllib.loads(text)
+        required = ("cluster_name", "default_time", "max_time") if inventory["partitions"] else ("cluster_name",)
+        for field in required:
+            if field not in inventory:
+                raise ValueError(f"missing inventory field: {field}")
+        if not controller.executor_names <= inventory["nodes"].keys():
+            raise ValueError("configured executors must be present in the inventory")
+        return text
+
+    inventory_text = _core_read(f"{source_inventory} (runtime: {runtime_inventory})", _core_read_inventory)
+
+    # Check both snapshots and runtime compute configuration for obsolete
+    # credentials, even if the installer would retain the runtime file.
+    compute_config = target / "compute_submitter.toml"
+    source_compute = _core_source_config("compute_submitter.toml")
+    effective_compute = compute_config if compute_config.is_file() else source_compute
+
+    for path in (source_compute, compute_config):
+        if path.is_file():
+            _core_read(path, lambda: _core_validate_compute(path, root, effective=path == effective_compute))
+    for name in ("runner.conf", "proxy.toml"):
+        path = root / "gitrunner" / name
+        if path.exists():
+            _core_read(path, lambda: Runner_ValidateConfig(path, _core_source_config("runner/configure-proxy.py")))
+    return settings, config_text, inventory_text
+
+
 def install_controller_programs(root: Path, source: Path) -> None:
     target = root / "runner" / "submitter"
     (root / "persistent" / "test_maps").mkdir(parents=True, exist_ok=True)
@@ -173,12 +275,11 @@ def install_controller_programs(root: Path, source: Path) -> None:
     remove_retired_programs(target)
 
 
-def install_submitter(root: Path, source: Path) -> None:
+def install_submitter(root: Path, source: Path, settings: dict, config_text: str) -> None:
     target = root / "runner" / "submitter"
     for directory in (target, root / "runner/source", root / "result", root / "gitrunner", root / "slurm"):
         directory.mkdir(parents=True, exist_ok=True)
     config_path = target / "submitter.toml"
-    settings, config_text = runtime_submitter_config(source / "submitter.toml", config_path, root)
     # Only the submitter holds private keys. The remote executor accounts
     # authorize the corresponding public key; deployment does not make keys.
     ssh_root = root / "ssh"
@@ -243,18 +344,12 @@ def deploy(root: Path, python: str, port: int, jobs: int, deps_prefix: Path | No
     if os.getuid() == 0:
         raise ValueError("deploy as the ordinary CI runner user, not root")
     root = root.expanduser().resolve()
-    # Migration must be explicit. Never replicate an old credential table in
-    # the source snapshot or initialize a controller that will reject it.
-    compute_config = BUNDLE / "compute_submitter.toml"
-    for config in (compute_config if compute_config.is_file() else root / "source/compute_submitter.toml",
-                   root / "runner/submitter/compute_submitter.toml"):
-        if config.is_file():
-            read_local_compute_config(config.read_bytes())
+    settings, config_text, inventory_text = _core_prepare_configs(root)
     root.mkdir(parents=True, exist_ok=True)
     source = copy_bundle(root)
     remove_retired_programs(source)
-    install_inventory(source / "SLURM/inventory.toml", root / "persistent/inventory.toml")
-    install_submitter(root, source)
+    durable_write(root / "persistent/inventory.toml", inventory_text.encode())
+    install_submitter(root, source, settings, config_text)
     # Runner helpers source this default before their persistent runner.conf;
     # any explicit runner.conf setting can continue to override it.
     (root / "gitrunner/deployment.env").write_text(
@@ -290,6 +385,12 @@ def main() -> int:
             root = args.root.expanduser().resolve()
             if not (root / "runner/submitter/submitter.toml").is_file():
                 raise ValueError("map-store-only requires an existing V3 controller")
+            compute_config = root / "runner/submitter/compute_submitter.toml"
+            if compute_config.is_file():
+                try:
+                    _core_validate_compute(compute_config, root)
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    raise ValueError(f"{compute_config}: {error}") from None
             install_controller_programs(root, BUNDLE)
             print(f"V3 test map store installed at {root / 'persistent/test_maps'}", flush=True)
             return 0
@@ -297,7 +398,7 @@ def main() -> int:
         if python is None:
             raise ValueError(f"Python executable not found: {args.python}")
         deploy(args.root, os.path.abspath(python), args.port, args.jobs, args.deps_prefix, args.layout_only)
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as error:
         print(f"Core deployment failed: {error}", file=sys.stderr)
         return 1
     return 0

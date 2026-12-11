@@ -84,24 +84,28 @@ def build_executor_settings(args, node_settings, previous_settings, executor_roo
         "executor_name": args.node,
         "executor_root_dir": str(executor_root),
         "base_python_path": str(choose_python_path(args.python, previous_settings, node_settings)),
-        "gpu_occupancy_monitor": choose_gpu_occupancy_monitor(previous_settings),
-        "service_log_retention_days": previous_settings.get("service_log_retention_days", 30),
-        "service_log_max_records": previous_settings.get("service_log_max_records", 100000),
+        "gpu_occupancy_monitor": choose_gpu_occupancy_monitor({**node_settings, **previous_settings}),
+        "service_log_retention_days": previous_settings.get(
+            "service_log_retention_days", node_settings.get("service_log_retention_days", 30)),
+        "service_log_max_records": previous_settings.get(
+            "service_log_max_records", node_settings.get("service_log_max_records", 100000)),
     }
 
 
-def write_executor_config(config_path, runtime_settings, template_text):
+def _executor_render_config(runtime_settings, template_text):
     # The runtime header changes per deployment. Keep the explicitly reviewed
     # node CPU/GPU tables and their comments exactly as supplied in the bundle.
     template_lines = template_text.splitlines(keepends=True)
-    table_start = next(index for index, line in enumerate(template_lines)
-                       if line.strip() == "[slurm_cpu_to_os_cpu]")
+    table_start = next((index for index, line in enumerate(template_lines)
+                        if line.split("#", 1)[0].strip() == "[slurm_cpu_to_os_cpu]"), None)
+    if table_start is None:
+        raise ValueError("missing node configuration table: slurm_cpu_to_os_cpu")
     while table_start and template_lines[table_start - 1].lstrip().startswith("#"):
         table_start -= 1
     header = ["# Generated runtime settings by deploy.py."]
     for key, value in runtime_settings.items():
         header.append(f"{key} = {json.dumps(value, ensure_ascii=False)}")
-    config_path.write_text("\n".join(header) + "\n\n" + "".join(template_lines[table_start:]), encoding="utf-8")
+    return "\n".join(header) + "\n\n" + "".join(template_lines[table_start:])
 
 
 def write_executor_launcher(launcher_path, python_path):
@@ -123,6 +127,8 @@ def deploy_executor(args):
         raise ValueError("Deploy as the ordinary CI executor user, not root")
     bundle_path = Path(__file__).resolve().parent
     node_settings, template_text = read_node_template(bundle_path, args.node)
+    if node_settings.get("executor_name") != args.node:
+        raise ValueError(f"executor_name in {args.node}.toml must match --node")
     root_setting = args.root or node_settings.get("executor_root_dir")
     if not root_setting:
         raise ValueError(f"--root PATH is required for {args.node}")
@@ -137,6 +143,10 @@ def deploy_executor(args):
     for name in EXECUTOR_PROGRAMS:
         if not (bundle_path / name).is_file():
             raise FileNotFoundError(f"Missing executor bundle file: {name}")
+    from executor import Executor_ParseConfig
+
+    config_text = _executor_render_config(runtime_settings, template_text)
+    Executor_ParseConfig(tomllib.loads(config_text))
     copy_deployment_source(bundle_path, source_path)
     executor_dir.mkdir(parents=True, exist_ok=True)
     (executor_root / "ci_task").mkdir(exist_ok=True)
@@ -148,7 +158,7 @@ def deploy_executor(args):
 
     for name in EXECUTOR_PROGRAMS:
         shutil.copy2(bundle_path / name, executor_dir / name)
-    write_executor_config(config_path, runtime_settings, template_text)
+    config_path.write_text(config_text, encoding="utf-8")
     write_executor_launcher(executor_dir / "run.sh", runtime_settings["base_python_path"])
     print(f"Executor installed: {executor_dir}")
     print(f"Submitter SSH entry: {executor_dir / 'run.sh'} serve")
@@ -163,8 +173,8 @@ def main():
     args = parser.parse_args()
     try:
         deploy_executor(args)
-    except (OSError, ValueError, KeyError) as error:
-        parser.exit(1, f"Deployment: {error}\n")
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        parser.exit(1, f"Deployment ({args.node}.toml / runtime executor.toml): {error}\n")
 
 
 if __name__ == "__main__":

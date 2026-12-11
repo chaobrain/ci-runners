@@ -1,21 +1,18 @@
-"""Submit, query, cancel or attach to a compute workflow over a Unix socket."""
+"""Submit, query, cancel or attach to a compute workflow over TLS TCP."""
 import argparse
 import base64
 import hashlib
 import json
-import os
 from pathlib import Path
-import socket
 import sys
 import tarfile
 import tempfile
-import tomllib
 
 # Role exports place the shared protocol beside this script.
 if not Path(__file__).with_name("submission_protocol.py").is_file():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "protocol"))
 from submission_protocol import (
-    CHUNK_SIZE, JSON_LINE_LIMIT, encode_message, read_token, relative_path, socket_path,
+    CHUNK_SIZE, JSON_LINE_LIMIT, Compute_Connect, Local_config_path, Local_config_read, encode_message, read_token, relative_path,
     validate_control_request, validate_submit_context, validate_submit_request, validate_submit_tasks,
 )
 
@@ -50,14 +47,12 @@ def pack_source(source: dict, stream) -> dict:
 
 
 def client_settings(config):
-    token = read_token()
-    with config.open("rb") as settings:
-        path = socket_path(tomllib.load(settings), config)
-    return token, path
+    settings = Local_config_read(config)
+    return read_token(), settings
 
 
 def control(config, action, workflow_id=None, task_id=None, **fields):
-    token, path = client_settings(config)
+    token, settings = client_settings(config)
     if {"type", "token"} & fields.keys():
         raise ValueError("invalid compute control fields")
     request = {"type": action, "token": token, **fields}
@@ -66,8 +61,7 @@ def control(config, action, workflow_id=None, task_id=None, **fields):
     if task_id is not None:
         request["task_id"] = task_id
     validate_control_request(request)
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.connect(str(path))
+    with Compute_Connect(settings) as connection:
         connection.sendall(encode_message(request))
         with connection.makefile("rb") as responses:
             for line in responses:
@@ -95,7 +89,7 @@ def submit(config: Path, plan: dict) -> int:
     if not isinstance(context, dict) or set(context) - {"source", "environment", "result_dir", "pool"}:
         raise ValueError("invalid local compute workflow_context")
     context = dict(context)
-    token, path = client_settings(config)
+    token, settings = client_settings(config)
     with tempfile.TemporaryFile() as stream:
         context["package"] = pack_source(context.pop("source"), stream)
         request = {"type": "submit_compute", "token": token, "workflow_context": context, "task_list": plan["task_list"]}
@@ -106,8 +100,7 @@ def submit(config: Path, plan: dict) -> int:
         except (KeyError, ValueError) as exc:
             print(json.dumps({"accepted": False, "error": str(exc)}, ensure_ascii=False), flush=True)
             return 1
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.connect(str(path))
+        with Compute_Connect(settings) as connection:
             connection.sendall(encode_message(request))
             with connection.makefile("rb") as responses:
                 first = responses.readline(JSON_LINE_LIMIT + 1)
@@ -130,8 +123,7 @@ def submit(config: Path, plan: dict) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=Path(os.environ.get(
-        "COMPUTE_SUBMITTER_CONFIG", Path(__file__).with_name("compute_submitter.toml"))))
+    parser.add_argument("--config", type=Path, default=Local_config_path(__file__))
     commands = parser.add_subparsers(dest="command", required=True)
     command = commands.add_parser("submit")
     command.add_argument("--output-format", choices=("jsonl",), default="jsonl")

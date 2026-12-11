@@ -19,11 +19,11 @@ import time
 import tomllib
 
 try:
-    from node_inventory import capacity_config, node_arguments, cpu_indices
+    from node_inventory import Inventory_Validate, node_arguments, cpu_indices
 except ModuleNotFoundError:
     # Source checkout; both packaged roles carry the same implementation.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ci_runner_v3/protocol"))
-    from node_inventory import capacity_config, node_arguments, cpu_indices
+    from node_inventory import Inventory_Validate, node_arguments, cpu_indices
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_PORT = 16817
@@ -33,26 +33,7 @@ RESERVATION_PRIORITY_THRESHOLD = 5000
 
 def load_inventory(path: Path) -> dict:
     with path.open("rb") as stream:
-        inventory = tomllib.load(stream)
-    for name, node in inventory["nodes"].items():
-        capacity_config(node)
-        minors = []
-        for group in node.get("gpu_groups", []):
-            if len(group["gpu_indices"]) != len(group["device_minors"]):
-                raise ValueError(f"invalid GPU mapping for {name}")
-            minors.extend(group["device_minors"])
-        if len(minors) != len(set(minors)):
-            raise ValueError(f"duplicate GPU file for {name}")
-    for name, partition in inventory["partitions"].items():
-        if not set(partition["nodes"]) <= inventory["nodes"].keys():
-            raise ValueError(f"unknown node in partition {name}")
-        if "priority_tier" in partition and (
-            type(partition["priority_tier"]) is not int or not 0 <= partition["priority_tier"] <= 65533
-        ):
-            raise ValueError(f"invalid priority_tier in partition {name}")
-        if "exclusive" in partition and partition["exclusive"] not in ("NO", "NODE"):
-            raise ValueError(f"invalid exclusive mode in partition {name}")
-    return inventory
+        return Inventory_Validate(tomllib.load(stream))
 
 
 def partition_arguments(name, partition, inventory) -> list[str]:

@@ -4,9 +4,12 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import http.client
+import ipaddress
 import json
 import math
+from pathlib import Path
 import re
+import ssl
 import tomllib
 from urllib.parse import urlsplit
 
@@ -14,6 +17,53 @@ PERMISSION_SERVER_URL = "http://127.0.0.1:8765/compute/permission"
 PERMISSION_SERVER_TIMEOUT = 5.0
 MAX_REQUEST_BYTES = 16 * 1024
 MAX_RESPONSE_BYTES = 64 * 1024
+DEFAULT_COMPUTE_PORT = 8766
+DEFAULT_MAX_PACKAGE_BYTES = 1024 ** 3
+
+
+@dataclass(frozen=True)
+class Compute_NetworkConfig:
+    listen_host: str
+    listen_port: int
+    tls_context: ssl.SSLContext
+    max_package_bytes: int
+
+
+def Compute_ParseNetwork(settings: dict, config_path: Path) -> Compute_NetworkConfig:
+    """Validate the fixed TCP listener and load its TLS credentials without binding."""
+    host = settings.get("listen_host")
+    try:
+        if not _label(host):
+            raise ValueError
+        address = ipaddress.ip_address(host)
+        mapped = getattr(address, "ipv4_mapped", None)
+        if address.is_unspecified or (mapped is not None and mapped.is_unspecified):
+            raise ValueError
+    except ValueError:
+        raise ValueError("listen_host must be an explicit, non-wildcard IP address") from None
+    port = settings.get("listen_port", DEFAULT_COMPUTE_PORT)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("listen_port must be an integer between 1 and 65535")
+    max_package_bytes = settings.get("max_package_bytes", DEFAULT_MAX_PACKAGE_BYTES)
+    if type(max_package_bytes) is not int or max_package_bytes <= 0:
+        raise ValueError("max_package_bytes must be a positive integer")
+
+    def _compute_tls_file(name):
+        value = settings.get(name)
+        if not _label(value) or not Path(value).is_absolute():
+            raise ValueError(f"{name} must be an absolute file path in the compute configuration")
+        return value
+
+    cert = _compute_tls_file("tls_cert_file")
+    key = _compute_tls_file("tls_key_file")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        # Never prompt for a private key password during preflight/startup.
+        context.load_cert_chain(cert, key, password="")
+    except (OSError, ValueError):
+        raise ValueError(f"cannot load compute TLS certificate and private key for {Path(config_path).name}") from None
+    return Compute_NetworkConfig(host, port, context, max_package_bytes)
 
 
 def read_local_compute_config(data: bytes) -> dict:
@@ -23,7 +73,10 @@ def read_local_compute_config(data: bytes) -> dict:
     except (ValueError, UnicodeError):
         raise ValueError("invalid controller compute configuration") from None
     users = settings.get("users", {})
-    if (set(settings) - {"socket_path", "default_waiting_limit", "permission_server_url", "permission_server_timeout",
+    if {"socket_path", "controller_socket_path"} & settings.keys():
+        raise ValueError("obsolete compute socket_path/controller_socket_path; configure listen_host, listen_port and TLS certificate files")
+    if (set(settings) - {"listen_host", "listen_port", "tls_cert_file", "tls_key_file", "max_package_bytes",
+                         "default_waiting_limit", "permission_server_url", "permission_server_timeout",
                          "permission_report_token_file", "users"}
             or not isinstance(users, dict)
             or any(not isinstance(policy, dict) or set(policy) - {"waiting_limit", "result_roots", "account"}

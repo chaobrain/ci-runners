@@ -67,7 +67,7 @@ class TaskControlTest(LocalComputeCase):
     async def cli(self, *args):
         cli = COMPUTE_CLIENT_DIR / "compute_client.py"
         proc = await asyncio.create_subprocess_exec(
-            sys.executable, str(cli), "--config", str(self.config), *args,
+            sys.executable, str(cli), "--config", str(self.client_config), *args,
             env={**os.environ, "COMPUTE_SUBMITTER_TOKEN_FILE": str(self.credential)},
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
@@ -103,7 +103,9 @@ class TaskControlTest(LocalComputeCase):
         self.core = Scheduler(self.settings, self.slurm)
         self.compute = ComputeServer(self.core, self.config)
         self.server = asyncio.create_task(serve_submission_sockets(CIServer(self.core), self.compute))
-        await wait_for(lambda: self.compute.socket_path.exists() and len(self.core.executor_channels_by_name) == 2)
+        await wait_for(lambda: self.server.done() or len(self.core.executor_channels_by_name) == 2)
+        if self.server.done():
+            await self.server
         self.assertEqual((await self.task_control(wf, "cancel_task"))["state"], "CANCELLED")
         self.assertFalse((await self.task_control(wf, "query_task", name="bob"))["accepted"])
         terminal = await self.cli("attach", wf.workflow_id)
@@ -393,8 +395,13 @@ class TaskControlTest(LocalComputeCase):
         wf, _, initial, _ = await self.batch(commands=[["python", "-c", program, str(one), str(old_terminal),
                                                         str(two), str(attached)]])
         await wait_for(one.exists)
-        initial.close()
-        await initial.wait_closed()
+        # Simulate the original terminal losing its network connection while
+        # output is still in flight. Do not wait for a TLS close-notify handshake.
+        initial.transport.abort()
+        try:
+            await initial.wait_closed()
+        except OSError:
+            pass
         old_terminal.touch()
         await wait_for(two.exists)
         request = {"type": "attach", "workflow_id": wf.workflow_id, "token": self.tokens["alice"]}

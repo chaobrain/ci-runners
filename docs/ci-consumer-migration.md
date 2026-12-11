@@ -8,7 +8,7 @@ CI Runner 通过控制机上的 `ci_client.py` 提交计划。被测仓库继续
 |---|---|
 | BrainCell、BrainSpike 的 `.github/localhost/submit_slurm.py` 从 `CI_SUBMITTER_PATH` 启动子进程 | 使用 Runner 提供的环境变量即可。如果工作流显式覆盖了变量，把值更新为 `<core_root>/runner/submitter/ci_client.py`。 |
 | 脚本写死了 `runner/submitter/submitter.py`，或从该文件导入提交函数 | 改为用当前 Python 运行 `CI_SUBMITTER_PATH` 指定的 CLI，将现有计划送入 stdin。 |
-| BrainSpike 的 `.github/localhost/pool_status.py` 调用 `status` | 使用同一个 CI 客户端和配置。此查询需要管理员的个人 Token 文件，由 `COMPUTE_SUBMITTER_TOKEN_FILE` 指定。普通 CI 提交通过本地 CI socket 授权。 |
+| BrainSpike 的 `.github/localhost/pool_status.py` 调用 `user-status` | 使用 `compute_client.py` 和个人 Token 文件（由 `COMPUTE_SUBMITTER_TOKEN_FILE` 指定）。该客户端默认从 CI 客户端的同目录定位，需设置 `COMPUTE_SUBMITTER_CONFIG` 指向独立的用户端 TLS 配置，不能使用控制器旁的服务端配置。普通 CI 提交及管理员的 CI `status` 仍通过本机 Unix Socket。 |
 | 仓库调用 `test_map_store.py` 管理测试映射或基线 | 通过 `Path(os.environ["CI_SUBMITTER_PATH"]).resolve().with_name("test_map_store.py")` 定位已安装的工具。 |
 | BrainSpike 的 `.github/localhost/ci_combined_coverage.py` 导入覆盖率助手 | 将导入更新为第 3 节的 `ci.report`。 |
 

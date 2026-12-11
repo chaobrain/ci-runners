@@ -92,8 +92,15 @@ class ControllerConfig(ControllerPaths):
 def load_controller_config(config_path: Path) -> ControllerConfig:
     with config_path.open("rb") as stream:
         settings = tomllib.load(stream)
+    native_config_path = config_path.with_name("slurm.toml")
+    return Controller_ParseConfig(settings, native_config_path, Pool_Load(native_config_path))
+
+
+def Controller_ParseConfig(settings: dict, native_config_path: Path,
+                           native_pools: dict[str, Pool_Config]) -> ControllerConfig:
+    """Validate effective controller settings without starting a scheduler."""
     poll_interval = float(settings.get("poll_interval", 5))
-    if poll_interval <= 0:
+    if not math.isfinite(poll_interval) or poll_interval <= 0:
         raise ValueError("poll_interval must be positive")
     report_retry_attempts = settings.get("report_retry_attempts", 3)
     report_retry_interval = settings.get("report_retry_interval", 5.0)
@@ -111,13 +118,21 @@ def load_controller_config(config_path: Path) -> ControllerConfig:
     if (type(service_log_retention_days) is not int or not 1 <= service_log_retention_days <= 36500
             or type(service_log_max_records) is not int or service_log_max_records < 1):
         raise ValueError("invalid service log retention")
+    if not isinstance(settings["executor_names"], list):
+        raise ValueError("executor_names must be a list")
     names = frozenset(path_component(name) for name in settings["executor_names"])
     if not names:
         raise ValueError("executor_names is empty")
-    native_config_path = config_path.with_name("slurm.toml")
-    native_pools = Pool_Load(native_config_path)
     if names & native_pools.keys():
         raise ValueError("institutional pool names must not collide with local executor names")
+    # A missing SSH entry disables automatic connection to that node. Keep
+    # that existing behavior; validate the shape of entries that are provided.
+    executors = settings.get("executors", {})
+    if not isinstance(executors, dict) or any(not isinstance(entry, dict) for entry in executors.values()):
+        raise ValueError("executors must be a table of node settings")
+    for name, entry in executors.items():
+        if any(key in entry and not isinstance(entry[key], str) for key in ("ssh_target", "executor_root")):
+            raise ValueError(f"invalid SSH settings for executor {name}")
     return ControllerConfig(
         core_root=Path(settings["core_root"]).expanduser().resolve(),
         slurm_bin_dir=Path(settings["slurm_bin_dir"]).expanduser().resolve(),
@@ -126,7 +141,7 @@ def load_controller_config(config_path: Path) -> ControllerConfig:
         poll_interval=poll_interval,
         cpu_partitions=settings.get("cpu_partitions", ""),
         gpu_partitions=settings.get("gpu_partitions", ""),
-        executors=settings.get("executors", {}),
+        executors=executors,
         report_retry_attempts=report_retry_attempts,
         report_retry_interval=float(report_retry_interval),
         inventory_path=Path(settings["inventory_path"]).expanduser().resolve() if settings.get("inventory_path") else None,

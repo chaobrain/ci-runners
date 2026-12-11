@@ -1,7 +1,47 @@
 """A loopback-only permission fixture for controller and deployment tests."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
+import socket
+import ssl
+import subprocess
 import threading
+
+
+def Free_TCPPort():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        return listener.getsockname()[1]
+
+
+class TLSFixture:
+    """Generate a loopback-only TLS identity for isolated protocol tests."""
+    def __init__(self, root):
+        directory = Path(root) / "test-tls"
+        directory.mkdir(mode=0o700)
+        self.cert_file = directory / "certificate.pem"
+        self.key_file = directory / "key.pem"
+        self.ca_file = self.cert_file
+        self.port = Free_TCPPort()
+        subprocess.run([
+            "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-nodes", "-keyout", str(self.key_file), "-out", str(self.cert_file),
+            "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+            "-days", "1",
+        ], check=True, capture_output=True)
+        self.key_file.chmod(0o600)
+
+    def server_config(self, port=None):
+        return (f'listen_host = "127.0.0.1"\nlisten_port = {self.port if port is None else port}\n'
+                f'tls_cert_file = {json.dumps(str(self.cert_file))}\n'
+                f'tls_key_file = {json.dumps(str(self.key_file))}\n')
+
+    def client_config(self, port=None):
+        return (f'controller_host = "127.0.0.1"\ncontroller_port = {self.port if port is None else port}\n'
+                f'tls_ca_file = {json.dumps(str(self.ca_file))}\n')
+
+    def client_context(self):
+        return ssl.create_default_context(cafile=str(self.ca_file))
 
 
 def compute_policy(user, nodes, *, role="user", task_limit=64, **overrides):

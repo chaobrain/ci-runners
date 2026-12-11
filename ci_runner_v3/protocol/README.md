@@ -1,6 +1,6 @@
 # CI Runner V3.1 接口协议
 
-本文以当前目录下的实现为准，记录 Compute（普通算例）与 CI 提交服务对外可用的操作、请求参数、权限要求及 JSON 返回格式，供 CLI、“本地服务”及其他客户端对接参考。
+本文以当前目录下的实现为准，记录 Compute（普通算例）与 CI 提交服务对外可用的操作、请求参数、权限要求及 JSON 返回格式，供 CLI 及其他客户端对接参考。
 
 示例中的 Token、用户、节点、路径、ID、资源数量及时间均为虚构示例，不代表实际集群配置。JSON 示例为便于阅读而换行，在线路上传输时应编码成单行。
 
@@ -14,7 +14,7 @@
 - `query_workflow`、`query_history`、`query_user_info` 可选 `pool` 筛选；缺省保留跨池的任务和历史视图。`query_task`、`query_queue`、`attach`、`cancel_task` 仍按 Workflow/Task 标识定位，无须额外指定池。机构任务和 Workflow 结果带 `pool`；未获取可靠机构 Slurm 优先级时 `queue_position` 为 null。
 - 六项私有节点及 GPU 管理操作允许指定 `pool`，仅接受 local；不会在机构服务器上调用节点管理命令。
 
-管理员可通过 Compute Socket 在线调整机构平台分区额度：
+管理员可通过 Compute TLS/TCP 入口在线调整机构平台分区额度：
 
 ```json
 {"type":"set_pool_capacity","token":"<admin_token>","pool":"example","partition":"gpu","cpu_limit":12,"memory_limit_mib":24576,"gpu_limit":3}
@@ -30,17 +30,18 @@
 
 | 服务 | 访问方式 | 用途 |
 | --- | --- | --- |
-| Compute 控制端 | Unix domain socket（`AF_UNIX` / `SOCK_STREAM`），路径由 Compute 配置的 `socket_path` 指定；默认是配置文件同目录的 `compute_submitter.sock` | 算例提交、任务与资源查询、取消、接回终端及管理员操作 |
-| Compute 用户端 | [local_server.py](../compute_client/local_server.py) 监听个人 socket，双向转发到配置的 `controller_socket_path` | 使用个人本地入口访问同一 Compute 协议 |
+| Compute 控制端 | TLS 加密的 TCP，监听 Compute 配置的固定本机 IP（`listen_host`）和端口（`listen_port`，默认 8766） | 算例提交、任务与资源查询、取消、接回终端及管理员操作 |
+| Compute 用户端 | [compute_client.py](../compute_client/compute_client.py) 直接连接个人配置中的 `controller_host`、`controller_port`，使用 `tls_ca_file` 验证控制器 | 所有用户算例操作，无需本地转发进程 |
 | CI 控制端 | `<core_root>/runner/submitter/submitter.sock` | CI workflow 提交、取消，以及经过管理员认证的 `status` |
 | 权限服务 | 独立服务，由控制端的 [permission_client.py](../submitter/permission_client.py) 调用 | 认证个人 Token，获取有效权限；不是本目录提供的 socket 操作，不提供权限修改接口 |
 
-两个控制端由 [controller.py](../submitter/controller.py) 启动，共享一个调度器；Compute socket 仅在配置启用时存在。Socket 创建时权限为 `0600`。能访问 socket 不等于获得管理员权限。
+两个控制端由 [controller.py](../submitter/controller.py) 启动，共享一个调度器；Compute 的 TLS/TCP 入口仅在配置启用时存在；CI 仍使用权限为 `0600` 的本机 Unix Socket。连接到任一入口不等于获得管理员权限。Compute 的 TCP 入口必须验证 TLS 服务器证书及主机名，不提供明文连接。
 
 ### 1.2 消息格式
 
 - 使用 UTF-8 JSON Lines（JSONL / NDJSON）：每条消息为一个 JSON object，末尾必须有一个 LF（`\n`）。不使用 HTTP 路径、HTTP 状态码或 JSON-RPC。
 - 控制端读取 JSON 行的限制为 64 MiB（`JSON_LINE_LIMIT`）。
+- Compute 连接的 TLS 握手超时为 10 秒，首条 JSON 请求须在 30 秒内收到；源码包大小上限 `max_package_bytes` 默认 1 GiB，上传空闲超过 60 秒失败。这些限制不等同于任务运行时长限制。
 - Compute 的控制请求统一包含 `type`（操作名）和 `token`（个人凭据字符串），其余字段由 `CONTROL_FIELDS` 定义。必须提供必填字段，不允许额外的未知顶层字段。
 - 每个连接发送一条操作请求；普通查询或控制操作返回一个 JSON object，随后关闭连接。提交和 `attach` 使用持续事件流；提交源码时还有原始二进制数据阶段，具体见下文。
 - `workflow_id`、`task_id`、`user_id` 等标识需满足 `[A-Za-z0-9_.-]+`，且不能是 `.` 或 `..`；须使用服务端返回或合法配置中的实际值。
@@ -71,7 +72,7 @@ Compute CLI 从环境变量 `COMPUTE_SUBMITTER_TOKEN_FILE` 指定的个人凭据
 
 ### 1.4 CLI 入口
 
-源码目录中入口为 [compute_client.py](../compute_client/compute_client.py)，用户交付目录中的入口名为 `compute_submitter.py`；CI 入口为 [ci_client.py](../ci_client/ci_client.py)。Compute 客户端默认从 `COMPUTE_SUBMITTER_CONFIG`（或脚本同目录的 `compute_submitter.toml`）读取配置，也可通过全局 `--config` 指定。配置应指向该用户被授权访问的 socket。
+源码目录中入口为 [compute_client.py](../compute_client/compute_client.py)，用户交付目录中的入口名为 `compute_submitter.py`；CI 入口为 [ci_client.py](../ci_client/ci_client.py)。Compute 客户端默认从 `COMPUTE_SUBMITTER_CONFIG`（或脚本同目录的 `compute_submitter.toml`；源码目录也支持 `config/local_server.toml`）读取配置，也可通过全局 `--config` 指定。配置应指向控制器固定 TCP 地址、端口及可信 CA 证书。
 
 例如，在本目录下运行已有配置的只读查询（先把 `CONFIG` 设置为配置文件路径，并按部署约定设置好 `COMPUTE_SUBMITTER_TOKEN_FILE`）：
 
@@ -81,11 +82,11 @@ python3 ../compute_client/compute_client.py --config "$CONFIG" query-workflow
 python3 ../compute_client/compute_client.py --config "$CONFIG" history
 ```
 
-也可通过语言自身的 Unix socket API 发送下文的请求 JSON。
+其他客户端可通过经过证书及主机名验证的 TLS/TCP 连接发送下文的请求 JSON。
 
 ## 2. 操作总览
 
-下列为 Compute socket 支持的全部操作（以 [submission_protocol.py](submission_protocol.py) 中的 `CONTROL_FIELDS` 和 `submit_compute` 为准）。表中省略每个请求均需提供的 `type` 和 `token`。`?` 表示可选字段，其余为必填。
+下列为 Compute TLS/TCP 入口支持的全部操作（以 [submission_protocol.py](submission_protocol.py) 中的 `CONTROL_FIELDS` 和 `submit_compute` 为准）。表中省略每个请求均需提供的 `type` 和 `token`。`?` 表示可选字段，其余为必填。
 
 | `type` | 主要请求字段 | CLI 子命令 | 权限与用途 | 成功或业务结果标识 |
 | --- | --- | --- | --- | --- |
@@ -118,7 +119,7 @@ CI socket 仅支持 `submit`、同一提交连接中的 `cancel` 和 `status`，
 
 权限：有效个人 Token、`compute_enabled=true`、允许所选计算池。私有池还需可用授权节点及个人 GPU 配额；机构池只在 Workflow 准入时检查余额，资源受分区平台额度限制。整个任务批次需满足用户任务数量及时长限制，暂时无额度的任务可先获准登记再等待。
 
-Socket 请求的 JSON 头：
+TCP 请求的 JSON 头：
 
 ```json
 {
@@ -206,7 +207,7 @@ Socket 请求的 JSON 头：
 }
 ```
 
-CLI 的本地输入与上述 Socket 请求不同：CLI 从 stdin 读取 `{"workflow_context": {...}, "task_list": [...]}`，其中 `workflow_context.source` 为 `{"root": "/example/project", "include": ["."]}`（`include` 可省略，默认整个目录）。CLI 自动打包源码、生成 `package` 元数据、加入 `type` 和个人 Token。调用入口为 `../compute_client/compute_client.py submit`，部署后的文件名为 `compute_submitter.py`，输出为 JSON Lines。
+CLI 的本地输入与上述 TCP 请求不同：CLI 从 stdin 读取 `{"workflow_context": {...}, "task_list": [...]}`，其中 `workflow_context.source` 为 `{"root": "/example/project", "include": ["."]}`（`include` 可省略，默认整个目录）。CLI 自动打包源码、生成 `package` 元数据、加入 `type` 和个人 Token。调用入口为 `../compute_client/compute_client.py submit`，部署后的文件名为 `compute_submitter.py`，输出为 JSON Lines。NFS 共享输入和业务结果通过实际共享路径直接读写；如需避免重复上传，应将共享数据存于源码包选择范围之外。
 
 ### 提交后的事件流（普通 Compute 与 CI 共用部分）
 
@@ -467,7 +468,7 @@ Compute 的事件消费者过慢导致实时输出队列溢出时，可能以如
 
 ## 4. 查询接口
 
-以下请求均发送到 Compute Socket；其中 `status` 也可发送到 CI Socket。所有请求都需要 `token`。
+以下请求均发送到 Compute TLS/TCP 入口；其中 `status` 也可发送到 CI Socket。所有请求都需要 `token`。
 `query_task`、`query_workflow`、`query_queue`、`query_user_status`、`query_history`
 只查询当前 Token 对应的普通 Compute 用户，不接受额外的 `user_id`；即使使用管理员 Token 也不能借这些接口查询其他用户。
 已认证但 Compute 提交权限被关闭的用户仍可读取自己的任务与历史。所有 ID 和路径示例都是虚构值。
@@ -1020,7 +1021,7 @@ Slurm 队列查询失败时返回 `Slurm queue status unavailable`。
 
 ### `status` — 管理员全局资源和工作流快照
 
-可通过 `pool` 选择资源池，缺省 local。Compute 和 CI Socket 使用同一处理逻辑，并通过独立权限服务的 `query_status_permission` 验证管理权限；拥有 CI Socket 并不表示拥有管理员权限。
+可通过 `pool` 选择资源池，缺省 local。Compute TLS/TCP 入口和 CI Socket 使用同一处理逻辑，并通过独立权限服务的 `query_status_permission` 验证管理权限；拥有 CI Socket 并不表示拥有管理员权限。
 
 请求：
 
@@ -1142,7 +1143,7 @@ Slurm 队列查询失败时返回 `Slurm queue status unavailable`。
 
 ## 5. 节点与 GPU 管理（管理员）
 
-以下六项操作仅在 Compute Socket 上提供。每次请求都必须携带有效的管理员 `token`（权限服务返回 `role: "admin"`）；普通用户会收到 `{"accepted": false, "error": "permission_denied"}`。控制器必须启用节点管理服务，否则返回 `node administration unavailable`。
+以下六项操作仅在 Compute TLS/TCP 入口上提供。每次请求都必须携带有效的管理员 `token`（权限服务返回 `role: "admin"`）；普通用户会收到 `{"accepted": false, "error": "permission_denied"}`。控制器必须启用节点管理服务，否则返回 `node administration unavailable`。
 
 | `type` | 必填业务字段 | 返回 `type` | 用途 |
 | --- | --- | --- | --- |
@@ -1493,7 +1494,7 @@ Slurm 队列查询失败时返回 `Slurm queue status unavailable`。
 
 ## 7. CI Socket 接口
 
-`../submitter/ci/server.py` 实现 CI Runner 内部入口，与普通 Compute Socket 分开，仅识别 `submit`、`status` 两种首条请求，以及已提交连接上的 `cancel` 控制消息。CI 提交使用服务部署时的本地 Socket 访问权限，不使用普通算例的个人 Token；管理查询 `status` 仍须个人管理员 Token。
+`../submitter/ci/server.py` 实现 CI Runner 内部入口，与普通 Compute TLS/TCP 入口分开，仅识别 `submit`、`status` 两种首条请求，以及已提交连接上的 `cancel` 控制消息。CI 提交使用服务部署时的本地 Socket 访问权限，不使用普通算例的个人 Token；管理查询 `status` 仍须个人管理员 Token。
 
 ### `submit` — 提交 CI workflow
 
@@ -1609,7 +1610,7 @@ Slurm 队列查询失败时返回 `Slurm queue status unavailable`。
 
 | 源码 | 协议职责 |
 | --- | --- |
-| [submission_protocol.py](submission_protocol.py) | 请求字段、JSONL 编解码、校验、socket 路径及连接 |
+| [submission_protocol.py](submission_protocol.py) | 请求字段、JSONL 编解码、校验、CI Socket 路径及 Compute TLS/TCP 连接 |
 | [compute_queries.py](compute_queries.py) | 普通查询、集群快照、用户信息、批量取消与用量统计 |
 | [node_admin.py](node_admin.py) | 节点/GPU 管理、容量应用及操作结果 |
 | [node_inventory.py](node_inventory.py) | inventory 容量计算、校验与持久化 |

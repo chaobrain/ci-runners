@@ -95,6 +95,31 @@ def read_inventory(path: Path) -> dict:
         return tomllib.load(stream)
 
 
+def Inventory_Validate(inventory: dict) -> dict:
+    """Validate the same hardware and partition fields used by Slurm startup."""
+    for name, node in inventory["nodes"].items():
+        capacity_config(node)
+        minors = []
+        for group in node.get("gpu_groups", []):
+            if "gres_type" not in group:
+                raise ValueError(f"missing GPU type for {name}")
+            if len(group["gpu_indices"]) != len(group["device_minors"]):
+                raise ValueError(f"invalid GPU mapping for {name}")
+            minors.extend(group["device_minors"])
+        if len(minors) != len(set(minors)):
+            raise ValueError(f"duplicate GPU file for {name}")
+    for name, partition in inventory["partitions"].items():
+        if not set(partition["nodes"]) <= inventory["nodes"].keys():
+            raise ValueError(f"unknown node in partition {name}")
+        if "priority_tier" in partition and (
+            type(partition["priority_tier"]) is not int or not 0 <= partition["priority_tier"] <= 65533
+        ):
+            raise ValueError(f"invalid priority_tier in partition {name}")
+        if "exclusive" in partition and partition["exclusive"] not in ("NO", "NODE"):
+            raise ValueError(f"invalid exclusive mode in partition {name}")
+    return inventory
+
+
 def render_capacity(original: str, node: str, cpu: int, memory: int) -> tuple[str, dict]:
     """Edit only the target table, preserving all other fields and comments."""
     parsed = tomllib.loads(original)
@@ -136,8 +161,8 @@ def set_capacity(path: Path, node: str, cpu: int, memory: int) -> dict:
     return cap
 
 
-def install_inventory(source: Path, target: Path) -> None:
-    """Preserve existing runtime caps across ordinary bundle re-installation."""
+def Inventory_Prepare(source: Path, target: Path) -> str:
+    """Validate the inventory with existing runtime caps before writing it."""
     data = source.read_text(encoding="utf-8")
     incoming = tomllib.loads(data)
     if target.is_file():
@@ -148,6 +173,10 @@ def install_inventory(source: Path, target: Path) -> None:
             if "cpu_limit" in config or "memory_limit_mib" in config:
                 cap = capacity_config(config)
                 data, _ = render_capacity(data, node, cap["cpu_limit"], cap["memory_limit_mib"])
-    for config in tomllib.loads(data)["nodes"].values():
-        capacity_config(config)
-    durable_write(target, data.encode())
+    Inventory_Validate(tomllib.loads(data))
+    return data
+
+
+def install_inventory(source: Path, target: Path) -> None:
+    """Preserve existing runtime caps across ordinary bundle re-installation."""
+    durable_write(target, Inventory_Prepare(source, target).encode())

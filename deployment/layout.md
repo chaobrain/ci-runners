@@ -5,7 +5,7 @@ server/
 ├── controller/        控制机安装文件、两个提交入口、调度核心和 Slurm 工具
 └── executor/          计算节点安装文件、Executor 和 Job Worker
 user/
-├── local_server/      可单独复制的用户本地服务、算例 CLI 和配置模板
+├── local_server/      可单独复制的用户算例 CLI 和 TLS/TCP 配置模板（沿用旧目录名）
 └── workspace/         用户维护的项目，含提交脚本、算例源码、输入和测试
 ```
 
@@ -15,7 +15,7 @@ user/
 
 ## 用户
 
-从 `user/workspace/submit.py` 提交矩阵算例时，CLI 将 `cluster_job/` 打包交给本地服务。本地服务把请求和返回流转发给控制器 `compute/server.py` 监听的 `compute_submitter.sock`。CI Runner 使用 `ci_client.py`，通过 `submitter.sock` 直接连接控制器的 `ci/server.py`。[本地服务的配置与启动](user/local_server/README.md) · [工作区示例](user/workspace/README.md)
+从 `user/workspace/submit.py` 提交矩阵算例时，CLI 将 `cluster_job/` 打包，通过 TLS/TCP 直接发送给固定地址的算例控制器（默认 8766 端口）。NFS 共享输入和业务输出仍可直接访问。CI Runner 使用 `ci_client.py`，通过本机 `submitter.sock` 连接控制器的 `ci/server.py`。[用户客户端配置](user/local_server/README.md) · [工作区示例](user/workspace/README.md)
 
 ## 从开发源码重新导出
 
@@ -26,4 +26,4 @@ cd compute_test/compute_demo/ci-runners-version_3.1
 python3 deployment/deploy.py layout --root ../../working_dir
 ```
 
-重复导出会更新程序和配置模板。已有 `user/workspace/` 的全部内容和各端实际使用的 TOML 配置会保留。
+重复导出会更新程序和配置模板，并移除旧版用户转发程序 `user/local_server/local_server.py`。已有 `user/workspace/` 的全部内容和各端实际使用的 TOML 配置会保留；升级后须按新模板手动迁移算例服务和用户端的连接配置。

@@ -25,9 +25,8 @@
 | [ci_client/ci_client.py](ci_client/ci_client.py) | CI Runner 的 CLI。通过 `submitter.sock` 提交分片、接收进度和结果，也支持管理员查询资源状态。 |
 | [ci_client/ci_slurm_output.py](ci_client/ci_slurm_output.py) | 将 CI 事件渲染为 GitHub Actions 分组、实时状态、任务日志、错误注释和最终 Summary。 |
 | [ci_client/test_map_store.py](ci_client/test_map_store.py) | 供 CI 发布、获取历史测试映射，以及保存本次选测记录。 |
-| [compute_client/compute_client.py](compute_client/compute_client.py) | 算力客户端 CLI，打包源码并发送提交、查询、取消或接回请求。用户交付目录中的文件名为 `compute_submitter.py`。 |
-| [compute_client/local_server.py](compute_client/local_server.py) | 用户本地服务，在个人 Unix socket 与控制机的算例入口之间双向转发请求、源码包和输出。 |
-| [protocol/submission_protocol.py](protocol/submission_protocol.py) | 客户端和控制机共用的消息读写、socket 路径及算例请求格式校验。 |
+| [compute_client/compute_client.py](compute_client/compute_client.py) | 算力客户端 CLI，通过 TLS/TCP 直接连接控制器，打包源码并发送提交、查询、取消或接回请求。用户交付目录中的文件名为 `compute_submitter.py`。 |
+| [protocol/submission_protocol.py](protocol/submission_protocol.py) | 客户端和控制机共用的消息读写、连接配置及算例请求格式校验。 |
 | [protocol/compute_queries.py](protocol/compute_queries.py) | 控制端查询与统计接口，由 CI 或 Compute 服务端认证后调用，读取调度器、Slurm 和历史账本。 |
 | [protocol/node_admin.py](protocol/node_admin.py) | 控制端节点管理接口，执行已授权的节点和 GPU 管理请求，并由调度器协调运行时状态。 |
 | [protocol/node_inventory.py](protocol/node_inventory.py) | 节点配置接口，供节点管理和部署脚本读取、校验及持久化容量配置。 |
@@ -36,7 +35,7 @@
 | [submitter/ci/admission.py](submitter/ci/admission.py) | 校验分片 ID、命令、资源、checkout 与报告声明。 |
 | [submitter/ci/submitter.py](submitter/ci/submitter.py) | 登记分片并请求入队，为该 Workflow 绑定 checkout、事件通道及报告。 |
 | [submitter/ci/report.py](submitter/ci/report.py) | 写分片索引，汇总 JUnit、Coverage 和产物，串行执行仓库声明的报告命令。 |
-| [submitter/compute/server.py](submitter/compute/server.py) | 处理算例 socket 上的提交、状态查询、取消和接回，传回任务 ID、上传确认及实时输出。 |
+| [submitter/compute/server.py](submitter/compute/server.py) | 处理算例 TLS/TCP 入口上的提交、状态查询、取消和接回，传回任务 ID、上传确认及实时输出。 |
 | [submitter/compute/admission.py](submitter/compute/admission.py) | 根据个人 Token、节点资源、时限和本地策略确定允许提交的 Task。 |
 | [submitter/compute/submitter.py](submitter/compute/submitter.py) | 登记算例，校验上传的源码包，成功后请求入队，失败时结束上传并释放额度。 |
 | [submitter/compute/report.py](submitter/compute/report.py) | 按输入顺序补齐每个 Task 的状态，原子写入 `job_index.json`。 |

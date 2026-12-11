@@ -1,4 +1,4 @@
-"""Serve the compute socket, dispatch authorized controls and relay terminal streams."""
+"""Serve authenticated compute requests and relay terminal streams over TLS."""
 from __future__ import annotations
 
 import asyncio
@@ -10,13 +10,19 @@ from compute_queries import (
     cancel_user_tasks, historical_task_status, load_history, query_compute, query_status, query_task_status,
     query_usage, query_user_info, usage_scope,
 )
-from permission_client import PermissionClient, PERMISSION_SERVER_URL, PERMISSION_SERVER_TIMEOUT, read_local_compute_config
+from permission_client import (
+    Compute_ParseNetwork, PermissionClient, PERMISSION_SERVER_URL, PERMISSION_SERVER_TIMEOUT,
+    read_local_compute_config,
+)
 from submission_protocol import (
     CONTROL_FIELDS, NODE_ADMIN_ACTIONS, OWN_QUERY_ACTIONS, path_component, read_message, send_message,
-    socket_path, validate_control_request,
+    validate_control_request,
 )
 
 from .submitter import ComputeSubmission, ComputeSubmitter, LIVE_QUEUE_SIZE, SLOW_TERMINAL
+
+
+REQUEST_HEADER_TIMEOUT = 30
 
 
 async def relay(submission: ComputeSubmission, writer) -> None:
@@ -70,14 +76,14 @@ class ComputeServer:
     def __init__(self, scheduler: Scheduler, config_path: Path):
         settings = read_local_compute_config(config_path.read_bytes())
         self.scheduler = scheduler
-        self.socket_path = socket_path(settings, config_path)
+        self.network = Compute_ParseNetwork(settings, config_path)
         self.permission_client = PermissionClient(settings.get("permission_server_url", PERMISSION_SERVER_URL),
                                                   settings.get("permission_server_timeout", PERMISSION_SERVER_TIMEOUT))
         if "permission_report_token_file" in settings:
             token_file = Path(settings["permission_report_token_file"]).expanduser()
             scheduler.native.Scheduler_Reporter(self.permission_client,
                                                 (config_path.parent / token_file).resolve())
-        self.submitter = ComputeSubmitter(scheduler, settings)
+        self.submitter = ComputeSubmitter(scheduler, {**settings, "max_package_bytes": self.network.max_package_bytes})
         self.connections = set()
 
     async def handle_control(self, request, writer):
@@ -170,7 +176,13 @@ class ComputeServer:
         workflow = None
         try:
             try:
-                request = await read_message(reader)
+                try:
+                    async with asyncio.timeout(REQUEST_HEADER_TIMEOUT):
+                        request = await read_message(reader)
+                except TimeoutError:
+                    raise ValueError("compute request header timed out") from None
+                except (ValueError, RecursionError):
+                    raise ValueError("invalid compute request header") from None
                 if isinstance(request, dict) and isinstance(request.get("type"), str) and request["type"] in CONTROL_FIELDS:
                     await self.handle_control(request, writer)
                     return

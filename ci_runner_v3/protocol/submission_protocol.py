@@ -1,11 +1,14 @@
-"""Wire formats, structural validation and Unix sockets shared by the submitters."""
+"""Wire formats, structural validation and connections shared by the submitters."""
 import asyncio
 from dataclasses import dataclass
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import socket
+import ssl
+import tomllib
 
 JSON_LINE_LIMIT = 64 * 1024 * 1024
 CHUNK_SIZE = 256 * 1024
@@ -164,11 +167,79 @@ async def send_message(writer: asyncio.StreamWriter, message: dict) -> None:
     await writer.drain()
 
 
-def socket_path(settings: dict, config_path: Path) -> Path:
-    path = Path(settings.get("socket_path", config_path.resolve().with_name("compute_submitter.sock")))
-    if not path.is_absolute():
-        raise ValueError("socket_path must be absolute")
-    return path
+def Local_config_path(script_path: str | Path) -> Path:
+    """Choose the user configuration for a source checkout or a portable client."""
+    if "COMPUTE_SUBMITTER_CONFIG" in os.environ:
+        return Path(os.environ["COMPUTE_SUBMITTER_CONFIG"])
+    script = Path(script_path).resolve()
+    adjacent = script.with_name("compute_submitter.toml")
+    if script.parent.name == "compute_client" and script.parents[1].name == "ci_runner_v3":
+        central = script.parents[2] / "config/local_server.toml"
+        if central.exists() or not adjacent.is_file():
+            return central
+    return adjacent
+
+
+@dataclass(frozen=True)
+class Local_Config:
+    controller_host: str
+    controller_port: int
+    tls_context: ssl.SSLContext
+
+
+def Local_config_read(config_path: Path) -> Local_Config:
+    """Read the fixed compute TCP address and its trusted TLS CA."""
+    try:
+        with config_path.open("rb") as stream:
+            settings = tomllib.load(stream)
+    except (tomllib.TOMLDecodeError, UnicodeError):
+        raise ValueError(f"invalid local configuration: {config_path}") from None
+
+    if {"socket_path", "controller_socket_path"} & settings.keys():
+        raise ValueError("legacy compute socket configuration: migrate to controller_host, controller_port and tls_ca_file")
+    if set(settings) - {"controller_host", "controller_port", "tls_ca_file"}:
+        raise ValueError("unknown compute client configuration field")
+    host = settings.get("controller_host")
+    if (not isinstance(host, str) or not host or host == "*"
+            or any(char.isspace() or char in "/\\\0" for char in host)):
+        raise ValueError("controller_host must be a concrete network address")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", host) or host.replace(".", "").isdigit():
+            raise ValueError("controller_host must be a concrete network address") from None
+    else:
+        if address.is_unspecified:
+            raise ValueError("controller_host must be a concrete network address")
+
+    port = settings.get("controller_port", 8766)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("controller_port must be an integer from 1 through 65535")
+    ca = settings.get("tls_ca_file")
+    if not isinstance(ca, str) or not ca or "\0" in ca:
+        raise ValueError("tls_ca_file is required for the compute controller")
+    ca_path = config_path.resolve().parent / Path(ca).expanduser()
+    if not ca_path.is_file():
+        raise ValueError("tls_ca_file must name an existing CA certificate file")
+    try:
+        context = ssl.create_default_context(cafile=str(ca_path))
+    except (OSError, ValueError) as error:
+        raise ValueError("invalid tls_ca_file") from error
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.hostname_checks_common_name = False
+    return Local_Config(host, port, context)
+
+
+def Compute_Connect(config: Local_Config) -> ssl.SSLSocket:
+    """Connect and verify the controller before any credential is sent."""
+    connection = socket.create_connection((config.controller_host, config.controller_port), timeout=10)
+    try:
+        protected = config.tls_context.wrap_socket(connection, server_hostname=config.controller_host)
+    except BaseException:
+        connection.close()
+        raise
+    protected.settimeout(None)
+    return protected
 
 
 async def open_submission_socket(path: Path, handler, *, limit=JSON_LINE_LIMIT) -> asyncio.Server:

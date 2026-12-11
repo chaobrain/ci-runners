@@ -1,15 +1,124 @@
-"""Exercise the exported user folders through a real Unix relay and compute controller."""
+"""Exercise the exported compute client over a real TLS TCP connection."""
 import asyncio
+from contextlib import redirect_stderr
+import io
 import json
 import os
 from pathlib import Path
 import sys
+import tempfile
+import ssl
+import tomllib
 import unittest
+from unittest.mock import patch
 
 from compute_server_test import LocalComputeCase, wait_for
+import compute_client
+from permission_test_support import Free_TCPPort, TLSFixture
+from permission_client import Compute_ParseNetwork, read_local_compute_config
+from submission_protocol import Local_config_read
 
 
-class LocalServerTest(LocalComputeCase):
+class Local_ConfigTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.source = self.root / "ci_runner_v3/compute_client"
+        self.source.mkdir(parents=True)
+        self.central = self.root / "config/local_server.toml"
+        self.central.parent.mkdir()
+
+    def _assert_selected_config(self, directory, expected, *, env=None, explicit=None, missing=False):
+        # Invalid fixtures exercise actual config selection without opening a
+        # network connection or authenticating.
+        program = directory / Path(compute_client.__file__).name
+        argv = [str(program)]
+        if explicit is not None:
+            argv += ["--config", str(explicit)]
+        with patch.object(compute_client, "__file__", str(program)), \
+                patch.object(sys, "argv", argv + ["query-workflow"]), patch.dict(os.environ, env or {}, clear=True), \
+                redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(compute_client.main(), 1)
+            if missing:
+                self.assertIn(str(expected), error.getvalue())
+            else:
+                self.assertIn(f"invalid local configuration: {expected}", error.getvalue())
+
+    def test_entrypoints_use_central_config_and_explicit_overrides(self):
+        self.central.write_text("[")
+        adjacent = self.source / "compute_submitter.toml"
+        adjacent.write_text("[")
+        environment = self.root / "personal.toml"
+        environment.write_text("[")
+        explicit = self.root / "selected.toml"
+        explicit.write_text("[")
+        self._assert_selected_config(self.source, self.central)
+        self._assert_selected_config(self.source, environment,
+                                     env={"COMPUTE_SUBMITTER_CONFIG": str(environment)})
+        self._assert_selected_config(self.source, explicit,
+                                     env={"COMPUTE_SUBMITTER_CONFIG": str(environment)}, explicit=explicit)
+        self.central.unlink()
+        self._assert_selected_config(self.source, adjacent)
+
+    def test_default_never_reads_examples_and_portable_keeps_adjacent_config(self):
+        self.central.with_suffix(".toml.example").write_text("[")
+        self._assert_selected_config(self.source, self.central, missing=True)
+        portable = self.root / "delivery/local_server"
+        portable.mkdir(parents=True)
+        adjacent = portable / "compute_submitter.toml"
+        adjacent.write_text("[")
+        # A portable program still uses its own adjacent config even if another
+        # source-style configuration exists in an ancestor directory.
+        self.central.write_text("[")
+        self._assert_selected_config(portable, adjacent)
+
+    def test_client_configuration_validates_tcp_and_tls(self):
+        tls = TLSFixture(self.root)
+        self.central.write_text(tls.client_config())
+        parsed = Local_config_read(self.central)
+        self.assertEqual((parsed.controller_host, parsed.controller_port), ("127.0.0.1", tls.port))
+        self.assertTrue(parsed.tls_context.check_hostname)
+        self.assertEqual(parsed.tls_context.verify_mode, ssl.CERT_REQUIRED)
+        relative = tls.client_config().replace(str(tls.ca_file), "../test-tls/certificate.pem")
+        self.central.write_text(relative)
+        self.assertTrue(Local_config_read(self.central).tls_context.check_hostname)
+        for invalid in (
+            'controller_host = ""\n',
+            tls.client_config().replace("127.0.0.1", "0.0.0.0"),
+            tls.client_config().replace(f"controller_port = {tls.port}", "controller_port = 0"),
+            tls.client_config().replace(f"controller_port = {tls.port}", "controller_port = 65536"),
+            tls.client_config().replace(str(tls.ca_file), "/missing/ca.pem"),
+            'socket_path = "/old.sock"\n',
+            'controller_socket_path = "/old.sock"\n',
+            'controller_host = "127.0.0.1"\n',
+        ):
+            with self.subTest(config=invalid):
+                self.central.write_text(invalid)
+                with self.assertRaises((ValueError, OSError)):
+                    Local_config_read(self.central)
+
+    def test_controller_configuration_requires_tls_and_specific_listen_address(self):
+        tls = TLSFixture(self.root)
+        settings = tomllib.loads(tls.server_config())
+        settings.pop("listen_port")
+        network = Compute_ParseNetwork(settings, self.central)
+        self.assertEqual(network.listen_port, 8766)
+        self.assertEqual(network.max_package_bytes, 1024 ** 3)
+        self.assertEqual(network.tls_context.minimum_version, ssl.TLSVersion.TLSv1_2)
+        for overrides in (
+            {"listen_host": "0.0.0.0"}, {"listen_host": "::"},
+            {"listen_port": 0}, {"listen_port": 65536},
+            {"tls_cert_file": "relative.pem"}, {"tls_key_file": "/missing/key.pem"},
+            {"max_package_bytes": 0},
+        ):
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                Compute_ParseNetwork({**settings, **overrides}, self.central)
+        with self.assertRaisesRegex(ValueError, "socket_path"):
+            read_local_compute_config(b'socket_path="/old.sock"')
+
+
+class TCPClientTest(LocalComputeCase):
     node_names = ("node-a", "node-b")
 
     async def asyncSetUp(self):
@@ -22,11 +131,9 @@ class LocalServerTest(LocalComputeCase):
         self.user = self.root / "separate user directory"
         (export / "user").rename(self.user)
         self.local = self.user / "local_server"
-        self.listen = self.root / "local.sock"
-        self.client_config = self.root / "client.toml"
-        self.client_config.write_text(f"socket_path = {json.dumps(str(self.listen))}\n"
-                                      f"controller_socket_path = {json.dumps(str(self.compute.socket_path))}\n")
-        self.relay = await self.start_service()
+        self.assertFalse((self.local / "local_server.py").exists())
+        self.client_config = self.local / "compute_submitter.toml"
+        self.client_config.write_text(self.tls.client_config())
 
     async def process(self, script, *args):
         env = {**os.environ, "COMPUTE_SUBMITTER_CONFIG": str(self.client_config),
@@ -38,12 +145,6 @@ class LocalServerTest(LocalComputeCase):
         )
         self.clients.append(client)
         return client
-
-    async def start_service(self):
-        service = await self.process(self.local / "local_server.py")
-        ready = await asyncio.wait_for(service.stderr.readline(), 5)
-        self.assertIn(b"Listening on", ready, ready)
-        return service
 
     async def cli(self, *args, expected=0):
         client = await self.process(self.local / "compute_submitter.py", *args)
@@ -97,23 +198,24 @@ class LocalServerTest(LocalComputeCase):
         batch = json.loads(await self.cli("cancel-user-tasks", "alice"))
         self.assertTrue(batch["accepted"])
 
-    async def test_half_close_and_restart_preserve_workflow_and_forward_live_controls(self):
+    async def test_disconnect_and_reconnect_preserve_workflow_and_live_controls(self):
         request, package = self.wire(self.plan(2))
-        ack, original, writer = await self.open_request(request, self.listen)
+        ack, original, writer = await self.open_request(request)
         workflow_id = ack["workflow_id"]
         wf = self.core.workflows_by_id[workflow_id]
-        writer.write(package)
-        await writer.drain()
-        writer.write_eof()
-        await wait_for(lambda: wf.submission_complete)
-        # The write-half is closed. The client can still read new controller events.
+        # Fragment the archive across multiple writes, independent of TCP/TLS
+        # framing. A complete upload may detach before the job finishes.
+        for offset in range(0, len(package), 317):
+            writer.write(package[offset:offset + 317])
+            await writer.drain()
         event = json.loads(await asyncio.wait_for(original.readline(), 5))
         self.assertEqual(event, {"type": "source_received", "workflow_id": workflow_id})
-        self.relay.terminate()
-        await asyncio.wait_for(self.relay.wait(), 5)
-        self.assertFalse(self.listen.exists())
-        self.assertTrue(self.compute.socket_path.is_socket())
-        self.relay = await self.start_service()
+        writer.transport.abort()
+        try:
+            await writer.wait_closed()
+        except OSError:
+            pass
+        await wait_for(lambda: wf.submission_complete)
         self.assertEqual(json.loads(await self.cli("query", workflow_id, "task-0"))["state"], "QUEUED")
         terminal = await self.process(self.local / "compute_submitter.py", "attach", workflow_id)
         await wait_for(lambda: bool(wf.adapter.listeners))
@@ -124,26 +226,63 @@ class LocalServerTest(LocalComputeCase):
         self.assertEqual((output, error, terminal.returncode), (b"ran\n", b"", 1))
         self.assertFalse(wf.cancelled)
 
-    async def test_second_listener_and_missing_upstream_leave_socket_ownership_intact(self):
-        self.assertEqual(self.listen.stat().st_mode & 0o777, 0o600)
-        inode = self.listen.stat().st_ino
-        duplicate = await self.process(self.local / "local_server.py")
-        await asyncio.wait_for(duplicate.communicate(), 5)
-        self.assertEqual(duplicate.returncode, 1)
-        self.assertEqual(self.listen.stat().st_ino, inode)
-        self.client_config.write_text(f"socket_path = {json.dumps(str(self.listen))}\n"
-                                      f"controller_socket_path = {json.dumps(str(self.listen))}\n")
-        loop = await self.process(self.local / "local_server.py")
-        _, error = await asyncio.wait_for(loop.communicate(), 5)
-        self.assertIn(b"different from socket_path", error)
-        self.relay.terminate()
-        await asyncio.wait_for(self.relay.wait(), 5)
-        self.client_config.write_text(f"socket_path = {json.dumps(str(self.listen))}\n"
-                                      f"controller_socket_path = {json.dumps(str(self.root / 'absent.sock'))}\n")
-        self.relay = await self.start_service()
-        response, _, _ = await self.open_request({"type": "submit_compute", "padding": "x" * 400_000}, self.listen)
-        self.assertFalse(response["accepted"])
-        self.assertIn("controller unavailable", response["error"])
+    async def test_tls_rejects_untrusted_and_wrong_hostname_before_authentication(self):
+        host, port = self.compute.network.listen_host, self.compute.network.listen_port
+        requests = len(self.permission.requests)
+        for context, hostname in (
+            (ssl.create_default_context(), host),
+            (self.tls.client_context(), "wrong-host.invalid"),
+        ):
+            with self.subTest(hostname=hostname), self.assertRaises(ssl.SSLCertVerificationError):
+                await asyncio.open_connection(host, port, ssl=context, server_hostname=hostname)
+        self.assertEqual(len(self.permission.requests), requests)
+        self.assertFalse(self.core.workflows_by_id)
+
+    async def test_plain_tcp_cannot_access_compute(self):
+        reader, writer = await asyncio.open_connection(self.compute.network.listen_host,
+                                                         self.compute.network.listen_port)
+        self.writers.append(writer)
+        writer.write(b"not a TLS connection\n")
+        await writer.drain()
+        try:
+            data = await asyncio.wait_for(reader.read(), 5)
+        except ConnectionError:
+            data = b""
+        self.assertEqual(data, b"")
+        self.assertFalse(self.core.workflows_by_id)
+
+    async def test_shared_input_and_output_are_not_in_the_uploaded_archive(self):
+        shared = self.root / "shared"
+        shared.mkdir()
+        data2, output = shared / "data2", shared / "result"
+        data2.write_text("7")
+        (self.project / "data1").write_text("6")
+        (self.project / "run.py").write_text(
+            "from pathlib import Path\nimport sys\n"
+            "Path(sys.argv[2]).write_text(str(int(Path('data1').read_text()) * int(Path(sys.argv[1]).read_text())))\n"
+        )
+        plan = self.plan()
+        plan["task_list"][0]["command"] = ["python", "run.py", str(data2), str(output)]
+        self.slurm.auto_allocate = True
+        client = await self.start_cli(plan)
+        stdout, stderr = await asyncio.wait_for(client.communicate(), 15)
+        self.assertEqual(client.returncode, 0, stderr)
+        self.assertTrue(json.loads(stdout.splitlines()[-1])["success"])
+        self.assertEqual(output.read_text(), "42")
+        _, archive = self.wire(plan)
+        import io
+        import tarfile
+        with tarfile.open(fileobj=io.BytesIO(archive)) as packaged:
+            self.assertIn("data1", packaged.getnames())
+            self.assertNotIn("data2", packaged.getnames())
+            self.assertNotIn("result", packaged.getnames())
+
+    async def test_unreachable_tcp_endpoint_reports_failure(self):
+        self.client_config.write_text(self.tls.client_config(Free_TCPPort()))
+        client = await self.process(self.local / "compute_submitter.py", "query-workflow")
+        _, error = await asyncio.wait_for(client.communicate(), 5)
+        self.assertEqual(client.returncode, 1)
+        self.assertTrue(error)
 
 
 if __name__ == "__main__":

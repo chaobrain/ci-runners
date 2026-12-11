@@ -1,6 +1,14 @@
-# With a local compute_submitter.toml beside submitter.toml, serve opens
-# compute_submitter.sock in the same directory. Clients use this socket too.
-# socket_path = "/path/to/compute_submitter.sock"
+# With a compute_submitter.toml beside submitter.toml, the controller opens
+# an independent TLS/TCP listener for ordinary compute clients.
+# Replace the documentation-only IP with the controller's fixed local IP.
+listen_host = "192.0.2.10"
+listen_port = 8766
+# The certificate must match the fixed address used by the clients.
+# Keep the private key on the controller, outside the delivery directories.
+tls_cert_file = "/path/to/controller-cert.pem"
+tls_key_file = "/path/to/controller-key.pem"
+# Optional maximum source TAR size (default 1 GiB).
+# max_package_bytes = 1073741824
 default_waiting_limit = 2
 permission_server_url = "http://127.0.0.1:8765/compute/permission"
 permission_server_timeout = 5

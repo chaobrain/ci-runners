@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -13,10 +14,10 @@ import tomllib
 import unittest
 from unittest.mock import Mock, patch
 
-from deploy import REPO, copy_local_config, prepare_core, prepare_executor
+from deploy import REPO, prepare_core, prepare_executor
 
 sys.path.insert(0, str(REPO / "ci_runner_v3/submitter/test"))
-from permission_test_support import PermissionFixture, compute_policy
+from permission_test_support import PermissionFixture, TLSFixture, compute_policy
 
 
 class DeploymentTest(unittest.TestCase):
@@ -38,11 +39,97 @@ class DeploymentTest(unittest.TestCase):
         config = self.config / "compute_submitter.toml"
         old_config = 'default_waiting_limit = 2\n[users.example]\ntoken_sha256 = "' + "a" * 64 + '"\n'
         config.write_text(old_config)
-        destination = self.root / "compute_submitter.toml"
+        bundle = self.root / "bundle"
         with self.assertRaisesRegex(ValueError, "migrate old credentials"):
-            copy_local_config(config, destination)
-        self.assertFalse(destination.exists())
+            prepare_core(bundle, self.config, self.root / "vendor", False)
+        self.assertFalse((bundle / "compute_submitter.toml").exists())
         self.assertEqual(config.read_text(), old_config)
+
+    def _config_fixture_vendor(self):
+        vendor = self.root / "vendor"
+        runner = vendor / "runner-template-2.338.2"
+        (runner / "bin").mkdir(parents=True, exist_ok=True)
+        for name in ("config.sh", "run.sh", "bin/Runner.Listener"):
+            (runner / name).touch()
+        (vendor / "slurm-26.11.0.tar.bz2").touch()
+        return vendor
+
+    def test_runner_and_proxy_configs_are_validated_and_installed_separately(self):
+        vendor = self._config_fixture_vendor()
+        controller = self.root / "controller"
+        runner_config = self.config / "runner.conf"
+        proxy_config = self.config / "proxy.toml"
+        # The shell file is syntactically valid but must not run during validation.
+        marker = self.root / "config-executed"
+        runner_config.write_text((REPO / "templates/runner.conf.example").read_text()
+                                 + f"\ntouch '{marker}'\n")
+        args = ("core", "--root", controller, "--layout-only", "--config-dir", self.config,
+                "--vendor-dir", vendor)
+        self.run_deploy(*args)
+        for source in (runner_config, proxy_config):
+            installed = controller / "gitrunner" / source.name
+            self.assertEqual(installed.read_bytes(), source.read_bytes())
+            self.assertEqual(installed.stat().st_mode & 0o777, 0o600)
+            self.assertFalse((controller / "source/runner" / source.name).exists())
+        self.assertFalse(marker.exists())
+        original_runner = runner_config.read_bytes()
+        original_proxy = proxy_config.read_bytes()
+        runner_config.write_text("if\n")
+        proxy_config.write_text("runner_count = 0\n")
+        self.run_deploy(*args)
+        self.assertEqual((controller / "gitrunner/runner.conf").read_bytes(), original_runner)
+        self.assertEqual((controller / "gitrunner/proxy.toml").read_bytes(), original_proxy)
+
+    def test_runner_and_proxy_config_errors_precede_installation(self):
+        vendor = self._config_fixture_vendor()
+        runner_config = self.config / "runner.conf"
+        proxy_config = self.config / "proxy.toml"
+        original_proxy = proxy_config.read_text()
+        for config, content, error in ((runner_config, "if\n", "invalid Shell configuration syntax"),
+                                       (proxy_config, original_proxy.replace("runner_count = 2", "runner_count = 0"),
+                                        "runner_count")):
+            with self.subTest(config=config.name):
+                config.write_text(content)
+                controller = self.root / "controller"
+                result = self.run_deploy("core", "--root", controller, "--layout-only",
+                                         "--config-dir", self.config, "--vendor-dir", vendor, check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(config.name, result.stderr)
+                self.assertIn(error, result.stderr)
+                self.assertFalse(controller.exists())
+                runner_config.unlink(missing_ok=True)
+                proxy_config.write_text(original_proxy)
+
+    def test_config_examples_do_not_activate_optional_services(self):
+        vendor = self._config_fixture_vendor()
+        for name in ("compute_submitter.toml.example", "slurm.toml.example",
+                     "runner.conf.example", "proxy.toml.example", "local_server.toml.example"):
+            shutil.copy2(REPO / "templates" / name, self.config / name)
+        # These actual files are owned by their own services, not the core installer.
+        (self.config / "permissions.json").write_text("{}\n")
+        (self.config / "local_server.toml").write_text('controller_host = "compute.example.invalid"\n')
+        (self.config / "proxy.toml").unlink()
+        controller = self.root / "controller"
+        self.run_deploy("core", "--root", controller, "--layout-only",
+                        "--config-dir", self.config, "--vendor-dir", vendor)
+        for path in ("runner/submitter/compute_submitter.toml", "runner/submitter/slurm.toml",
+                     "gitrunner/runner.conf", "gitrunner/proxy.toml", "source/permissions.json",
+                     "source/local_server.toml", "runner/submitter/permissions.json", "runner/submitter/local_server.toml"):
+            self.assertFalse((controller / path).exists())
+
+    def test_installed_pool_config_takes_precedence_over_unused_source(self):
+        vendor = self._config_fixture_vendor()
+        source = self.config / "slurm.toml"
+        shutil.copy2(REPO / "templates/slurm.toml.example", source)
+        controller = self.root / "controller"
+        args = ("core", "--root", controller, "--layout-only", "--config-dir", self.config,
+                "--vendor-dir", vendor)
+        self.run_deploy(*args)
+        installed = controller / "runner/submitter/slurm.toml"
+        original = installed.read_bytes()
+        source.write_text("[invalid\n")
+        self.run_deploy(*args)
+        self.assertEqual(installed.read_bytes(), original)
 
     def test_executor_accepts_new_node_name_and_preserves_runtime_state(self):
         node = "new-device"
@@ -208,25 +295,25 @@ class DeploymentTest(unittest.TestCase):
         node = layout / "server/executor"
         local = layout / "user/local_server"
         workspace = layout / "user/workspace"
-        self.assertEqual({p.name for p in local.glob("*.py")}, {"local_server.py", "compute_submitter.py", "submission_protocol.py"})
+        self.assertEqual({p.name for p in local.glob("*.py")}, {"compute_submitter.py", "submission_protocol.py"})
         self.assertEqual((controller / "SLURM/node_inventory.py").read_bytes(),
                          (REPO / "ci_runner_v3/protocol/node_inventory.py").read_bytes())
         self.assertEqual((local / "submission_protocol.py").read_bytes(),
                          (controller / "submission_protocol.py").read_bytes())
         self.assertEqual((local / "compute_submitter.py").read_bytes(),
                          (REPO / "ci_runner_v3/compute_client/compute_client.py").read_bytes())
-        self.assertEqual((local / "local_server.py").read_bytes(),
-                         (REPO / "ci_runner_v3/compute_client/local_server.py").read_bytes())
         self.assertTrue((workspace / "cluster_job/data/matrix_input.json").is_file())
         (workspace / "submit.py").write_text("# customized\n")
         (workspace / "cluster_job/run.py").unlink()
         (local / "compute_submitter.toml").write_text('socket_path = "/example/user.sock"\n')
+        (local / "local_server.py").write_text("# obsolete relay\n")
         shutil.copy2(self.config / "submitter.toml", controller)
         shutil.copy2(self.config / "inventory.toml", controller / "SLURM")
         (controller / "compute_submitter.py").touch()
         shutil.copy2(self.config / "nodes/node-a.toml", node / "nodes")
         self.run_deploy("layout", "--root", layout)
         self.assertFalse((controller / "compute_submitter.py").exists())
+        self.assertFalse((local / "local_server.py").exists())
         self.assertEqual((workspace / "submit.py").read_text(), "# customized\n")
         self.assertFalse((workspace / "cluster_job/run.py").exists())
         self.assertEqual((local / "compute_submitter.toml").read_text(), 'socket_path = "/example/user.sock"\n')
@@ -258,13 +345,15 @@ class DeploymentTest(unittest.TestCase):
         target = root / "runner/submitter"
         target.mkdir(parents=True)
         (target / "submitter.toml").write_text("existing = true\n")
-        (target / "compute_submitter.toml").write_text("default_waiting_limit = 7\n[users]\n")
+        tls = TLSFixture(self.root)
+        compute = tls.server_config() + "default_waiting_limit = 7\n[users]\n"
+        (target / "compute_submitter.toml").write_text(compute)
         (target / "submitter.py").touch()
         (target / "workflow_report.py").touch()
         self.run_deploy("core", "--root", root, "--map-store-only",
                         "--config-dir", self.root / "missing-config", "--vendor-dir", self.root / "missing-vendor")
         self.assertEqual((target / "submitter.toml").read_text(), "existing = true\n")
-        self.assertEqual((target / "compute_submitter.toml").read_text(), "default_waiting_limit = 7\n[users]\n")
+        self.assertEqual((target / "compute_submitter.toml").read_text(), compute)
         self.assertTrue((root / "persistent/test_maps").is_dir())
         self.assertFalse((root / "slurm").exists())
         self.assert_installed_entries(target)
@@ -273,6 +362,24 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual((target / "ci_pytest_progress.py").read_bytes(),
                          (REPO / "ci_runner_v3/executor/local/ci_pytest_progress.py").read_bytes())
         self.assertFalse((target / "gpu_occupancy.py").exists())
+
+    def test_map_only_rejects_unmigrated_compute_config_before_replacing_programs(self):
+        root = self.root / "core"
+        target = root / "runner/submitter"
+        target.mkdir(parents=True)
+        (target / "submitter.toml").write_text("existing = true\n")
+        compute = 'socket_path = "/example/compute.sock"\n[users]\n'
+        (target / "compute_submitter.toml").write_text(compute)
+        program = target / "controller.py"
+        program.write_text("# current controller\n")
+        result = self.run_deploy("core", "--root", root, "--map-store-only",
+                                 "--config-dir", self.root / "missing-config",
+                                 "--vendor-dir", self.root / "missing-vendor", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("obsolete compute socket", result.stderr)
+        self.assertEqual(program.read_text(), "# current controller\n")
+        self.assertEqual((target / "compute_submitter.toml").read_text(), compute)
+        self.assertFalse((root / "persistent").exists())
 
     def test_core_assembly_contains_only_selected_configuration_and_fresh_vendor(self):
         vendor = self.root / "vendor"
@@ -283,8 +390,9 @@ class DeploymentTest(unittest.TestCase):
         (runner / "link").symlink_to("run.sh")
         (vendor / "slurm-26.11.0.tar.bz2").touch()
         (self.config / "token.txt").write_text("not for installation")
+        tls = TLSFixture(self.config)
         compute = self.config / "compute_submitter.toml"
-        compute.write_text('default_waiting_limit = 3\n[users.example]\nwaiting_limit = 4\n')
+        compute.write_text(tls.server_config() + 'default_waiting_limit = 3\n[users.example]\nwaiting_limit = 4\n')
         bundle = self.root / "bundle"
         prepare_core(bundle, self.config, vendor, False)
         controller = self.root / "controller"
@@ -297,13 +405,16 @@ class DeploymentTest(unittest.TestCase):
         installed = target / "compute_submitter.toml"
         self.assertEqual(installed.read_bytes(), compute.read_bytes())
         self.assertEqual(installed.stat().st_mode & 0o777, 0o600)
-        installed.write_text("default_waiting_limit = 8\n[users]\n")
+        existing = tls.server_config() + "default_waiting_limit = 8\n[users]\n"
+        installed.write_text(existing)
         subprocess.run([sys.executable, str(bundle / "deploy.py"), "--root", str(controller), "--layout-only"],
                        cwd=self.root, check=True, capture_output=True, text=True)
-        self.assertEqual(installed.read_text(), "default_waiting_limit = 8\n[users]\n")
+        self.assertEqual(installed.read_text(), existing)
         self.assertEqual((bundle / "submitter.toml").read_bytes(), (self.config / "submitter.toml").read_bytes())
         self.assertEqual((bundle / "SLURM/inventory.toml").read_bytes(), (self.config / "inventory.toml").read_bytes())
         self.assertFalse((bundle / "token.txt").exists())
+        self.assertFalse((bundle / tls.key_file.parent.name).exists())
+        self.assertFalse((controller / "source" / tls.key_file.parent.name).exists())
         self.assertFalse((bundle / "gpu_occupancy.py").exists())
         self.assertTrue((bundle / runner.name / "link").is_symlink())
         self.assertTrue((bundle / "runner/proxy.toml.example").is_file())
@@ -313,7 +424,7 @@ class DeploymentTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not clean"):
             prepare_core(self.root / "dirty-bundle", self.config, vendor, False)
 
-    def test_installed_daemon_admits_both_installed_clients_through_separate_sockets(self):
+    def test_installed_daemon_admits_clients_through_separate_ci_socket_and_compute_tls(self):
         core = self.root / "core"
         target = core / "runner/submitter"
         layout = self.root / "distribution"
@@ -327,8 +438,11 @@ class DeploymentTest(unittest.TestCase):
         self.addCleanup(permissions.close)
         credential = self.root / "credential"
         credential.write_text(token + "\n")
+        tls = TLSFixture(self.root)
+        client_config = self.root / "client.toml"
+        client_config.write_text(tls.client_config())
         (controller / "compute_submitter.toml").write_text(
-            f'default_waiting_limit = 1\npermission_server_url = "{permissions.url}"\n'
+            tls.server_config() + f'default_waiting_limit = 1\npermission_server_url = "{permissions.url}"\n'
         )
         subprocess.run([sys.executable, "-E", str(controller / "deploy.py"), "--root", str(core),
                         "--layout-only", "--python", sys.executable], cwd=self.root, check=True, capture_output=True)
@@ -363,17 +477,26 @@ class DeploymentTest(unittest.TestCase):
                               cwd=project, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as daemon:
             try:
                 deadline = time.monotonic() + 5
-                while not all((target / name).is_socket() for name in ("submitter.sock", "compute_submitter.sock")):
+                while True:
                     if daemon.poll() is not None:
                         self.fail(daemon.stderr.read())
                     if time.monotonic() >= deadline:
                         self.fail("installed daemon did not open both entry points")
+                    if (target / "submitter.sock").is_socket():
+                        try:
+                            with socket.create_connection(("127.0.0.1", tls.port), timeout=.2) as connection:
+                                with tls.client_context().wrap_socket(connection, server_hostname="127.0.0.1"):
+                                    break
+                        except OSError:
+                            pass
                     time.sleep(.02)
+                self.assertFalse((target / "compute_submitter.sock").exists())
                 for program, plan in ((target / "compute_client.py", compute_plan), (target / "ci_client.py", ci_plan),
                                       (runner / "ci_client.py", ci_plan)):
                     env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPUTE_SUBMITTER_", "GITHUB_"))}
                     if program.name == "compute_client.py":
                         env["COMPUTE_SUBMITTER_TOKEN_FILE"] = str(credential)
+                        env["COMPUTE_SUBMITTER_CONFIG"] = str(client_config)
                     result = subprocess.run([sys.executable, "-E", str(program), "submit"], input=json.dumps(plan),
                                             cwd=project, env=env, text=True, capture_output=True, timeout=8)
                     messages = list(map(json.loads, result.stdout.splitlines()))

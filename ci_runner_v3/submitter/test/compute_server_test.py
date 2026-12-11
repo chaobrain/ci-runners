@@ -1,4 +1,4 @@
-"""Local compute CLI, both controller sockets, and the real Executor/Worker protocol."""
+"""Compute TLS CLI, local CI socket, and the real Executor/Worker protocol."""
 import asyncio
 import errno
 import hashlib
@@ -22,7 +22,7 @@ add_client_paths()
 from compute_client import pack_source
 from compute.server import ComputeServer
 from permission_client import PermissionClient
-from permission_test_support import PermissionFixture, compute_policy
+from permission_test_support import Free_TCPPort, TLSFixture, PermissionFixture, compute_policy
 from scheduler import Scheduler, Slurm, encode_message
 from controller import serve_submission_sockets
 from ci.server import CIServer
@@ -112,14 +112,18 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
                                              role="admin" if name == "admin" else "user")
                                              for name, token in self.tokens.items()})
         self.addCleanup(self.permission.close)
+        self.tls = TLSFixture(self.root)
         self.config = self.root / "compute_submitter.toml"
         self.config.write_text(
+            self.tls.server_config() +
             f'default_waiting_limit = 2\npermission_server_url = "{self.permission.url}"\n' +
             '\n'.join(f'[users.{name}]\n'
                       f'result_roots = [{json.dumps(str(self.allowed))}]\n'
                       + ('waiting_limit = 3\naccount = "research"\n' if name == "alice" else "")
                       for name in self.tokens)
         )
+        self.client_config = self.root / "client.toml"
+        self.client_config.write_text(self.tls.client_config())
         self.credential = self.root / "credential"
         self.credential.write_text(self.tokens["alice"] + "\n")
         self.settings = replace(config(self.root / "core"), poll_interval=.015,
@@ -176,7 +180,7 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
             writer.close()
             try:
                 await writer.wait_closed()
-            except ConnectionResetError:
+            except OSError:
                 pass  # A stopped daemon can reset a partially uploaded request.
         self.server.cancel()
         await asyncio.gather(self.server, return_exceptions=True)
@@ -199,7 +203,12 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
                  "workflow_context": context, "task_list": plan["task_list"]}, stream.getvalue())
 
     async def open_request(self, request, socket_path=None):
-        reader, writer = await asyncio.open_unix_connection(socket_path or self.compute.socket_path)
+        if socket_path is not None:
+            reader, writer = await asyncio.open_unix_connection(socket_path)
+        else:
+            reader, writer = await asyncio.open_connection(
+                self.compute.network.listen_host, self.compute.network.listen_port,
+                ssl=self.tls.client_context(), server_hostname="127.0.0.1")
         self.writers.append(writer)
         writer.write(encode_message(request))
         await writer.drain()
@@ -219,11 +228,11 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
     async def start_cli(self, plan, program=None):
         cli = COMPUTE_CLIENT_DIR / "compute_client.py"
         argv = ([sys.executable, str(cli),
-                 "--config", str(self.config), "submit", "--output-format", "jsonl"] if program is None else program)
+                 "--config", str(self.client_config), "submit", "--output-format", "jsonl"] if program is None else program)
         proc = await asyncio.create_subprocess_exec(
             *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             cwd=self.project, env={**os.environ, "COMPUTE_SUBMITTER_TOKEN_FILE": str(self.credential),
-                                   "COMPUTE_SUBMITTER_CONFIG": str(self.config),
+                                   "COMPUTE_SUBMITTER_CONFIG": str(self.client_config),
                                    "COMPUTE_SUBMITTER_PATH": str(cli)},
         )
         self.clients.append(proc)
@@ -232,13 +241,47 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
         return proc
 
 class ComputeTest(LocalComputeCase):
+    async def test_tcp_request_header_timeout_does_not_authenticate(self):
+        requests = len(self.permission.requests)
+        with patch("compute.server.REQUEST_HEADER_TIMEOUT", .15):
+            reader, writer = await asyncio.open_connection(
+                self.compute.network.listen_host, self.compute.network.listen_port,
+                ssl=self.tls.client_context(), server_hostname="127.0.0.1")
+            self.writers.append(writer)
+            response = json.loads(await asyncio.wait_for(reader.readline(), 3))
+        self.assertFalse(response["accepted"])
+        self.assertIn("timed out", response["error"])
+        self.assertEqual(len(self.permission.requests), requests)
+        self.assertFalse(self.core.workflows_by_id)
+
+    async def test_package_size_bound_and_upload_idle_timeout_release_slots(self):
+        request, _ = self.wire(self.plan(2))
+        request["workflow_context"]["package"]["size"] = self.compute.network.max_package_bytes + 1
+        response, _, _ = await self.open_request(request)
+        self.assertFalse(response["accepted"])
+        self.assertIn("max_package_bytes", response["error"])
+        self.assertFalse(self.core.workflows_by_id)
+        self.assertFalse(self.core.waiting_by_submitter)
+
+        request, package = self.wire(self.plan(2))
+        with patch("compute.submitter.UPLOAD_IDLE_TIMEOUT", .15):
+            ack, reader, writer = await self.open_request(request)
+            self.assertTrue(ack["accepted"])
+            writer.write(package[:10])
+            await writer.drain()
+            result = await self.read_result(reader)
+        self.assertFalse(result["success"])
+        self.assertTrue(all(row["state"] == "FAILED" for row in result["job_results"]))
+        self.assertFalse(self.core.waiting_by_submitter)
+        self.assertFalse(self.slurm.submissions)
+
     async def test_cli_and_controller_reject_the_same_malformed_task(self):
         plan = self.plan()
         plan["task_list"][0]["command"] = "python3 run.py"
         message = "command must contain a program and string arguments"
 
         offline = self.root / "offline.toml"
-        offline.write_text(f'socket_path = "{self.root / "no-controller.sock"}"\n')
+        offline.write_text(self.tls.client_config(Free_TCPPort()))
         cli = COMPUTE_CLIENT_DIR / "compute_client.py"
         client = await self.start_cli(plan, [sys.executable, str(cli), "--config", str(offline), "submit"])
         stdout, stderr = await asyncio.wait_for(client.communicate(), 5)
@@ -314,7 +357,10 @@ class ComputeTest(LocalComputeCase):
         writer.write(package)
         await writer.drain()
         writer.close()
-        await writer.wait_closed()
+        try:
+            await writer.wait_closed()
+        except OSError:
+            pass  # A TLS peer can still be sending the receipt as we disconnect.
         await wait_for(lambda: workflow.submission_complete)
         self.assertEqual(len(self.slurm.submissions), 1)
         job, = workflow.slurm_job_ids
@@ -368,11 +414,21 @@ class ComputeTest(LocalComputeCase):
                 ack, reader, writer = await self.open_request(request)
                 self.assertTrue(ack["accepted"])
                 writer.write(package[:10] if error == "short" else package)
-                if error == "short":
-                    writer.write_eof()
                 await writer.drain()
                 events = []
-                result = await self.read_result(reader, events=events)
+                if error == "short":
+                    # TLS does not support write-half close. Disconnect the
+                    # truncated upload; inspect its durable terminal result.
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except OSError:
+                        pass
+                    workflow = self.core.workflows_by_id[ack["workflow_id"]]
+                    await wait_for(lambda: workflow.adapter.final_result is not None)
+                    result = workflow.adapter.final_result
+                else:
+                    result = await self.read_result(reader, events=events)
                 if error in ("short", "digest"):
                     self.assertNotIn("source_received", [event["type"] for event in events])
                 self.assertFalse(result["success"])
@@ -597,7 +653,10 @@ class ComputeTest(LocalComputeCase):
         self.assertEqual(len(list(self.settings.workflow_result_root.iterdir())), 1)
         self.assertEqual(self.core.waiting_by_submitter["alice"], {(accepted["workflow_id"], "task-0")})
         writer.close()  # Full disconnect before sending any archive bytes.
-        await writer.wait_closed()
+        try:
+            await writer.wait_closed()
+        except OSError:
+            pass
         await wait_for(lambda: (target / "job_index.json").is_file())
         self.assertEqual(json.loads((target / "job_index.json").read_text())[0]["state"], "FAILED")
         self.assertFalse(self.core.waiting_by_submitter)
@@ -650,7 +709,8 @@ class ComputeTest(LocalComputeCase):
         self.assertIn(self.server, done, "daemon waited for an idle client during shutdown")
         self.assertFalse(self.core.waiting_by_submitter)
         self.assertFalse(self.slurm.submissions)
-        self.assertFalse(self.compute.socket_path.exists())
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
+            self.assertNotEqual(client.connect_ex((self.compute.network.listen_host, self.compute.network.listen_port)), 0)
         self.assertFalse(self.settings.ci_socket_path.exists())
 
     async def test_second_listener_cannot_replace_a_socket_bound_during_initialization(self):
@@ -659,11 +719,12 @@ class ComputeTest(LocalComputeCase):
         settings = replace(self.settings, core_root=directory)
         scheduler = Scheduler(settings, LocalSlurm(settings))
         config = directory / "compute_submitter.toml"
-        config.write_text(self.config.read_text())
+        port = Free_TCPPort()
+        config.write_text(self.config.read_text().replace(f"listen_port = {self.tls.port}", f"listen_port = {port}"))
         compute = ComputeServer(scheduler, config)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as other:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as other:
             async def occupy_socket():
-                other.bind(str(compute.socket_path))
+                other.bind((compute.network.listen_host, compute.network.listen_port))
                 other.listen()
 
             with patch.object(scheduler, "initialize", occupy_socket), patch.object(scheduler, "run", new_callable=AsyncMock):
@@ -671,8 +732,8 @@ class ComputeTest(LocalComputeCase):
                     await serve_submission_sockets(CIServer(scheduler), compute)
             self.assertEqual(caught.exception.errno, errno.EADDRINUSE)
             self.assertFalse(settings.ci_socket_path.exists())
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-                client.connect(str(compute.socket_path))
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
+                client.connect((compute.network.listen_host, compute.network.listen_port))
                 connection, _ = other.accept()
                 connection.close()
 

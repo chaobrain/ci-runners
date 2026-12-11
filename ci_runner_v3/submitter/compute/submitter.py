@@ -19,6 +19,7 @@ from .report import write_job_index
 
 LIVE_QUEUE_SIZE = 256
 SLOW_TERMINAL = {"type": "error", "error": "terminal could not keep up with live output"}
+UPLOAD_IDLE_TIMEOUT = 60
 
 
 class ComputeSubmitter:
@@ -130,7 +131,11 @@ class ComputeSubmission:
         stream = tempfile.TemporaryFile()
         try:
             while remaining:
-                chunk = await reader.read(min(CHUNK_SIZE, remaining))
+                try:
+                    async with asyncio.timeout(UPLOAD_IDLE_TIMEOUT):
+                        chunk = await reader.read(min(CHUNK_SIZE, remaining))
+                except TimeoutError:
+                    raise ValueError("source upload idle timeout") from None
                 if not chunk:
                     raise ValueError("source upload ended before the declared size")
                 digest.update(chunk)

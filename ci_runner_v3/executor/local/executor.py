@@ -212,6 +212,27 @@ class AdmissionQueue:
 def load_executor_config(path):
     with Path(path).open("rb") as stream:
         settings = tomllib.load(stream)
+    return Executor_ParseConfig(settings)
+
+
+def Executor_ParseConfig(settings):
+    """Validate the effective node settings before starting an executor."""
+    def _executor_mapping(name):
+        table = settings[name]
+        if not isinstance(table, dict):
+            raise ValueError(f"{name} must be a mapping table")
+        mapping = {}
+        for key, value in table.items():
+            try:
+                index = int(key)
+            except (ValueError, TypeError):
+                raise ValueError(f"{name} requires integer resource indexes") from None
+            local_ids = value if isinstance(value, list) else [value]
+            if index < 0 or any(type(item) is not int or item < 0 for item in local_ids):
+                raise ValueError(f"{name} requires nonnegative resource indexes")
+            mapping[index] = value
+        return mapping
+
     gpu_occupancy_monitor = settings.get("gpu_occupancy_monitor", True)
     if not isinstance(gpu_occupancy_monitor, bool):
         raise ValueError("gpu_occupancy_monitor must be a boolean")
@@ -223,8 +244,8 @@ def load_executor_config(path):
         executor_name=settings["executor_name"],
         executor_root_dir=Path(settings["executor_root_dir"]).expanduser().absolute(),
         base_python_path=Path(settings["base_python_path"]).expanduser().absolute(),
-        slurm_cpu_to_os_cpu={int(key): value for key, value in settings["slurm_cpu_to_os_cpu"].items()},
-        slurm_gpu_to_cuda_device={int(key): value for key, value in settings["slurm_gpu_to_cuda_device"].items()},
+        slurm_cpu_to_os_cpu=_executor_mapping("slurm_cpu_to_os_cpu"),
+        slurm_gpu_to_cuda_device=_executor_mapping("slurm_gpu_to_cuda_device"),
         local_resource_groups=settings.get("local_resource_groups", {}),
         gpu_occupancy_monitor=gpu_occupancy_monitor,
         service_log_retention_days=retention, service_log_max_records=max_records,

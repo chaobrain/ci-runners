@@ -143,20 +143,20 @@ CLI 的 stdin JSON 外层只包含 `ci_task_list` 和 `ci_workflow_context` 两�
 
 ### CI 与算例的两个专用提交器
 
-使用按角色导出的目录时，CI Runner 直接连接控制器的 CI Socket。算例用户的 `workspace/submit.py` 调用 `user/local_server/compute_submitter.py`，由 `local_server.py` 将请求、包体与返回流转发到控制器的算例 Socket。本地服务和 CLI 读取同一份个人配置，`socket_path` 指向本地监听，`controller_socket_path` 指向用户主机可以连接的控制器端点。任务状态由控制器持有，身份和算力授权由独立权限服务管理。
+使用按角色导出的目录时，CI Runner 直接连接控制器的本机 CI Socket。算例用户的 `workspace/submit.py` 调用 `user/local_server/compute_submitter.py`（沿用旧交付目录名），通过 TLS/TCP 直接连接控制器固定地址和端口（默认 8766），不再需要本地转发进程。用户凭据保存在个人文件中；任务状态由控制器持有，身份和算力授权由独立权限服务管理。
 
 | 提交约定 | CI 提交器 | 算例提交器 |
 |---|---|---|
 | 调用程序 | `CI_SUBMITTER_PATH` → `ci_client.py` | `COMPUTE_SUBMITTER_PATH` → 用户交付目录中的 `compute_submitter.py` |
 | 服务端 | `ci/server.py` 中的 `CIServer.handle_connection()` | `compute/server.py` 中的 `ComputeServer.handle_connection()` |
-| 控制机配置及监听 | `submitter.toml`、受信 CI 使用的 `submitter.sock` | `compute_submitter.toml`、`compute_submitter.sock` |
+| 控制机配置及监听 | `submitter.toml`、受信 CI 使用的 `submitter.sock` | `compute_submitter.toml`、独立 TLS/TCP 监听 |
 | 服务端验证 | `ci_task_list`、`ci_workflow_context`、分片 ID、checkout 和可选报告。CI 免填解释器路径。 | `task_list`、`workflow_context`、凭据、包描述及结果目录。`workflow_context.environment.python_path` 必须是绝对路径，实际节点检查文件可执行。 |
 
-两个 Socket 由同一个 `controller.py` 进程监听。CI 服务端调用 `CISubmitter.submit()`，算例服务端调用 `ComputeSubmitter.submit()`。两者都由 `Scheduler.register_workflow()` 登记，再由 `Scheduler.enqueue_workflow()` 入队。CI 登记后立即入队。算例先收到 `accepted` 和 Task ID，完整源码包通过大小及 SHA-256 校验后才入队并收到 `source_received`。每个 Workflow 的源码快照就绪后，核心逐 Task 调用 `sbatch --external --parsable`。Slurm 原生队列和 Backfill 决定执行顺序与资源分配。两条入口共用 Slurm 轮询、节点独占状态和 Executor 控制连接。
+两个入口由同一个 `controller.py` 进程监听。CI 服务端调用 `CISubmitter.submit()`，算例服务端调用 `ComputeSubmitter.submit()`。两者都由 `Scheduler.register_workflow()` 登记，再由 `Scheduler.enqueue_workflow()` 入队。CI 登记后立即入队。算例先收到 `accepted` 和 Task ID，完整源码包通过大小及 SHA-256 校验后才入队并收到 `source_received`。每个 Workflow 的源码快照就绪后，核心逐 Task 调用 `sbatch --external --parsable`。Slurm 原生队列和 Backfill 决定执行顺序与资源分配。两条入口共用 Slurm 轮询、节点独占状态和 Executor 控制连接；CI 的本机访问权限不能替代普通算例的 Token 认证。
 
 ### 提交一个算例
 
-控制机从 `compute_submitter.toml.example` 创建 `runner/submitter/compute_submitter.toml`。`controller.py` 自动读取与 `submitter.toml` 同目录的算例配置，也可用 `--compute-config <文件>` 指定。默认监听算例配置文件同目录的 `compute_submitter.sock`。用户从交付目录的 `user/local_server/compute_submitter.toml.example` 创建个人配置，填写 `controller_socket_path`，用 `COMPUTE_SUBMITTER_CONFIG` 指定该文件并启动本地服务。用户侧 CLI 默认连接个人配置旁的 Socket。控制器与用户侧的监听 Socket 权限均为 `0600`。
+控制机从 `compute_submitter.toml.example` 创建 `runner/submitter/compute_submitter.toml`。`controller.py` 自动读取与 `submitter.toml` 同目录的算例配置，也可用 `--compute-config <文件>` 指定。填写固定本机 IP `listen_host`、`listen_port`（默认 8766）、TLS 证书和私钥绝对路径 `tls_cert_file`、`tls_key_file`；私钥不分发给客户端。用户从交付目录的 `user/local_server/compute_submitter.toml.example` 创建个人配置，填写 `controller_host`、`controller_port`、`tls_ca_file`（相对配置目录或绝对路径），用 `COMPUTE_SUBMITTER_CONFIG` 指定该文件。客户端验证控制器证书和固定地址，不支持明文 TCP。迁移旧版本时必须手动移除算例侧旧 Socket 路径设置。CI 仍监听权限为 `0600` 的本机 Unix Socket。
 
 每位提交者持有一个令牌文件，保存在上传目录之外。以下命令创建新令牌并输出服务端所需的摘要。
 
@@ -178,7 +178,7 @@ PY
 
 从旧版本升级时，先在权限服务中配置用户身份和授权，再从控制器 `compute_submitter.toml` 手动移除旧的 `token_sha256` 项。保留非凭据设置：`default_waiting_limit` 按认证后的用户名生效，`users.<提交者>.waiting_limit` 可覆盖默认值。可选的 `account` 由服务端传给 Slurm。`result_roots` 指定提交者可使用的结果父目录。没有本地用户名配置时使用默认等待上限及默认结果目录，不代表认证失败。部署不会覆盖已有配置。
 
-启动用户本地服务后，在含 `run.py` 的项目目录中执行下面的命令。将 CLI 路径换成用户侧安装位置，将解释器路径换成计算节点上已备好依赖的可执行文件。
+完成用户侧固定地址及可信证书配置后，在含 `run.py` 的项目目录中执行下面的命令（无需启动本地服务）。将 CLI 路径换成用户侧安装位置，将解释器路径换成计算节点上已备好依赖的可执行文件。
 
 ```bash
 export COMPUTE_SUBMITTER_PATH=/path/to/user/local_server/compute_submitter.py
@@ -195,7 +195,7 @@ python3 "$COMPUTE_SUBMITTER_PATH" submit --output-format jsonl <<'JSON'
 JSON
 ```
 
-- **源码**　CLI 把 `source.root` 的完整目录打成一份 tar，包括子目录和隐藏文件。提交者负责包内内容。指定 `"include": ["run.py", "data/input.json"]` 可只上传所选相对路径。共享环境和大数据可直接使用节点可见的 NFS 绝对路径。本地测试使用同样可见的普通文件路径。
+- **源码**　CLI 把 `source.root` 的完整目录打成一份 tar，包括子目录和隐藏文件。提交者负责包内内容。指定 `"include": ["run.py", "data/input.json"]` 可只上传所选相对路径。共享环境和大数据可直接使用节点可见的 NFS 绝对路径，业务输出也可直接写入该共享路径，不需要经 TCP 上传或下载其文件内容。
 - **准入**　CLI 先发送任务、包大小和 SHA-256。控制器向权限服务认证个人 Token，校验资源授权及 Slurm 实际规格，跨 Workflow 原子检查用户未完成 Task 总量和独立等待上限。整批登记落盘后返回 `accepted`、`workflow_id`、按输入顺序发放的 `task_ids` 及 `report_dir`，任何一项不符则整批拒绝。Slurm 在获准候选节点内选择资源；设备暂时繁忙不拒绝合规请求。Task 获得资源后释放等待名额，确认任务终止并完成必要资源清理才释放总 Task 名额。CI 不经过普通算例权限和 Task 配额检查。
 - **上传与断连**　CLI 收到准入回执后上传包体；完整接收并核对长度和摘要后返回 `source_received` 和 `workflow_id`。包未收全或摘要错误时不发送成功回执。接收或解包失败时，整批 Task 记为失败，归还名额，Slurm Job 数为零。收到 `source_received` 后断开终端不影响执行。
 - **执行与结果**　节点检查指定解释器的可执行权限。命令首项为 `python` 或 `python3` 时使用所填路径，其他命令按参数执行，解释器所在目录排在 `PATH` 首位。Worker 在实际启动命令后报告 `RUNNING`，静默程序也会报告。标准输出与标准错误合并到 `<report_dir>/<节点>/<job_id>/console.log`。程序可向 `CI_JOB_RESULT_DIR` 写入产物。CLI 输出状态和最终结果，进程退出码 0 表示整批成功。
@@ -482,8 +482,7 @@ ci-runners/
 │   │   ├── ci_slurm_output.py
 │   │   └── test_map_store.py
 │   ├── compute_client/
-│   │   ├── compute_client.py
-│   │   └── local_server.py
+│   │   └── compute_client.py
 │   ├── protocol/submission_protocol.py
 │   ├── persistent_logs/allocation_ledger.py
 │   ├── submitter/
@@ -518,7 +517,7 @@ ci-runners/
 
 | CLI 命令 | 职责 |
 |---|---|
-| `controller.py --config <文件>` | 监听 CI Socket，配置算例时同时监听算例 Socket，在同一进程运行调度循环 |
+| `controller.py --config <文件>` | 监听 CI 本机 Socket，配置算例时同时监听独立 TLS/TCP 入口，在同一进程运行调度循环 |
 | `ci_client.py submit` | 提交完整 CI 任务列表，返回进度及最终结果 |
 | `ci_client.py status` | 使用管理员 Token 从 CI 服务端读取 Slurm 集群资源及 Workflow 归属快照 |
 

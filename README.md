@@ -7,7 +7,7 @@ V3 使用 External Slurm 分配私有集群资源，由普通用户运行的提�
 ```text
 ci_runner_v3/
 ├── ci_client/     # CI Runner 提交分片、显示结果及管理测试映射
-├── compute_client/ # 算例用户 CLI 和本地转发服务
+├── compute_client/ # 算例用户 TLS/TCP CLI
 ├── protocol/      # 共享提交协议、控制机查询与节点管理
 ├── persistent_logs/ # 算力分配账本
 ├── submitter/     # 控制器与共享 Scheduler
@@ -50,9 +50,9 @@ python3 deployment/deploy.py executor --node node-a --root /path/to/ci_runner --
 python3 deployment/deploy.py layout --root ../../working_dir
 ```
 
-控制器和执行器各自带有独立的安装入口。用户的本地服务提供可运行的 Unix Socket 转发和算例 CLI，工作区可单独编辑。重复导出保留已有工作区和实际配置。
+控制器和执行器各自带有独立的安装入口。用户算例 CLI 通过 TLS/TCP 直连控制器固定地址（默认 8766），工作区可单独编辑，不需要启动本地转发进程。重复导出保留已有工作区和实际配置。
 
-第四阶段可以在当前目录独立验收。下面的命令启动两个本地 Executor 进程、CI 与算例的 Unix socket，并在临时目录里运行真实 Worker 和测试命令。测试按原生 Slurm 的提交、查询和取消接口模拟分配，结束时清理临时数据。
+第四阶段可以在当前目录独立验收。下面的命令启动两个本地 Executor 进程、CI 的 Unix Socket 与算例的 TLS/TCP 监听，并在临时目录里运行真实 Worker 和测试命令。测试使用 OpenSSL 生成临时证书，按原生 Slurm 的提交、查询和取消接口模拟分配，结束时清理临时数据。
 
 ```bash
 PYTHONPATH=ci_runner_v3/submitter python3 -B ci_runner_v3/submitter/test/stage4_test.py -v

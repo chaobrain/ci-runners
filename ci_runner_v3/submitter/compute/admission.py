@@ -12,7 +12,7 @@ from scheduler import (
     Scheduler, WorkflowContext, allocation_walltime_minutes, collect_resource_status, device_feature,
     path_component, slurm_resource_args,
 )
-from permission_client import ComputePermission, PermissionClient
+from permission_client import ComputePermission, PermissionClient, DEFAULT_MAX_PACKAGE_BYTES
 from slurm_config import Pool_ConstrainTasks
 from submission_protocol import validate_submit_context, validate_submit_request, validate_submit_tasks
 
@@ -76,6 +76,7 @@ class ComputeAdmission:
     def __init__(self, scheduler: Scheduler, settings: dict):
         self.scheduler = scheduler
         self.default_waiting_limit = waiting_limit(settings["default_waiting_limit"])
+        self.max_package_bytes = settings.get("max_package_bytes", DEFAULT_MAX_PACKAGE_BYTES)
         self.users = load_users(settings)
         self._policy_lock = asyncio.Lock()
 
@@ -83,6 +84,8 @@ class ComputeAdmission:
         validate_submit_request(request)
         context = request["workflow_context"]
         validate_submit_context(context)
+        if context["package"]["size"] > self.max_package_bytes:
+            raise ValueError("source package exceeds max_package_bytes")
         pool = context.get("pool", "local")
         if pool == "local":
             # Serialize authorization with policy publication so a slower, older

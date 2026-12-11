@@ -27,9 +27,9 @@ sys.path.insert(0, str(SUBMITTER))
 from permission_client import read_local_compute_config
 from slurm_config import Pool_Load, Pool_RenderToml
 if __package__:
-    from .core import CONTROLLER_PROGRAMS, remove_retired_programs
+    from .core import CONTROLLER_PROGRAMS, Runner_ValidateConfig, remove_retired_programs
 else:
-    from core import CONTROLLER_PROGRAMS, remove_retired_programs
+    from core import CONTROLLER_PROGRAMS, Runner_ValidateConfig, remove_retired_programs
 
 
 def copy_files(source: Path, target: Path, names: tuple[str, ...]) -> None:
@@ -39,19 +39,47 @@ def copy_files(source: Path, target: Path, names: tuple[str, ...]) -> None:
         shutil.copy2(source / name, destination)
 
 
-def copy_local_config(source: Path, target: Path) -> None:
+def copy_local_config(source: Path, target: Path, *, validate=None) -> None:
     """Install optional local settings without overwriting existing settings."""
-    if not source.is_file() or target.exists():
+    if target.exists() or not source.exists():
         return
+    if not source.is_file():
+        raise ValueError(f"{source}: expected a configuration file")
     with source.open("rb") as stream:
         data = stream.read()
-    read_local_compute_config(data)
+    if validate is not None:
+        try:
+            validate(data)
+        except ValueError as error:
+            raise ValueError(f"{source}: {error}") from error
     try:
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         return
     with os.fdopen(fd, "wb") as stream:
         stream.write(data)
+
+
+def _config_prepare_runner(config: Path, target: Path, staging: Path) -> list[tuple[Path, Path]]:
+    """Stage and validate new Runner settings before modifying the installation."""
+    pending = []
+    for name in ("runner.conf", "proxy.toml"):
+        installed = target / name
+        source = config / name
+        # The standalone installer checks existing runtime settings itself.
+        if installed.exists() or not source.exists():
+            continue
+        # Stage new settings outside the controller bundle. The installation
+        # will use exactly the validated file, without including it in source/.
+        staging.mkdir(mode=0o700, parents=True, exist_ok=True)
+        checked = staging / name
+        copy_local_config(source, checked)
+        try:
+            Runner_ValidateConfig(checked, REPO / "runner/configure-proxy.py")
+        except (ValueError, OSError, KeyError) as error:
+            raise ValueError(f"{source}: {error}") from error
+        pending.append((checked, installed))
+    return pending
 
 
 def copy_controller_programs(bundle: Path) -> None:
@@ -75,7 +103,7 @@ def copy_controller_tools(bundle: Path) -> None:
     copy_files(REPO / "docs", bundle / "docs", ("ci-runners_v3.md", "ci-consumer-migration.md"))
 
 
-def prepare_core(bundle: Path, config: Path, vendor: Path, map_only: bool) -> None:
+def prepare_core(bundle: Path, config: Path, vendor: Path, map_only: bool, *, runtime_root: Path | None = None) -> None:
     copy_controller_programs(bundle)
     copy_files(SUBMITTER / "test", bundle / "test", (
         "ci_server_test.py", "scheduler_test.py", "test_map_store_test.py", "ci_workflow_report_test.py",
@@ -87,10 +115,16 @@ def prepare_core(bundle: Path, config: Path, vendor: Path, map_only: bool) -> No
         return
     copy_controller_tools(bundle)
     shutil.copy2(config / "submitter.toml", bundle / "submitter.toml")
-    copy_local_config(config / "compute_submitter.toml", bundle / "compute_submitter.toml")
-    if (config / "slurm.toml").is_file():
-        Pool_Load(config / "slurm.toml")
-        shutil.copy2(config / "slurm.toml", bundle / "slurm.toml")
+    copy_local_config(config / "compute_submitter.toml", bundle / "compute_submitter.toml",
+                      validate=read_local_compute_config)
+    pool_config = config / "slurm.toml"
+    runtime_pool_config = runtime_root / "runner/submitter/slurm.toml" if runtime_root is not None else None
+    if pool_config.exists() and (runtime_pool_config is None or not runtime_pool_config.is_file()):
+        try:
+            Pool_Load(pool_config)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            raise ValueError(f"{pool_config}: {error}") from error
+        shutil.copy2(pool_config, bundle / "slurm.toml")
         (bundle / "slurm.toml").chmod(0o600)
     shutil.copy2(config / "inventory.toml", bundle / "SLURM/inventory.toml")
     shutil.copy2(vendor / f"slurm-{SLURM_VERSION}.tar.bz2", bundle / "SLURM")
@@ -114,8 +148,11 @@ def prepare_executor(bundle: Path, config: Path, node: str) -> None:
     if not node or node in {".", ".."} or Path(node).name != node:
         raise ValueError("invalid node name")
     node_file = config / "nodes" / f"{node}.toml"
-    with node_file.open("rb") as stream:
-        settings = tomllib.load(stream)
+    try:
+        with node_file.open("rb") as stream:
+            settings = tomllib.load(stream)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{node_file}: {error}") from error
     if settings.get("executor_name") != node:
         raise ValueError(f"executor_name in {node_file} must match --node")
     copy_executor_programs(bundle)
@@ -191,7 +228,6 @@ def export_layout(root: Path) -> None:
         shutil.copy2(REPO / "templates/inventory.toml.example", controller / "SLURM")
         copy_executor_programs(executor)
         copy_files(REPO / "templates", executor / "nodes", ("executor.toml.example",))
-        copy_files(COMPUTE_CLIENT, local, ("local_server.py",))
         copy_files(PROTOCOL, local, ("submission_protocol.py",))
         shutil.copy2(COMPUTE_CLIENT / "compute_client.py", local / "compute_submitter.py")
         shutil.copy2(REPO / "templates/local_server.toml.example", local / "compute_submitter.toml.example")
@@ -207,6 +243,9 @@ def export_layout(root: Path) -> None:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 file.replace(target)
         remove_retired_programs(root / "server/controller")
+        # The user role now connects directly over TLS/TCP. Remove only the
+        # obsolete managed relay, retaining all personal configuration.
+        (root / "user/local_server/local_server.py").unlink(missing_ok=True)
         if not workspace.exists():
             # Publish the example once. Future exports never write into user projects.
             sample = REPO / "examples/workspace"
@@ -227,10 +266,15 @@ def deploy(args: argparse.Namespace) -> int:
     if args.component == "slurm-executor":
         return Executor_DeploySlurm(config / "slurm.toml", args.pool, args.root, args.python)
     with tempfile.TemporaryDirectory(prefix="ci-runner-v3-") as temp:
-        bundle = Path(temp)
+        bundle = Path(temp) / "bundle"
+        runner_configs = []
         command = [sys.executable, str(bundle / "deploy.py")]
         if args.component == "core":
-            prepare_core(bundle, config, args.vendor_dir.expanduser().resolve(), args.map_store_only)
+            if not args.map_store_only:
+                target = args.root.expanduser().resolve() / "gitrunner"
+                runner_configs = _config_prepare_runner(config, target, Path(temp) / "runner-config")
+            prepare_core(bundle, config, args.vendor_dir.expanduser().resolve(), args.map_store_only,
+                         runtime_root=args.root.expanduser().resolve())
             command += ["--root", str(args.root), "--port", str(args.port), "--jobs", str(args.jobs)]
             if args.python:
                 command += ["--python", args.python]
@@ -252,17 +296,15 @@ def deploy(args: argparse.Namespace) -> int:
         completed = subprocess.run(command, check=False)
         if completed.returncode:
             return completed.returncode
-        if args.component == "core" and not args.map_store_only:
-            target = args.root.expanduser().resolve() / "gitrunner"
-            for name in ("runner.conf", "proxy.toml"):
-                copy_local_config(config / name, target / name)
+        for source, destination in runner_configs:
+            copy_local_config(source, destination)
         return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     roles = parser.add_subparsers(dest="component", required=True)
-    layout = roles.add_parser("layout", help="export separate controller, executor, local service and user workspace folders")
+    layout = roles.add_parser("layout", help="export separate controller, executor, compute client and user workspace folders")
     layout.add_argument("--root", type=Path, required=True, help="destination of the server/ and user/ folders")
     core = roles.add_parser("core", help="deploy the controller, Slurm and Runner management")
     executor = roles.add_parser("executor", help="deploy an executor on the current device")
@@ -290,7 +332,7 @@ def main() -> int:
         if os.getuid() == 0:
             raise ValueError("deploy with the ordinary CI user, not root")
         return deploy(args)
-    except (OSError, ValueError, KeyError) as error:
+    except (OSError, ValueError, TypeError, KeyError) as error:
         print(f"Deployment failed: {error}", file=sys.stderr)
         return 1
 

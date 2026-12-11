@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock
 
 from compute.server import ComputeServer
-from permission_test_support import PermissionFixture, compute_policy
+from permission_test_support import TLSFixture, PermissionFixture, compute_policy
 from scheduler import Scheduler, SlurmJob, WorkflowContext
 from slurm_config import Pool_Load
 from slurm_config_test import POOL_FIXTURE
@@ -57,8 +57,10 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
             "admin-token": compute_policy("admin", [], role="admin", compute_enabled=False),
         })
         self.addCleanup(self.permission.close)
+        self.tls = TLSFixture(self.root)
         self.config_path = self.root / "compute_submitter.toml"
-        self.config_path.write_text(f'default_waiting_limit=10\npermission_server_url="{self.permission.url}"\n')
+        self.config_path.write_text(self.tls.server_config() +
+                                    f'default_waiting_limit=10\npermission_server_url="{self.permission.url}"\n')
         self.submitter = ComputeServer(self.scheduler, self.config_path)
 
     def register(self, user="alice", count=1, *, source="compute"):

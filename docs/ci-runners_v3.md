@@ -154,6 +154,23 @@ CLI 的 stdin JSON 外层只包含 `ci_task_list` 和 `ci_workflow_context` 两�
 
 两个入口由同一个 `controller.py` 进程监听。CI 服务端调用 `CISubmitter.submit()`，算例服务端调用 `ComputeSubmitter.submit()`。两者都由 `Scheduler.register_workflow()` 登记，再由 `Scheduler.enqueue_workflow()` 入队。CI 登记后立即入队。算例先收到 `accepted` 和 Task ID，完整源码包通过大小及 SHA-256 校验后才入队并收到 `source_received`。每个 Workflow 的源码快照就绪后，核心逐 Task 调用 `sbatch --external --parsable`。Slurm 原生队列和 Backfill 决定执行顺序与资源分配。两条入口共用 Slurm 轮询、节点独占状态和 Executor 控制连接；CI 的本机访问权限不能替代普通算例的 Token 认证。
 
+### 用户端 Token 读取需求（待实现）
+
+普通算例客户端应统一使用个人 `~/.netrc` 保存权限服务发放的用户 Token，而不是要求用户另外配置独立的 Token 文件。示例（不包含实际凭据）：
+
+```netrc
+machine 127.0.0.1
+login user1
+password <权限服务发放的Token>
+```
+
+- `machine` 与客户端配置的控制器地址匹配，`login` 为用户名，`password` 为个人 Token；实际 `.netrc` 保存在用户本地，文件权限为 `0600`。
+- 每次提交、查询、取消、接回终端或其他需要认证的算例客户端操作时，重新读取 `.netrc` 中对应的 Token，并随请求发送至控制器。
+- 控制器仍通过本地权限服务接口校验 Token。权限服务比较 Token 的 SHA-256 摘要与权限表，返回实际用户身份和资源权限；不能以客户端填写的用户名替代权限服务认证。
+- 当前版本的 Token 传输及权限服务校验已实现，但客户端仍从 `COMPUTE_SUBMITTER_TOKEN_FILE` 指定的独立文件读取凭据，尚未实现 `.netrc` 读取。此次记录不改变现有 CI 提交、权限服务、NFS 和任务协议。
+
+TLS 是独立的跨设备通信安全机制，不属于用户 Token 权限认证。当前实现使用单向 TLS：控制器持有服务端证书及私钥，客户端信任公开 CA 证书，用户无需个人证书。是否调整 TLS 及证书配置方式另行确认。
+
 ### 提交一个算例
 
 控制机从 `compute_submitter.toml.example` 创建 `runner/submitter/compute_submitter.toml`。`controller.py` 自动读取与 `submitter.toml` 同目录的算例配置，也可用 `--compute-config <文件>` 指定。填写固定本机 IP `listen_host`、`listen_port`（默认 8766）、TLS 证书和私钥绝对路径 `tls_cert_file`、`tls_key_file`；私钥不分发给客户端。用户从交付目录的 `user/local_server/compute_submitter.toml.example` 创建个人配置，填写 `controller_host`、`controller_port`、`tls_ca_file`（相对配置目录或绝对路径），用 `COMPUTE_SUBMITTER_CONFIG` 指定该文件。客户端验证控制器证书和固定地址，不支持明文 TCP。迁移旧版本时必须手动移除算例侧旧 Socket 路径设置。CI 仍监听权限为 `0600` 的本机 Unix Socket。

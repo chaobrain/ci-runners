@@ -190,10 +190,11 @@ def _constraint_matches(value, features):
 def _healthy_node(state):
     base, *flags = state.split("+")
     # Allocated/reserved resources may queue compliant requests. EXTERNAL
-    # indicates an external-job allocation; DEGRADED marks individually
+    # indicates an external-job allocation; DYNAMIC_NORM marks a normal
+    # dynamically registered node. DEGRADED marks individually
     # drained TRES, which Slurm excludes without draining the entire node.
     return base in {"IDLE", "MIXED", "ALLOCATED", "COMPLETING"} and set(flags) <= {
-        "EXTERNAL", "COMPLETING", "PLANNED", "RESERVED", "DEGRADED",
+        "EXTERNAL", "COMPLETING", "PLANNED", "RESERVED", "DEGRADED", "DYNAMIC_NORM",
     }
 
 

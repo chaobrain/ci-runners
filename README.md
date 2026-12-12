@@ -49,6 +49,8 @@ raise SystemExit(0 if result.get("success") is True else 1)
 
 配置可通过 `config=` 或 `COMPUTE_SUBMITTER_CONFIG` 指定，默认读取 `~/.config/compute/compute_submitter.toml`。个人 Token 由客户端从 `~/.netrc` 读取。完整的可运行示例见 [submit_sdk.py](examples/workspace/submit_sdk.py)。
 
+查看队列和取消任务的操作见 [客户端使用指南](docs/compute-client-usage.md)。
+
 ## 一键部署
 
 复制 `templates/` 中的相应示例到本地 `config/`，填写设备参数；提交器还需在 `vendor/` 准备指定版本的 Slurm 和官方 Runner 分发物。从仓库根目录执行：

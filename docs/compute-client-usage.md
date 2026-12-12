@@ -1,0 +1,113 @@
+# ComputeResource 客户端使用指南
+
+## 配置客户端
+
+CLI 使用交付目录 `user/local_server/compute_submitter.py`，开发仓库中的入口为 `ci_runner_v3/compute_client/compute_client.py`。Python SDK 可以在仓库根目录安装。
+
+```bash
+python3 -m pip install .
+```
+
+从 `compute_submitter.toml.example` 创建个人配置。控制器地址须与 TLS 证书中的地址一致。`tls_ca_file` 可以是绝对路径，也可以相对于配置文件所在目录。
+
+```toml
+controller_host = "CONTROLLER_HOST"
+controller_port = 8766
+tls_ca_file = "controller-ca.pem"
+```
+
+在 `~/.netrc` 中为同一个 `controller_host` 增加 `machine` 条目，`login` 填用户标识，`password` 填个人 Token。保留已有条目，并执行 `chmod 600 ~/.netrc`。
+
+SDK 可通过 `config=` 指定配置，也可使用 `COMPUTE_SUBMITTER_CONFIG`，默认读取 `~/.config/compute/compute_submitter.toml`。CLI 可在子命令之前传入 `--config`，也可使用同一个环境变量。交付版 CLI 默认读取同目录的 `compute_submitter.toml`，源码版通常读取仓库 `config/local_server.toml`。
+
+下面的 CLI 命令使用这两个变量，按本机安装位置修改即可。
+
+```bash
+compute_client=/path/to/user/local_server/compute_submitter.py
+compute_config="$HOME/.config/compute/compute_submitter.toml"
+```
+
+## 提交前查看自己的队列
+
+**建议在提交新任务前先查看自己的队列**，确认是否已有相同算例在等待或运行。
+
+```bash
+python3 "$compute_client" --config "$compute_config" query-workflow
+```
+
+工作区提供 `query_queue.py` 时，可用 `python3 query_queue.py` 查看本人处于 `WAITING` 或 `QUEUED` 的任务。从列表中复制 `workflow_id` 和 `task_id` 即可操作指定任务。
+
+队列列表用分割线区分任务。通过同一用户环境的工作区 `submit.py` 发起的提交会显示完整入口路径和调用时间。记录保存在本机的 `$XDG_STATE_HOME/ComputeResource/submissions`，缺省使用 `~/.local/state/ComputeResource/submissions`。缺少本机记录时，入口显示 `未记录`，并显示能从 Workflow ID 取得的控制器受理时间。
+
+| CLI 命令 | 用途 |
+| --- | --- |
+| `query-workflow [workflow_id]` | 查询本人的活动工作流，也可指定一个工作流 |
+| `query <workflow_id> <task_id>` | 查询一个任务的状态、等待原因和队列位置 |
+| `query-queue <workflow_id>` | 查看指定工作流中各任务的队列位置，其中 `pending_count` 是整个算力池的 Slurm 排队数 |
+| `user-status` | 查看本人等待数量、任务和资源额度 |
+| `history [workflow_id]` | 查询本人的已结束工作流 |
+
+## 提交任务
+
+CLI 和 SDK 使用相同的计划结构。`source.root` 是本地待打包目录，命令在计算节点解包后的目录中运行。`environment.python_path` 填计算节点上的解释器绝对路径。省略 `source.include` 时会打包整个目录，填写后只打包列出的相对路径。
+
+以下 `plan.json` 假定 `/path/to/job` 目录内有 `run.py`。
+
+```json
+{
+  "workflow_context": {
+    "source": {"root": "/path/to/job"},
+    "environment": {"python_path": "/path/to/compute-env/bin/python"}
+  },
+  "task_list": [{
+    "command": ["python", "-u", "run.py"],
+    "resources": {"cpus": 1, "gpus": 0, "memory": "1G", "minutes": 5}
+  }]
+}
+```
+
+### CLI
+
+`submit` 从标准输入读取计划，提交事件逐行输出为 JSON。
+
+```bash
+python3 "$compute_client" --config "$compute_config" submit < plan.json
+```
+
+### Python API
+
+`Compute_Submit` 提交并等待终态。`on_event` 接收结构化事件，可用 `Compute_Display()` 在终端分区显示运行状态和程序日志。
+
+```python
+import json
+from pathlib import Path
+
+import ComputeResource as CS
+
+plan = json.loads(Path("plan.json").read_text(encoding="utf-8"))
+result = CS.Compute_Submit(plan, on_event=CS.Compute_Display())
+raise SystemExit(0 if result.get("success") is True else 1)
+```
+
+程序自行写入计算节点可见的 NFS 数据目录。SDK 的 `result_dir=` 或计划的 `workflow_context.result_dir` 用来指定控制器报告归集目录，父目录须获准并已存在，目标目录须尚不存在。SDK 默认回执隐藏内部归集路径。
+
+## Ctrl+C 后如何终止一个任务
+
+**收到 `source_received` 后，Ctrl+C 只结束当前客户端等待，已提交的任务会继续排队或运行。** SDK 的终端提示是 `[上传] 源码包已收到`。如果中断时源码仍未上传完毕，先查询任务状态。
+
+要真正终止一个任务，通过 CLI 发送取消请求。先从队列复制两个 ID，再执行取消和状态查询。
+
+```bash
+python3 "$compute_client" --config "$compute_config" query-workflow
+
+workflow_id='替换为工作流 ID'
+task_id='替换为任务 ID'
+python3 "$compute_client" --config "$compute_config" cancel "$workflow_id" "$task_id"
+python3 "$compute_client" --config "$compute_config" query "$workflow_id" "$task_id"
+```
+
+`cancel` 只作用于指定任务。`CANCELLING` 表示控制器仍在处理，可继续查询，`CANCELLED` 表示取消已完成。工作区提供 `cancel_task.py` 时，也可用 `python3 cancel_task.py "$workflow_id" "$task_id"` 取消一个排队任务。
+
+如果希望继续查看输出，在新终端运行 `python3 "$compute_client" --config "$compute_config" attach "$workflow_id"`，客户端会接收连接后新增的日志。
+
+完整命令和字段见 [Compute 协议说明](../ci_runner_v3/protocol/README.md)。

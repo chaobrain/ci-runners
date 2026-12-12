@@ -1,4 +1,4 @@
-# ci-runners V3
+# ComputeResource
 
 V3 使用 External Slurm 分配私有集群资源，由普通用户运行的提交器协调各设备执行器。另可配置独立的机构原生 Slurm 算力池，由机构执行器调用 `sbatch`。提交器统一管理 Workflow、权限、日志及报告。
 
@@ -23,9 +23,29 @@ deployment/       # 唯一部署入口及安装实现
 templates/        # 通用配置模板
 examples/workspace/ # 用户工作区模板，包含矩阵算例、输入和测试
 docs/             # V3 架构文档
+src/ComputeResource/ # 用户端 Python SDK
 config/           # 本地实际配置（Git 忽略）
 vendor/           # 上游固定版本分发材料（Git 忽略）
 ```
+
+## 用户端 Python SDK
+
+在用户环境中安装本仓库的 Python 包。
+
+```bash
+python3 -m pip install .
+```
+
+用户的提交脚本按原有的 `workflow_context` 和 `task_list` 格式构造 Python 字典。`Compute_Submit` 打包源码并同步提交。它通过 `on_event` 回调传入结构化事件，返回终止回执。`Compute_Display` 将回执、进度、控制台和结果路径显示在终端。
+
+```python
+import ComputeResource as CS
+
+result = CS.Compute_Submit(plan, on_event=CS.Compute_Display())
+raise SystemExit(0 if result.get("success") is True else 1)
+```
+
+配置可通过 `config=` 或 `COMPUTE_SUBMITTER_CONFIG` 指定，默认读取 `~/.config/compute/compute_submitter.toml`。个人 Token 由客户端从 `~/.netrc` 读取。完整的可运行示例见 [submit_sdk.py](examples/workspace/submit_sdk.py)。
 
 ## 一键部署
 

@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ComputeResource"
+version = "4.0.0"
+description = "Client for submitting and monitoring ComputeResource workflows"
+readme = "README.md"
+requires-python = ">=3.13"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ComputeResource"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"ci_runner_v3/compute_client/compute_client.py" = "ComputeResource/_client.py"
+"ci_runner_v3/protocol/submission_protocol.py" = "ComputeResource/_protocol.py"
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "README.md",
+    "src/ComputeResource",
+    "ci_runner_v3/compute_client/compute_client.py",
+    "ci_runner_v3/protocol/submission_protocol.py",
+]

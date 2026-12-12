@@ -303,6 +303,7 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual((local / "compute_submitter.py").read_bytes(),
                          (REPO / "ci_runner_v3/compute_client/compute_client.py").read_bytes())
         self.assertTrue((workspace / "cluster_job/data/matrix_input.json").is_file())
+        self.assertTrue((workspace / "submit_sdk.py").is_file())
         (workspace / "submit.py").write_text("# customized\n")
         (workspace / "cluster_job/run.py").unlink()
         (local / "compute_submitter.toml").write_text('socket_path = "/example/user.sock"\n')

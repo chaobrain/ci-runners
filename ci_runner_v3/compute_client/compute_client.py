@@ -1,20 +1,22 @@
 """Submit, query, cancel or attach to a compute workflow over TLS TCP."""
 import argparse
 import base64
+from collections.abc import Callable
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import tarfile
 import tempfile
 
-# Role exports place the shared protocol beside this script.
-if not Path(__file__).with_name("submission_protocol.py").is_file():
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "protocol"))
-from submission_protocol import (
-    CHUNK_SIZE, JSON_LINE_LIMIT, Compute_Connect, Local_config_path, Local_config_read, Token_read, encode_message,
-    relative_path, validate_control_request, validate_submit_context, validate_submit_request, validate_submit_tasks,
-)
+if __package__ == "ComputeResource":
+    from . import _protocol
+else:
+    # Role exports place the shared protocol beside the CLI.
+    if not Path(__file__).with_name("submission_protocol.py").is_file():
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "protocol"))
+    import submission_protocol as _protocol
 
 
 def pack_source(source: dict, stream) -> dict:
@@ -26,7 +28,7 @@ def pack_source(source: dict, stream) -> dict:
     included = source.get("include", ["."])
     if not isinstance(included, list) or not included:
         raise ValueError("source.include must be a nonempty list")
-    selected = {relative_path(name) for name in included}
+    selected = {_protocol.relative_path(name) for name in included}
     with tarfile.open(fileobj=stream, mode="w|", dereference=False) as archive:
         for relative in sorted(selected):
             if any(parent in selected for parent in relative.parents):
@@ -47,8 +49,8 @@ def pack_source(source: dict, stream) -> dict:
 
 
 def _client_settings(config):
-    settings = Local_config_read(config)
-    return Token_read(settings.controller_host), settings
+    settings = _protocol.Local_config_read(config)
+    return _protocol.Token_read(settings.controller_host), settings
 
 
 def control(config, action, workflow_id=None, task_id=None, **fields):
@@ -60,9 +62,9 @@ def control(config, action, workflow_id=None, task_id=None, **fields):
         request["workflow_id"] = workflow_id
     if task_id is not None:
         request["task_id"] = task_id
-    validate_control_request(request)
-    with Compute_Connect(settings) as connection:
-        connection.sendall(encode_message(request))
+    _protocol.validate_control_request(request)
+    with _protocol.Compute_Connect(settings) as connection:
+        connection.sendall(_protocol.encode_message(request))
         with connection.makefile("rb") as responses:
             for line in responses:
                 message = json.loads(line)
@@ -82,7 +84,7 @@ def control(config, action, workflow_id=None, task_id=None, **fields):
     raise RuntimeError("compute connection closed before the result")
 
 
-def submit(config: Path, plan: dict) -> int:
+def _compute_submit(config: Path, plan: dict, emit) -> dict:
     if not isinstance(plan, dict) or set(plan) != {"workflow_context", "task_list"}:
         raise ValueError("expected workflow_context and task_list")
     context = plan["workflow_context"]
@@ -94,36 +96,60 @@ def submit(config: Path, plan: dict) -> int:
         context["package"] = pack_source(context.pop("source"), stream)
         request = {"type": "submit_compute", "token": token, "workflow_context": context, "task_list": plan["task_list"]}
         try:
-            validate_submit_request(request)
-            validate_submit_context(context)
-            validate_submit_tasks(request["task_list"])
+            _protocol.validate_submit_request(request)
+            _protocol.validate_submit_context(context)
+            _protocol.validate_submit_tasks(request["task_list"])
         except (KeyError, ValueError) as exc:
-            print(json.dumps({"accepted": False, "error": str(exc)}, ensure_ascii=False), flush=True)
-            return 1
-        with Compute_Connect(settings) as connection:
-            connection.sendall(encode_message(request))
+            rejected = {"accepted": False, "error": str(exc)}
+            emit(rejected)
+            return rejected
+        with _protocol.Compute_Connect(settings) as connection:
+            connection.sendall(_protocol.encode_message(request))
             with connection.makefile("rb") as responses:
-                first = responses.readline(JSON_LINE_LIMIT + 1)
+                first = responses.readline(_protocol.JSON_LINE_LIMIT + 1)
                 accepted = json.loads(first)
-                print(json.dumps(accepted, ensure_ascii=False), flush=True)
+                emit(accepted)
                 if accepted.get("accepted") is not True:
-                    return 1
-                while chunk := stream.read(CHUNK_SIZE):
+                    return accepted
+                while chunk := stream.read(_protocol.CHUNK_SIZE):
                     connection.sendall(chunk)
                 for line in responses:
                     message = json.loads(line)
-                    sys.stdout.buffer.write(line)
-                    sys.stdout.buffer.flush()
-                    if message.get("type") == "error":
-                        return 1
-                    if message.get("type") == "result":
-                        return 0 if message["success"] is True else 1
+                    emit(message, line)
+                    if message.get("type") in {"error", "result"}:
+                        return message
     raise RuntimeError("compute connection closed before the result")
+
+
+def Compute_Submit(
+    plan: dict, *, config: str | Path | None = None, on_event: Callable[[dict], None] | None = None,
+) -> dict:
+    """Submit a plan and return its terminal response, optionally reporting each event."""
+    if config is None:
+        config = os.environ.get("COMPUTE_SUBMITTER_CONFIG", Path.home() / ".config/compute/compute_submitter.toml")
+
+    def _compute_event(event, _line=None):
+        if on_event is not None:
+            on_event(dict(event))
+
+    return _compute_submit(Path(config).expanduser(), plan, _compute_event)
+
+
+def submit(config: Path, plan: dict) -> int:
+    def _compute_jsonl(event, line=None):
+        if line is None:
+            print(json.dumps(event, ensure_ascii=False), flush=True)
+        else:
+            sys.stdout.buffer.write(line)
+            sys.stdout.buffer.flush()
+
+    result = _compute_submit(config, plan, _compute_jsonl)
+    return 0 if result.get("type") == "result" and result.get("success") is True else 1
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=Local_config_path(__file__))
+    parser.add_argument("--config", type=Path, default=_protocol.Local_config_path(__file__))
     commands = parser.add_subparsers(dest="command", required=True)
     command = commands.add_parser("submit")
     command.add_argument("--output-format", choices=("jsonl",), default="jsonl")

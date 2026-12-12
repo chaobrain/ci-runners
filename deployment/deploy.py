@@ -250,7 +250,7 @@ def export_layout(root: Path) -> None:
             # Publish the example once. Future exports never write into user projects.
             sample = REPO / "examples/workspace"
             seed = staging / "workspace"
-            copy_files(sample, seed, ("README.md", "submit.py"))
+            copy_files(sample, seed, ("README.md", "submit.py", "submit_sdk.py"))
             copy_files(sample / "cluster_job", seed / "cluster_job", ("run.py",))
             copy_files(sample / "cluster_job/data", seed / "cluster_job/data", ("matrix_input.json",))
             copy_files(sample / "tests", seed / "tests", ("test_demo.py",))

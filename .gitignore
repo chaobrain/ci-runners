@@ -3,6 +3,7 @@ __pycache__/
 .ruff_cache/
 .pytest_cache/
 .venv/
+/dist/
 
 # Locally supplied upstream distributions; used when building deploy bundles.
 /vendor/

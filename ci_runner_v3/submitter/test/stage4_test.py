@@ -68,7 +68,7 @@ class TaskControlTest(LocalComputeCase):
         cli = COMPUTE_CLIENT_DIR / "compute_client.py"
         proc = await asyncio.create_subprocess_exec(
             sys.executable, str(cli), "--config", str(self.client_config), *args,
-            env={**os.environ, "COMPUTE_SUBMITTER_TOKEN_FILE": str(self.credential)},
+            env={**os.environ, "HOME": str(self.root)},
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         self.clients.append(proc)

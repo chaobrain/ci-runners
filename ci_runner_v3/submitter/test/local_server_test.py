@@ -136,8 +136,7 @@ class TCPClientTest(LocalComputeCase):
         self.client_config.write_text(self.tls.client_config())
 
     async def process(self, script, *args):
-        env = {**os.environ, "COMPUTE_SUBMITTER_CONFIG": str(self.client_config),
-               "COMPUTE_SUBMITTER_TOKEN_FILE": str(self.credential)}
+        env = {**os.environ, "HOME": str(self.root), "COMPUTE_SUBMITTER_CONFIG": str(self.client_config)}
         env.pop("COMPUTE_SUBMITTER_PATH", None)
         client = await asyncio.create_subprocess_exec(
             sys.executable, "-E", str(script), *args, cwd=self.root, env=env,
@@ -182,7 +181,7 @@ class TCPClientTest(LocalComputeCase):
         self.assertTrue(all("finished_at" not in task for task in history["task_list"]))
         denied = json.loads(await self.cli("status", expected=1))
         self.assertFalse(denied["success"])
-        self.credential.write_text(self.tokens["admin"] + "\n")
+        self.netrc_write("admin")
         self.assertTrue(json.loads(await self.cli("status"))["success"])
         user_info = json.loads(await self.cli("query-user-info", "alice", "--limit", "1"))
         self.assertEqual((user_info["requester"], user_info["user"]), ("admin", "alice"))
@@ -283,6 +282,24 @@ class TCPClientTest(LocalComputeCase):
         _, error = await asyncio.wait_for(client.communicate(), 5)
         self.assertEqual(client.returncode, 1)
         self.assertTrue(error)
+
+    async def test_cli_rejects_unusable_compute_netrc_before_authentication(self):
+        cases = (
+            ("default login alice password token-fixture\n", 0o600, b"no Compute machine entry"),
+            ("machine 127.0.0.1 login alice\n", 0o600, b"requires login and password"),
+            ("machine 127.0.0.1 login alice password token-fixture\n", 0o644, b"private file"),
+            ("token-fixture\n", 0o600, b"invalid ~/.netrc"),
+        )
+        for contents, mode, message in cases:
+            with self.subTest(message=message):
+                self.netrc.write_text(contents)
+                self.netrc.chmod(mode)
+                client = await self.process(self.local / "compute_submitter.py", "query-workflow")
+                output, error = await asyncio.wait_for(client.communicate(), 5)
+                self.assertEqual((client.returncode, output), (1, b""))
+                self.assertIn(message, error)
+                self.assertNotIn(b"token-fixture", error)
+        self.assertEqual(self.permission.requests, [])
 
 
 if __name__ == "__main__":

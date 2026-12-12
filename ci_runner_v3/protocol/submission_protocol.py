@@ -3,11 +3,13 @@ import asyncio
 from dataclasses import dataclass
 import ipaddress
 import json
+from netrc import NetrcParseError, netrc
 import os
 from pathlib import Path
 import re
 import socket
 import ssl
+import stat
 import tomllib
 
 JSON_LINE_LIMIT = 64 * 1024 * 1024
@@ -63,13 +65,28 @@ def path_component(value: str) -> str:
     return value
 
 
-def read_token():
-    token_file = os.environ.get("COMPUTE_SUBMITTER_TOKEN_FILE")
-    if not token_file:
-        raise ValueError("set COMPUTE_SUBMITTER_TOKEN_FILE to the personal credential file")
-    token = Path(token_file).read_text(encoding="utf-8").strip()
-    if not token:
-        raise ValueError("empty compute credential")
+def Token_read(controller_host: str) -> str:
+    """Read the personal Compute credential for the configured controller."""
+    try:
+        info = (Path.home() / ".netrc").stat()
+    except FileNotFoundError:
+        raise ValueError("create ~/.netrc with a Compute machine entry") from None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("~/.netrc must be a regular file")
+    if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+        raise ValueError("~/.netrc must be a user-owned private file (chmod 600 ~/.netrc)")
+
+    try:
+        hosts = netrc().hosts
+    except (NetrcParseError, UnicodeError):
+        # Parser exceptions can include text from the credential file.
+        raise ValueError("invalid ~/.netrc") from None
+    entry = hosts.get(controller_host) if controller_host != "default" else None
+    if entry is None:
+        raise ValueError(f"no Compute machine entry for {controller_host} in ~/.netrc")
+    login, _, token = entry
+    if not login.strip() or not token.strip():
+        raise ValueError("the Compute machine entry in ~/.netrc requires login and password")
     return token
 
 
@@ -187,8 +204,8 @@ class Local_Config:
     tls_context: ssl.SSLContext
 
 
-def Local_config_read(config_path: Path) -> Local_Config:
-    """Read the fixed compute TCP address and its trusted TLS CA."""
+def Local_config_settings(config_path: Path) -> dict:
+    """Read the personal configuration and validate its controller host."""
     try:
         with config_path.open("rb") as stream:
             settings = tomllib.load(stream)
@@ -211,7 +228,12 @@ def Local_config_read(config_path: Path) -> Local_Config:
     else:
         if address.is_unspecified:
             raise ValueError("controller_host must be a concrete network address")
+    return settings
 
+
+def Local_config_read(config_path: Path) -> Local_Config:
+    """Read the fixed compute TCP address and its trusted TLS CA."""
+    settings = Local_config_settings(config_path)
     port = settings.get("controller_port", 8766)
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("controller_port must be an integer from 1 through 65535")
@@ -227,7 +249,7 @@ def Local_config_read(config_path: Path) -> Local_Config:
         raise ValueError("invalid tls_ca_file") from error
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.hostname_checks_common_name = False
-    return Local_Config(host, port, context)
+    return Local_Config(settings["controller_host"], port, context)
 
 
 def Compute_Connect(config: Local_Config) -> ssl.SSLSocket:

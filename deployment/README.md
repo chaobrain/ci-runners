@@ -15,7 +15,7 @@
 - `config/nodes/<node>.toml`：该执行器的本地拓扑、Python 路径及部署根目录。使用 `templates/executor.toml.example` 作为起点。
 - `config/runner.conf`、`config/proxy.toml`：可选控制 Runner 和代理设置，模板位于 `templates/`。已有运行配置不覆盖。
 - `config/permissions.json`：开发环境独立权限服务的用户授权表，权限服务从此处读取，不随控制器或执行器打包。模板见相邻 `permission_server/permissions.json.example`，也可通过权限服务的 `--permissions` 指定其他实际文件。
-- `config/local_server.toml`：从源码运行用户 CLI 时使用的个人配置，填写 `controller_host`、`controller_port` 和可信证书文件 `tls_ca_file`。可以通过 `COMPUTE_SUBMITTER_CONFIG` 或 `--config` 指定其他配置，独立交付仍使用各用户的个人配置。个人 Token 单独通过 `COMPUTE_SUBMITTER_TOKEN_FILE` 指定，不写入 TOML。不需要本地转发进程。
+- `config/local_server.toml`：从源码运行用户 CLI 时使用的个人配置，填写 `controller_host`、`controller_port` 和可信证书文件 `tls_ca_file`。可以通过 `COMPUTE_SUBMITTER_CONFIG` 或 `--config` 指定其他配置，独立交付仍使用各用户的个人配置。个人 Token 从 `~/.netrc` 中与 `controller_host` 匹配的条目读取。不需要本地转发进程。
 - 控制器需要 `vendor/slurm-26.11.0.tar.bz2` 和干净的 `vendor/runner-template-2.338.2/`。Slurm 编译脚本使用 `SLURM/SHA256SUMS` 校验归档。
 
 `config/` 与 `vendor/` 均不纳入 Git。部署时如果实际文件位于其他目录，用 `--config-dir`、`--vendor-dir` 指定。权限服务和用户端独立读取其配置，不由安装器复制。

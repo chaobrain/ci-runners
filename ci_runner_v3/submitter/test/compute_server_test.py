@@ -124,8 +124,9 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
         )
         self.client_config = self.root / "client.toml"
         self.client_config.write_text(self.tls.client_config())
-        self.credential = self.root / "credential"
-        self.credential.write_text(self.tokens["alice"] + "\n")
+        self.netrc = self.root / ".netrc"
+        self.netrc_write("alice")
+        self.netrc.chmod(0o600)
         self.settings = replace(config(self.root / "core"), poll_interval=.015,
                                 executor_names=frozenset(self.node_names),
                                 executors={n: {"ssh_target": "fixture", "executor_root": "/unused"} for n in self.node_names})
@@ -225,13 +226,19 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
                     return event
         self.fail("connection closed before result")
 
+    def netrc_write(self, user):
+        self.netrc.write_text(
+            "machine packages.example.invalid login packages password package-fixture\n"
+            f"machine 127.0.0.1 login {user} password {self.tokens[user]}\n"
+        )
+
     async def start_cli(self, plan, program=None):
         cli = COMPUTE_CLIENT_DIR / "compute_client.py"
         argv = ([sys.executable, str(cli),
                  "--config", str(self.client_config), "submit", "--output-format", "jsonl"] if program is None else program)
         proc = await asyncio.create_subprocess_exec(
             *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            cwd=self.project, env={**os.environ, "COMPUTE_SUBMITTER_TOKEN_FILE": str(self.credential),
+            cwd=self.project, env={**os.environ, "HOME": str(self.root),
                                    "COMPUTE_SUBMITTER_CONFIG": str(self.client_config),
                                    "COMPUTE_SUBMITTER_PATH": str(cli)},
         )

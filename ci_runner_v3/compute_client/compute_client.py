@@ -12,8 +12,8 @@ import tempfile
 if not Path(__file__).with_name("submission_protocol.py").is_file():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "protocol"))
 from submission_protocol import (
-    CHUNK_SIZE, JSON_LINE_LIMIT, Compute_Connect, Local_config_path, Local_config_read, encode_message, read_token, relative_path,
-    validate_control_request, validate_submit_context, validate_submit_request, validate_submit_tasks,
+    CHUNK_SIZE, JSON_LINE_LIMIT, Compute_Connect, Local_config_path, Local_config_read, Token_read, encode_message,
+    relative_path, validate_control_request, validate_submit_context, validate_submit_request, validate_submit_tasks,
 )
 
 
@@ -46,13 +46,13 @@ def pack_source(source: dict, stream) -> dict:
     return {"size": size, "sha256": digest}
 
 
-def client_settings(config):
+def _client_settings(config):
     settings = Local_config_read(config)
-    return read_token(), settings
+    return Token_read(settings.controller_host), settings
 
 
 def control(config, action, workflow_id=None, task_id=None, **fields):
-    token, settings = client_settings(config)
+    token, settings = _client_settings(config)
     if {"type", "token"} & fields.keys():
         raise ValueError("invalid compute control fields")
     request = {"type": action, "token": token, **fields}
@@ -89,7 +89,7 @@ def submit(config: Path, plan: dict) -> int:
     if not isinstance(context, dict) or set(context) - {"source", "environment", "result_dir", "pool"}:
         raise ValueError("invalid local compute workflow_context")
     context = dict(context)
-    token, settings = client_settings(config)
+    token, settings = _client_settings(config)
     with tempfile.TemporaryFile() as stream:
         context["package"] = pack_source(context.pop("source"), stream)
         request = {"type": "submit_compute", "token": token, "workflow_context": context, "task_list": plan["task_list"]}

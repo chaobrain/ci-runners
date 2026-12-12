@@ -436,8 +436,9 @@ class DeploymentTest(unittest.TestCase):
         token = secrets.token_hex(32)
         permissions = PermissionFixture({token: compute_policy("example", ["node-a"], task_limit=1)})
         self.addCleanup(permissions.close)
-        credential = self.root / "credential"
-        credential.write_text(token + "\n")
+        netrc_file = self.root / ".netrc"
+        netrc_file.write_text(f"machine 127.0.0.1 login example password {token}\n")
+        netrc_file.chmod(0o600)
         tls = TLSFixture(self.root)
         client_config = self.root / "client.toml"
         client_config.write_text(tls.client_config())
@@ -495,7 +496,7 @@ class DeploymentTest(unittest.TestCase):
                                       (runner / "ci_client.py", ci_plan)):
                     env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPUTE_SUBMITTER_", "GITHUB_"))}
                     if program.name == "compute_client.py":
-                        env["COMPUTE_SUBMITTER_TOKEN_FILE"] = str(credential)
+                        env["HOME"] = str(self.root)
                         env["COMPUTE_SUBMITTER_CONFIG"] = str(client_config)
                     result = subprocess.run([sys.executable, "-E", str(program), "submit"], input=json.dumps(plan),
                                             cwd=project, env=env, text=True, capture_output=True, timeout=8)

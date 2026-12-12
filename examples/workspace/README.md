@@ -15,7 +15,7 @@ python3 submit.py --python-path /usr/bin/python3 --print-json
 python3 -B -m unittest discover -s tests -v
 ```
 
-提交前，在当前终端设置 `COMPUTE_SUBMITTER_CONFIG` 和 `COMPUTE_SUBMITTER_TOKEN_FILE`，并按用户侧说明配置固定控制器地址及可信 TLS 证书，CLI 直接连接控制器，不需要启动本地服务。共享 NFS 数据和业务结果可通过计算节点可见的路径直接读写。配置、令牌和大数据可保存在上传目录以外。提交者负责 `cluster_job/` 中的全部内容，包括隐藏文件。[用户客户端配置](../local_server/README.md)
+提交前，设置 `COMPUTE_SUBMITTER_CONFIG`，按用户侧说明配置固定控制器地址、可信 TLS 证书及个人 `~/.netrc`。CLI 直接连接控制器，不需要启动本地服务。共享 NFS 数据和业务结果可通过计算节点可见的路径直接读写。配置、令牌和大数据可保存在上传目录以外。提交者负责 `cluster_job/` 中的全部内容，包括隐藏文件。[用户客户端配置](../local_server/README.md)
 
 ```bash
 python3 submit.py --python-path /usr/bin/python3

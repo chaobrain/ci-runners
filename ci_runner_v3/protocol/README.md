@@ -50,7 +50,7 @@
 
 ### 1.3 认证及失败消息
 
-Compute CLI 从环境变量 `COMPUTE_SUBMITTER_TOKEN_FILE` 指定的个人凭据文件读取 Token，在请求中传递。控制端从独立权限服务确认用户、角色和计算权限，不接受客户端自行声明角色来获得授权。个人查询只针对已认证用户；全局管理操作要求管理员授权。是否允许提交新任务还取决于计算权限及配额，查询权限与提交准入并不等同。
+Compute CLI 从个人 `~/.netrc` 中与 `controller_host` 匹配的条目读取 Token，在请求中传递。控制端从独立权限服务确认用户、角色和计算权限，不接受客户端自行声明角色来获得授权。个人查询只针对已认证用户；全局管理操作要求管理员授权。是否允许提交新任务还取决于计算权限及配额，查询权限与提交准入并不等同。
 
 普通 Compute 请求在格式、身份认证、权限、查找对象或执行前检查失败时，通常返回：
 
@@ -74,7 +74,7 @@ Compute CLI 从环境变量 `COMPUTE_SUBMITTER_TOKEN_FILE` 指定的个人凭据
 
 源码目录中入口为 [compute_client.py](../compute_client/compute_client.py)，用户交付目录中的入口名为 `compute_submitter.py`；CI 入口为 [ci_client.py](../ci_client/ci_client.py)。Compute 客户端默认从 `COMPUTE_SUBMITTER_CONFIG`（或脚本同目录的 `compute_submitter.toml`；源码目录也支持 `config/local_server.toml`）读取配置，也可通过全局 `--config` 指定。配置应指向控制器固定 TCP 地址、端口及可信 CA 证书。
 
-例如，在本目录下运行已有配置的只读查询（先把 `CONFIG` 设置为配置文件路径，并按部署约定设置好 `COMPUTE_SUBMITTER_TOKEN_FILE`）：
+在本目录下运行只读查询前，先把 `CONFIG` 设置为用户端配置文件路径，并按部署约定配置 `~/.netrc`。
 
 ```bash
 python3 ../compute_client/compute_client.py --config "$CONFIG" user-status

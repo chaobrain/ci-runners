@@ -8,20 +8,29 @@
 mkdir -p "$HOME/.config/compute"
 cp compute_submitter.toml.example "$HOME/.config/compute/compute_submitter.toml"
 export COMPUTE_SUBMITTER_CONFIG="$HOME/.config/compute/compute_submitter.toml"
-export COMPUTE_SUBMITTER_TOKEN_FILE="$HOME/.config/compute/token"
 ```
 
 若直接从开发仓库的 `ci_runner_v3/compute_client/` 运行，则默认读取仓库根目录的 `config/local_server.toml`（模板为 `templates/local_server.toml.example`），也可以显式指定上述个人配置。开发配置与独立交付中的个人配置相互独立，均不自动读取 `.example`。
 
 在控制器安装目录中直接调用 `runner/submitter/compute_client.py`（包括被测仓库通过该程序查询算例池）时，须设置 `COMPUTE_SUBMITTER_CONFIG` 或传入 `--config`，指向独立的用户端 TLS 配置。同目录的 `compute_submitter.toml` 是服务端监听配置，不能用作客户端配置。CI 客户端的本机 Unix Socket 和配置保持不变。
 
-将管理员发放的个人令牌放入上述 token 文件并设为 `0600`。管理员还需提供可信的公开 CA 证书（或用于信任的自签名服务器证书）。将证书放入个人配置目录并填写如下字段（示例地址必须替换为实际分配的固定地址，且与服务器证书身份匹配）：
+管理员需提供可信的公开 CA 证书（或用于信任的自签名服务器证书）。将证书放入个人配置目录并填写以下字段。示例地址须替换为实际分配的固定地址，并与服务器证书身份匹配。
 
 ```toml
 controller_host = "192.0.2.10"
 controller_port = 8766
 tls_ca_file = "controller-ca.pem"
 ```
+
+在个人 `~/.netrc` 中添加 Compute 条目，保留已有的 PyPI 条目，并执行 `chmod 600 ~/.netrc`。
+
+```netrc
+machine 192.0.2.10
+  login user1
+  password COMPUTE_TOKEN
+```
+
+`machine` 填写上述 `controller_host` 的值，`login` 填权限表中的用户标识，`password` 填原始 Token。从旧版迁移时可直接使用原 Token。
 
 `tls_ca_file` 可以是相对个人配置目录的路径或绝对路径。CLI 必须检验服务器证书及主机名，不支持明文 TCP 或跳过证书验证。从旧版本升级时，显式移除个人配置中的 `socket_path` 和 `controller_socket_path`。重复导出不覆盖已有个人配置，仅移除已淘汰的 `local_server.py`。
 

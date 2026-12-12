@@ -20,9 +20,8 @@ class MatrixDemoTest(unittest.TestCase):
         return subprocess.run(
             [sys.executable, str(DEMO / "submit.py"), *args],
             cwd=self.work, capture_output=True, text=True, timeout=10,
-            env={**os.environ, "COMPUTE_SUBMITTER_PATH": str(self.work / "unused-cli"),
-                 "COMPUTE_SUBMITTER_CONFIG": str(self.work / "unused.toml"),
-                 "COMPUTE_SUBMITTER_TOKEN_FILE": str(self.work / "unused-token"), **env},
+            env={**os.environ, "HOME": str(self.work), "COMPUTE_SUBMITTER_PATH": str(self.work / "unused-cli"),
+                 "COMPUTE_SUBMITTER_CONFIG": str(self.work / "unused.toml"), **env},
         )
 
     def test_preview_uses_only_the_job_folder_and_keeps_the_node_path(self):

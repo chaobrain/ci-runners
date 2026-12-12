@@ -154,20 +154,19 @@ CLI 的 stdin JSON 外层只包含 `ci_task_list` 和 `ci_workflow_context` 两�
 
 两个入口由同一个 `controller.py` 进程监听。CI 服务端调用 `CISubmitter.submit()`，算例服务端调用 `ComputeSubmitter.submit()`。两者都由 `Scheduler.register_workflow()` 登记，再由 `Scheduler.enqueue_workflow()` 入队。CI 登记后立即入队。算例先收到 `accepted` 和 Task ID，完整源码包通过大小及 SHA-256 校验后才入队并收到 `source_received`。每个 Workflow 的源码快照就绪后，核心逐 Task 调用 `sbatch --external --parsable`。Slurm 原生队列和 Backfill 决定执行顺序与资源分配。两条入口共用 Slurm 轮询、节点独占状态和 Executor 控制连接；CI 的本机访问权限不能替代普通算例的 Token 认证。
 
-### 用户端 Token 读取需求（待实现）
+### 用户端 Token
 
-普通算例客户端应统一使用个人 `~/.netrc` 保存权限服务发放的用户 Token，而不是要求用户另外配置独立的 Token 文件。示例（不包含实际凭据）：
+算例客户端和本机 CI 的管理员 `status` 统一使用个人 `~/.netrc` 读取 Compute Token。私有 PyPI 和 Compute 可以共用此文件，各使用不同的 `machine`。以下为 Compute 条目示例。
 
 ```netrc
-machine 127.0.0.1
-login user1
-password <权限服务发放的Token>
+machine compute.example.invalid
+  login user1
+  password COMPUTE_TOKEN
 ```
 
-- `machine` 与客户端配置的控制器地址匹配，`login` 为用户名，`password` 为个人 Token；实际 `.netrc` 保存在用户本地，文件权限为 `0600`。
-- 每次提交、查询、取消、接回终端或其他需要认证的算例客户端操作时，重新读取 `.netrc` 中对应的 Token，并随请求发送至控制器。
-- 控制器仍通过本地权限服务接口校验 Token。权限服务比较 Token 的 SHA-256 摘要与权限表，返回实际用户身份和资源权限；不能以客户端填写的用户名替代权限服务认证。
-- 当前版本的 Token 传输及权限服务校验已实现，但客户端仍从 `COMPUTE_SUBMITTER_TOKEN_FILE` 指定的独立文件读取凭据，尚未实现 `.netrc` 读取。此次记录不改变现有 CI 提交、权限服务、NFS 和任务协议。
+- `machine` 精确匹配个人配置的 `controller_host`，只填主机名或 IP。`login` 填权限表的用户标识，`password` 填个人 Token。将文件权限设为 `0600`。
+- 提交、查询、取消、接回终端及其他需认证的操作每次都读取对应的 `machine` 条目。控制器将 Token 交给权限服务，以 SHA-256 摘要匹配权限表，由权限服务确定身份和资源权限。
+- 从旧版升级时，将 `~/.config/compute/token` 或旧 `COMPUTE_SUBMITTER_TOKEN_FILE` 指定文件中的原 Token 填入对应条目的 `password`。保留文件中已有的 PyPI 条目。升级后的客户端只读取 `~/.netrc`，原 Token 对应的权限表摘要仍然有效。
 
 TLS 是独立的跨设备通信安全机制，不属于用户 Token 权限认证。当前实现使用单向 TLS：控制器持有服务端证书及私钥，客户端信任公开 CA 证书，用户无需个人证书。是否调整 TLS 及证书配置方式另行确认。
 
@@ -175,23 +174,7 @@ TLS 是独立的跨设备通信安全机制，不属于用户 Token 权限认证
 
 控制机从 `compute_submitter.toml.example` 创建 `runner/submitter/compute_submitter.toml`。`controller.py` 自动读取与 `submitter.toml` 同目录的算例配置，也可用 `--compute-config <文件>` 指定。填写固定本机 IP `listen_host`、`listen_port`（默认 8766）、TLS 证书和私钥绝对路径 `tls_cert_file`、`tls_key_file`；私钥不分发给客户端。用户从交付目录的 `user/local_server/compute_submitter.toml.example` 创建个人配置，填写 `controller_host`、`controller_port`、`tls_ca_file`（相对配置目录或绝对路径），用 `COMPUTE_SUBMITTER_CONFIG` 指定该文件。客户端验证控制器证书和固定地址，不支持明文 TCP。迁移旧版本时必须手动移除算例侧旧 Socket 路径设置。CI 仍监听权限为 `0600` 的本机 Unix Socket。
 
-每位提交者持有一个令牌文件，保存在上传目录之外。以下命令创建新令牌并输出服务端所需的摘要。
-
-```bash
-export COMPUTE_SUBMITTER_TOKEN_FILE="$HOME/.config/compute/token"
-python3 - <<'PY'
-import hashlib, os, secrets
-from pathlib import Path
-path = Path(os.environ["COMPUTE_SUBMITTER_TOKEN_FILE"])
-path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-token = secrets.token_hex(32)
-with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as f:
-    print(token, file=f)
-print(hashlib.sha256(token.encode()).hexdigest())
-PY
-```
-
-管理员将摘要存入**独立权限服务**的私有 JSON 权限表（不是控制器配置）。本地联调使用同级 `permission_server` 目录的 `server.py`，按照该目录的说明准备测试权限表并启动服务。控制器默认向 `http://127.0.0.1:8765/compute/permission` 发送 `{"type":"query_compute_permission","token":"..."}`；可用 `permission_server_url`、`permission_server_timeout` 调整地址和超时（秒）。每次提交或控制请求都远程认证，服务不可用时拒绝，不使用本地凭据回退。
+提交者按上节配置个人 `~/.netrc`，并将凭据文件放在上传范围之外。管理员将 Token 摘要存入**独立权限服务**的私有 JSON 权限表。本地联调使用同级 `permission_server` 目录的 `server.py`，按照该目录的说明准备测试权限表并启动服务。控制器默认向 `http://127.0.0.1:8765/compute/permission` 发送 `{"type":"query_compute_permission","token":"..."}`；可用 `permission_server_url`、`permission_server_timeout` 调整地址和超时（秒）。每次提交或控制请求都远程认证，服务不可用时拒绝，不使用本地凭据回退。
 
 从旧版本升级时，先在权限服务中配置用户身份和授权，再从控制器 `compute_submitter.toml` 手动移除旧的 `token_sha256` 项。保留非凭据设置：`default_waiting_limit` 按认证后的用户名生效，`users.<提交者>.waiting_limit` 可覆盖默认值。可选的 `account` 由服务端传给 Slurm。`result_roots` 指定提交者可使用的结果父目录。没有本地用户名配置时使用默认等待上限及默认结果目录，不代表认证失败。部署不会覆盖已有配置。
 
@@ -220,7 +203,7 @@ JSON
 
 ### 算例的查询、取消与实时终端
 
-沿用提交时的 `COMPUTE_SUBMITTER_CONFIG` 和 `COMPUTE_SUBMITTER_TOKEN_FILE`。从准入回执取 `workflow_id` 和 `task_ids`，例如第二个 Task 的 ID 为 `task-1`。以下命令可从另一个终端独立调用。
+沿用提交时的 `COMPUTE_SUBMITTER_CONFIG` 和 `~/.netrc`。从准入回执取 `workflow_id` 和 `task_ids`，例如第二个 Task 的 ID 为 `task-1`。以下命令可从另一个终端独立调用。
 
 ```bash
 python3 "$COMPUTE_SUBMITTER_PATH" query  "$workflow_id" task-1
@@ -236,7 +219,7 @@ python3 "$COMPUTE_SUBMITTER_PATH" status                    # 管理员
 
 查询和取消返回一行 JSON。本人任务查询和接回终端以权限服务返回的 `user` 校验归属；仅 `cancel_task` 允许已认证管理员取消其他人的普通算例。`state` 区分排队、运行、取消、失败、超时和未知，`job_id` 在拿到 Slurm 回执前为空。`waiting` / `submitter_waiting` 表示等待名额，`user_task_count` / `task_remaining` 表示未完成 Task 总量及余量。`queue_position` 为当前全局 PENDING 队列按优先级排列的一基序号，非排队或未知时为空；它不保证执行顺序。`user-status` 仅查询授权节点并汇总本人并行数量、额度及设备使用状况。`history` 可选 Workflow ID，复用保留的调度日志及结果索引。
 
-管理 `status` 通过独立 `query_status_permission` 校验管理员 Token；原 CI Socket 上的 `status` 也需要该认证，CLI 使用同一 `COMPUTE_SUBMITTER_TOKEN_FILE`。普通算例查询不返回他人 Task 详情。有效 Token 但撤销新算例使用权的用户仍可查看本人既有任务。GPU 额度用于单 Task 规格检查及实际占用展示，本阶段未实现 Slurm GPU 并发硬额度。
+管理 `status` 通过独立 `query_status_permission` 校验管理员 Token。Compute 和 CI Socket 两个入口均使用管理员个人 `~/.netrc`。CI 客户端从 `COMPUTE_SUBMITTER_CONFIG` 指定的文件读取 `controller_host`，默认使用 `~/.config/compute/compute_submitter.toml`。普通算例查询不返回他人 Task 详情。有效 Token 但撤销新算例使用权的用户仍可查看本人既有任务。GPU 额度用于单 Task 规格检查及实际占用展示，本阶段未实现 Slurm GPU 并发硬额度。
 
 投递前可直接取消。等待 `sbatch` 回执时记录取消意图，回执丢失时按原提交标识核实。排队中的 Task 只撤销自己的 Job。已经发给节点的 Task 由对应 Worker 停止进程和子进程。节点完成原因及 Slurm 释放都确认后，查询才从 `CANCELLING` 转为终态。若程序先自然退出，保留原退出结果。重复取消返回当前状态。同批其他 Task 继续执行，其中一个取消会使整批结果为未通过。
 

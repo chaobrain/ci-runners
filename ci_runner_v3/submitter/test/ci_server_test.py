@@ -116,8 +116,12 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
                                              "user-fixture": compute_policy("alice", [])})
         self.addCleanup(self.permission.close)
         self.permission_client = PermissionClient(self.permission.url)
-        self.token_file = self.root / "credential"
-        self.token_file.write_text("admin-fixture\n")
+        self.compute_config = self.root / ".config/compute/compute_submitter.toml"
+        self.compute_config.parent.mkdir(parents=True)
+        self.compute_config.write_text('controller_host = "compute.example.invalid"\n')
+        netrc_file = self.root / ".netrc"
+        netrc_file.write_text("machine compute.example.invalid login admin password admin-fixture\n")
+        netrc_file.chmod(0o600)
 
     async def test_only_known_node_transaction_can_project_missing_capacity(self):
         command = ("scontrol", "show", "nodes", "-d", "-o")
@@ -170,8 +174,9 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
         server = await asyncio.start_unix_server(service.handle_connection,
                                                 path=settings.ci_socket_path)
         async with server:
-            env = {k: v for k, v in os.environ.items() if k not in ("SLURM_CONF", "SLURM_SACK_SOCKET")}
-            env["COMPUTE_SUBMITTER_TOKEN_FILE"] = str(self.token_file)
+            env = {**os.environ, "HOME": str(self.root)}
+            for key in ("SLURM_CONF", "SLURM_SACK_SOCKET", "COMPUTE_SUBMITTER_CONFIG"):
+                env.pop(key, None)
             process = await asyncio.create_subprocess_exec(sys.executable, str(CI_CLIENT_DIR / "ci_client.py"),
                 "--config", str(config_path), "status", env=env,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -246,7 +251,8 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
                 gpu_resources(dict(data, GresUsed=used), set())
 
     def test_older_service_is_not_silently_accepted(self):
-        with patch("ci_client.connect_ci_server") as connect, patch("ci_client.read_token", return_value="admin-fixture"):
+        personal_env = {"HOME": str(self.root), "COMPUTE_SUBMITTER_CONFIG": str(self.compute_config)}
+        with patch("ci_client.connect_ci_server") as connect, patch.dict(os.environ, personal_env):
             connection = connect.return_value.__enter__.return_value
             connection.makefile.return_value = io.BytesIO(b'{"type":"result","success":false}\n')
             with self.assertRaisesRegex(RuntimeError, "does not support resource status"):

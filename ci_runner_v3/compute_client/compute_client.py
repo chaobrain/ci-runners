@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tarfile
 import tempfile
@@ -17,6 +18,11 @@ else:
     if not Path(__file__).with_name("submission_protocol.py").is_file():
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "protocol"))
     import submission_protocol as _protocol
+
+
+_COMPUTE_PRIVATE_REPORT = re.compile(
+    r"""(?<![\w/])(?:/(?:[^/\s'"]+/)*)?ci_runner_core/result(?=$|[/\s'":),\]])(?:/[^\s'"]*)?"""
+)
 
 
 def pack_source(source: dict, stream) -> dict:
@@ -84,17 +90,20 @@ def control(config, action, workflow_id=None, task_id=None, **fields):
     raise RuntimeError("compute connection closed before the result")
 
 
-def _compute_submit(config: Path, plan: dict, emit) -> dict:
+def _compute_context(plan):
     if not isinstance(plan, dict) or set(plan) != {"workflow_context", "task_list"}:
         raise ValueError("expected workflow_context and task_list")
     context = plan["workflow_context"]
     if not isinstance(context, dict) or set(context) - {"source", "environment", "result_dir", "pool"}:
         raise ValueError("invalid local compute workflow_context")
-    context = dict(context)
+    return dict(context)
+
+
+def _compute_submit(config: Path, context: dict, tasks, emit) -> dict:
     token, settings = _client_settings(config)
     with tempfile.TemporaryFile() as stream:
         context["package"] = pack_source(context.pop("source"), stream)
-        request = {"type": "submit_compute", "token": token, "workflow_context": context, "task_list": plan["task_list"]}
+        request = {"type": "submit_compute", "token": token, "workflow_context": context, "task_list": tasks}
         try:
             _protocol.validate_submit_request(request)
             _protocol.validate_submit_context(context)
@@ -121,18 +130,53 @@ def _compute_submit(config: Path, plan: dict, emit) -> dict:
     raise RuntimeError("compute connection closed before the result")
 
 
+def _compute_public_event(event, controller_dir, requested_dir):
+    def _compute_public_value(value):
+        if isinstance(value, dict):
+            return {
+                name: _compute_public_value(item)
+                for name, item in value.items()
+                if name not in {"report_dir", "result_dir"}
+            }
+        if isinstance(value, list):
+            return [_compute_public_value(item) for item in value]
+        if isinstance(value, str):
+            if controller_dir:
+                value = value.replace(controller_dir, "[内部报告目录]")
+            if "ci_runner_core/result" in value:
+                value = _COMPUTE_PRIVATE_REPORT.sub("[内部报告目录]", value)
+        return value
+
+    public = _compute_public_value(event)
+    if requested_dir and event.get("type") == "result" and event.get("report_dir"):
+        public["result_dir"] = requested_dir
+    return public
+
+
 def Compute_Submit(
     plan: dict, *, config: str | Path | None = None, on_event: Callable[[dict], None] | None = None,
+    result_dir: str | Path | None = None,
 ) -> dict:
-    """Submit a plan and return its terminal response, optionally reporting each event."""
+    """Submit a plan, optionally directing controller reports to an authorized directory."""
+    context = _compute_context(plan)
+    if result_dir is not None:
+        context["result_dir"] = str(result_dir)
+    requested_dir = context.get("result_dir")
+    if requested_dir in (None, ""):
+        context.pop("result_dir", None)
     if config is None:
         config = os.environ.get("COMPUTE_SUBMITTER_CONFIG", Path.home() / ".config/compute/compute_submitter.toml")
 
-    def _compute_event(event, _line=None):
-        if on_event is not None:
-            on_event(dict(event))
+    controller_dir = None
 
-    return _compute_submit(Path(config).expanduser(), plan, _compute_event)
+    def _compute_event(event, _line=None):
+        nonlocal controller_dir
+        controller_dir = event.get("report_dir") or controller_dir
+        if on_event is not None:
+            on_event(_compute_public_event(event, controller_dir, requested_dir))
+
+    response = _compute_submit(Path(config).expanduser(), context, plan["task_list"], _compute_event)
+    return _compute_public_event(response, controller_dir, requested_dir)
 
 
 def submit(config: Path, plan: dict) -> int:
@@ -143,7 +187,7 @@ def submit(config: Path, plan: dict) -> int:
             sys.stdout.buffer.write(line)
             sys.stdout.buffer.flush()
 
-    result = _compute_submit(config, plan, _compute_jsonl)
+    result = _compute_submit(config, _compute_context(plan), plan["task_list"], _compute_jsonl)
     return 0 if result.get("type") == "result" and result.get("success") is True else 1
 
 

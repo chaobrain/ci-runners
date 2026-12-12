@@ -36,7 +36,7 @@ vendor/           # 上游固定版本分发材料（Git 忽略）
 python3 -m pip install .
 ```
 
-用户的提交脚本按原有的 `workflow_context` 和 `task_list` 格式构造 Python 字典。`Compute_Submit` 打包源码并同步提交。它通过 `on_event` 回调传入结构化事件，返回终止回执。`Compute_Display` 将回执、进度、控制台和结果路径显示在终端。
+用户的提交脚本按原有的 `workflow_context` 和 `task_list` 格式构造 Python 字典。`Compute_Submit` 打包源码并同步提交，通过 `on_event` 回调传入结构化事件，返回终止回执。`Compute_Display` 在框架消息与程序输出之间显示分割线。
 
 ```python
 import ComputeResource as CS
@@ -44,6 +44,8 @@ import ComputeResource as CS
 result = CS.Compute_Submit(plan, on_event=CS.Compute_Display())
 raise SystemExit(0 if result.get("success") is True else 1)
 ```
+
+`result_dir` 可选，用来指定控制器上已授权的报告归集目录。留空时，SDK 返回任务状态和日志，内部归集路径保留在控制器。显式指定后，终止回执的 `result_dir` 字段会显示该目录。任务程序自行写入的 NFS 路径由程序负责。
 
 配置可通过 `config=` 或 `COMPUTE_SUBMITTER_CONFIG` 指定，默认读取 `~/.config/compute/compute_submitter.toml`。个人 Token 由客户端从 `~/.netrc` 读取。完整的可运行示例见 [submit_sdk.py](examples/workspace/submit_sdk.py)。
 

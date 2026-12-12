@@ -118,6 +118,59 @@ class Local_ConfigTest(unittest.TestCase):
             read_local_compute_config(b'socket_path="/old.sock"')
 
 
+class SDKResultTest(unittest.TestCase):
+    def test_sdk_returns_only_an_explicit_report_destination(self):
+        private = "/controller/ci_runner_core/result/workflow"
+        plan = {
+            "workflow_context": {
+                "source": {"root": str(Path(__file__).parent), "include": [Path(__file__).name]},
+                "environment": {"python_path": sys.executable},
+            },
+            "task_list": [{
+                "command": ["python", "run.py"],
+                "resources": {"cpus": 1, "gpus": 0, "memory": "1G", "minutes": 5},
+            }],
+        }
+        replies = [
+            {"accepted": True, "workflow_id": "workflow", "task_ids": ["task-0"], "report_dir": private},
+            {"type": "result", "success": False, "report_dir": private,
+             "job_results": [{"task_id": "task-0", "result_dir": private + "/node/1"}],
+             "errors": [f"could not collect '{private}/node/1'", "ci_runner_core/result/earlier"]},
+        ]
+        for configured_dir, option, expected in (
+            (None, None, None),
+            ("/shared/from-plan", None, "/shared/from-plan"),
+            ("/shared/from-plan", "", None),
+            ("/shared/from-plan", Path("/shared/override"), "/shared/override"),
+        ):
+            with self.subTest(configured_dir=configured_dir, option=option):
+                context = dict(plan["workflow_context"])
+                if configured_dir is not None:
+                    context["result_dir"] = configured_dir
+                events = []
+                with patch.object(compute_client, "_client_settings", return_value=("offline", None)), \
+                        patch.object(compute_client._protocol, "Compute_Connect") as connect:
+                    connection = connect.return_value.__enter__.return_value
+                    connection.makefile.return_value = io.BytesIO(
+                        b"".join(compute_client._protocol.encode_message(event) for event in replies)
+                    )
+                    result = compute_client.Compute_Submit(
+                        {**plan, "workflow_context": context}, config="offline.toml",
+                        on_event=events.append, result_dir=option,
+                    )
+                    sent = json.loads(connection.sendall.call_args_list[0].args[0])
+                self.assertEqual(sent["workflow_context"].get("result_dir"), expected)
+                self.assertEqual(context.get("result_dir"), configured_dir)
+                self.assertEqual(result, events[-1])
+                self.assertNotIn("ci_runner_core/result", json.dumps(events))
+                self.assertNotIn("report_dir", events[0])
+                self.assertNotIn("result_dir", result["job_results"][0])
+                if expected is None:
+                    self.assertNotIn("result_dir", result)
+                else:
+                    self.assertEqual(result["result_dir"], expected)
+
+
 class TCPClientTest(LocalComputeCase):
     node_names = ("node-a", "node-b")
 

@@ -11,6 +11,7 @@ class Compute_Display:
     def __init__(self, stream=None):
         self._stream = sys.stdout if stream is None else stream
         self._console_streams = {}
+        self._section = None
 
     def __call__(self, event):
         accepted = event.get("accepted")
@@ -36,7 +37,13 @@ class Compute_Display:
             self._display_line(f"[连接错误] {event['error']}")
 
     def _display_line(self, text):
-        self._stream.write(text + "\n")
+        self._display_write(text + "\n", section="ComputeResource")
+
+    def _display_write(self, text, *, section):
+        if section != self._section:
+            self._stream.write(f"────────── {section} ──────────\n")
+            self._section = section
+        self._stream.write(text)
         self._stream.flush()
 
     def _display_job(self, job):
@@ -89,13 +96,12 @@ class Compute_Display:
         text = tail + decoder.decode(data)
         end = text.rfind("\n") + 1
         if end:
-            self._stream.write(text[:end])
-            self._stream.flush()
+            self._display_write(text[:end], section="用户程序")
         self._console_streams[key] = (offset + len(data), decoder, text[end:])
 
     def _display_tail(self, decoder, tail):
         if text := tail + decoder.decode(b"", final=True):
-            self._display_line(text)
+            self._display_write(text + "\n", section="用户程序")
 
     def _display_flush(self):
         for _, decoder, tail in self._console_streams.values():
@@ -118,5 +124,5 @@ class Compute_Display:
             self._display_line(f"[报告归集] {node} · {state}")
         for error in event.get("errors", []):
             self._display_line(f"[错误] {error}")
-        if report_dir := event.get("report_dir"):
-            self._display_line(f"[报告目录] {report_dir}")
+        if result_dir := event.get("result_dir"):
+            self._display_line(f"[报告输出目录] {result_dir}")

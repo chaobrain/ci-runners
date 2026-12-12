@@ -14,13 +14,16 @@ def Task_Submit():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--python-path", type=Path, required=True, help="计算节点上的 Python 绝对路径")
     parser.add_argument("--config", type=Path, help="客户端 TLS 连接配置")
+    parser.add_argument("--result-dir", type=Path, help="控制器上获准的报告归集目录")
     args = parser.parse_args()
     if not args.python_path.is_absolute():
         parser.error("--python-path 必须是计算节点上的绝对路径")
 
     plan = Task_Plan(args.python_path, scales=[1, 2])
     try:
-        result = CS.Compute_Submit(plan, config=args.config, on_event=CS.Compute_Display())
+        result = CS.Compute_Submit(
+            plan, config=args.config, on_event=CS.Compute_Display(), result_dir=args.result_dir,
+        )
     except (OSError, ValueError, RuntimeError, tarfile.TarError) as exc:
         print(f"[提交失败] {exc}", file=sys.stderr)
         return 1

@@ -2,6 +2,7 @@
 import argparse
 import base64
 from collections.abc import Callable
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -59,7 +60,13 @@ def _client_settings(config):
     return _protocol.Token_read(settings.controller_host), settings
 
 
-def control(config, action, workflow_id=None, task_id=None, **fields):
+def _compute_config_path(config):
+    if config is None:
+        config = os.environ.get("COMPUTE_SUBMITTER_CONFIG", Path.home() / ".config/compute/compute_submitter.toml")
+    return Path(config).expanduser()
+
+
+def _compute_control_messages(config, action, workflow_id=None, task_id=None, **fields):
     token, settings = _client_settings(config)
     if {"type", "token"} & fields.keys():
         raise ValueError("invalid compute control fields")
@@ -73,20 +80,40 @@ def control(config, action, workflow_id=None, task_id=None, **fields):
         connection.sendall(_protocol.encode_message(request))
         with connection.makefile("rb") as responses:
             for line in responses:
-                message = json.loads(line)
-                if action == "status" and message.get("type") == "status":
-                    print(json.dumps(message, ensure_ascii=False))
-                    return 0 if message.get("success") is True else 1
-                if "error" in message and message.get("type") != "task":
-                    raise ValueError(message["error"])
-                if action != "attach":
-                    print(json.dumps(message, ensure_ascii=False))
-                    return 1 if message.get("accepted") is False else 0
-                if message["type"] == "console":
-                    sys.stdout.buffer.write(base64.b64decode(message["data"], validate=True))
-                    sys.stdout.buffer.flush()
-                elif message["type"] == "result":
-                    return 0 if message["success"] else 1
+                yield json.loads(line)
+
+
+def _compute_control_reply(config, action, reply_type, **fields):
+    with closing(_compute_control_messages(_compute_config_path(config), action, **fields)) as messages:
+        response = next(messages, None)
+    if response is None:
+        raise RuntimeError("compute connection closed before the result")
+    if not isinstance(response, dict):
+        raise ValueError("invalid compute control response")
+    response = _compute_public_event(response, None, None)
+    if response.get("accepted") is False or ("error" in response and response.get("type") != "task"):
+        raise ValueError(response.get("error") or "compute request rejected")
+    if response.get("type") != reply_type:
+        raise ValueError("unexpected compute control response")
+    return response
+
+
+def control(config, action, workflow_id=None, task_id=None, **fields):
+    with closing(_compute_control_messages(config, action, workflow_id, task_id, **fields)) as messages:
+        for message in messages:
+            if action == "status" and message.get("type") == "status":
+                print(json.dumps(message, ensure_ascii=False))
+                return 0 if message.get("success") is True else 1
+            if "error" in message and message.get("type") != "task":
+                raise ValueError(message["error"])
+            if action != "attach":
+                print(json.dumps(message, ensure_ascii=False))
+                return 1 if message.get("accepted") is False else 0
+            if message["type"] == "console":
+                sys.stdout.buffer.write(base64.b64decode(message["data"], validate=True))
+                sys.stdout.buffer.flush()
+            elif message["type"] == "result":
+                return 0 if message["success"] else 1
     raise RuntimeError("compute connection closed before the result")
 
 
@@ -164,9 +191,6 @@ def Compute_Submit(
     requested_dir = context.get("result_dir")
     if requested_dir in (None, ""):
         context.pop("result_dir", None)
-    if config is None:
-        config = os.environ.get("COMPUTE_SUBMITTER_CONFIG", Path.home() / ".config/compute/compute_submitter.toml")
-
     controller_dir = None
 
     def _compute_event(event, _line=None):
@@ -175,7 +199,7 @@ def Compute_Submit(
         if on_event is not None:
             on_event(_compute_public_event(event, controller_dir, requested_dir))
 
-    response = _compute_submit(Path(config).expanduser(), context, plan["task_list"], _compute_event)
+    response = _compute_submit(_compute_config_path(config), context, plan["task_list"], _compute_event)
     return _compute_public_event(response, controller_dir, requested_dir)
 
 

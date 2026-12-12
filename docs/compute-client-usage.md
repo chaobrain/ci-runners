@@ -49,6 +49,36 @@ python3 "$compute_client" --config "$compute_config" query-workflow
 | `user-status` | 查看本人排队数量、排队余量和资源额度 |
 | `history [workflow_id]` | 查询本人的已结束工作流 |
 
+## 查询与取消的 CLI 和 Python API
+
+在仓库根目录运行控制程序，继续使用个人配置和 `~/.netrc`。
+
+```bash
+compute_control=ci_runner_v3/ci_client/compute_control.py
+python3 "$compute_control" --config "$compute_config" queue
+python3 "$compute_control" --config "$compute_config" device-status
+```
+
+| 子命令 | Python API | 用途 |
+| --- | --- | --- |
+| `queue` | `CS.user_queue()` | 查询本人在各算例池的 Slurm 排队任务 |
+| `device-status [--pool POOL]` | `CS.user_device_status(pool=...)` | 查看授权设备、资源使用量及额度 |
+| `cancel-task WORKFLOW_ID TASK_ID` | `CS.cancel_task(workflow_id, task_id)` | 取消一个指定任务 |
+| `cancel-workflow WORKFLOW_ID` | `CS.cancel_workflow(workflow_id)` | 取消指定工作流中所有尚未结束的任务，包括运行中的任务 |
+
+Python API 返回字典，支持用 `config=` 指定个人配置。设备查询省略 `pool` 时使用默认算例池。
+
+```python
+import ComputeResource as CS
+
+queue = CS.user_queue()
+status = CS.user_device_status()
+```
+
+`user_queue()` 返回 `user_pending_count`、`task_limit`、`task_remaining` 和 `task_list`。列表中的每个条目包含工作流和任务 ID。读取不到完整排队快照时，`user_pending_count` 为 `None`。
+
+按需从队列找到工作流 ID 和任务 ID，再运行对应的取消命令。工作流取消保留历史记录，返回的 `task_results` 列出逐任务回执。个别任务的取消请求可能失败，可逐条查看原因。`accepted` 表示各项取消请求均已受理或相应任务已结束，`CANCELLING` 表示仍在处理，`CANCELLED` 表示已取消。单任务取消直接返回该任务的回执。
+
 ## 提交任务
 
 CLI 和 SDK 使用相同的计划结构。`source.root` 是本地待打包目录，命令在计算节点解包后的目录中运行。`environment.python_path` 填计算节点上的解释器绝对路径。省略 `source.include` 时会打包整个目录，填写后只打包列出的相对路径。

@@ -39,6 +39,10 @@ class LocalSlurm(Slurm):
         self.nodes_by_job = {}
         self.starts = {}
 
+    def _job_comment(self, job_id):
+        return next(arg.removeprefix("--comment=") for arg in self.submissions[job_id - 101]
+                    if arg.startswith("--comment="))
+
     async def run(self, command, *args):
         if command == "sbatch":
             if "--external" not in args or "--parsable" not in args:
@@ -48,9 +52,11 @@ class LocalSlurm(Slurm):
             self.states[job] = "RUNNING" if self.auto_allocate else "PENDING"
             return str(job)
         if command == "squeue":
+            if "--format=%i|%k|%r" in args:
+                return "\n".join(f"{job}|{self._job_comment(job)}|Resources"
+                                 for job, state in self.states.items() if state == "PENDING")
             if "--format=%i|%k" in args:
-                return "\n".join(f"{i}|{next(a for a in self.submissions[i-101] if a.startswith('--comment='))[10:]}"
-                                 for i in self.states)
+                return "\n".join(f"{job}|{self._job_comment(job)}" for job in self.states)
             if any(arg.startswith("--format=%i|%P|") for arg in args):
                 priority = any("%Q" in arg for arg in args)
                 return "\n".join(f"{job}|cpu|{state}|{self.nodes_by_job.get(job, 'node-a') if state == 'RUNNING' else '(null)'}"
@@ -116,10 +122,10 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
         self.config = self.root / "compute_submitter.toml"
         self.config.write_text(
             self.tls.server_config() +
-            f'default_waiting_limit = 2\npermission_server_url = "{self.permission.url}"\n' +
+            f'permission_server_url = "{self.permission.url}"\n' +
             '\n'.join(f'[users.{name}]\n'
                       f'result_roots = [{json.dumps(str(self.allowed))}]\n'
-                      + ('waiting_limit = 3\naccount = "research"\n' if name == "alice" else "")
+                      + ('account = "research"\n' if name == "alice" else "")
                       for name in self.tokens)
         )
         self.client_config = self.root / "client.toml"
@@ -261,14 +267,14 @@ class ComputeTest(LocalComputeCase):
         self.assertEqual(len(self.permission.requests), requests)
         self.assertFalse(self.core.workflows_by_id)
 
-    async def test_package_size_bound_and_upload_idle_timeout_release_slots(self):
+    async def test_package_size_bound_and_upload_idle_timeout_stay_out_of_slurm(self):
         request, _ = self.wire(self.plan(2))
         request["workflow_context"]["package"]["size"] = self.compute.network.max_package_bytes + 1
         response, _, _ = await self.open_request(request)
         self.assertFalse(response["accepted"])
         self.assertIn("max_package_bytes", response["error"])
         self.assertFalse(self.core.workflows_by_id)
-        self.assertFalse(self.core.waiting_by_submitter)
+        self.assertEqual(await self.core.Compute_Pending("alice"), [])
 
         request, package = self.wire(self.plan(2))
         with patch("compute.submitter.UPLOAD_IDLE_TIMEOUT", .15):
@@ -279,7 +285,7 @@ class ComputeTest(LocalComputeCase):
             result = await self.read_result(reader)
         self.assertFalse(result["success"])
         self.assertTrue(all(row["state"] == "FAILED" for row in result["job_results"]))
-        self.assertFalse(self.core.waiting_by_submitter)
+        self.assertEqual(await self.core.Compute_Pending("alice"), [])
         self.assertFalse(self.slurm.submissions)
 
     async def test_cli_and_controller_reject_the_same_malformed_task(self):
@@ -347,7 +353,7 @@ class ComputeTest(LocalComputeCase):
         journal = (self.settings.workflow_result_root / ack["workflow_id"] / "scheduler.jsonl").read_text()
         self.assertEqual(json.loads(journal.splitlines()[0])["submitter"], "alice")
         self.assertNotIn(self.tokens["alice"], journal + stdout.decode())
-        self.assertFalse(self.core.waiting_by_submitter)
+        self.assertEqual(await self.core.Compute_Pending("alice"), [])
 
     async def test_selected_source_and_disconnect_after_last_byte(self):
         (self.project / "run.py").write_text(
@@ -395,11 +401,11 @@ class ComputeTest(LocalComputeCase):
         self.assertTrue(result["cancelled"])
         self.assertNotIn("source_received", [event["type"] for event in events])
         self.assertIsNone(workflow.adapter.archive)
-        self.assertFalse(self.core.waiting_by_submitter)
+        self.assertEqual(await self.core.Compute_Pending("alice"), [])
         self.assertFalse(self.core.pending_workflow_queue)
         self.assertFalse(self.slurm.submissions)
 
-    async def test_upload_failures_release_every_slot_before_slurm(self):
+    async def test_upload_failures_stay_out_of_slurm(self):
         self.slurm.auto_allocate = True
         for error in ("short", "digest", "tar", "missing_hardlink"):
             with self.subTest(error=error):
@@ -443,54 +449,84 @@ class ComputeTest(LocalComputeCase):
                 self.assertEqual([(r["task_id"], r["state"], r["job_id"]) for r in result["job_results"]],
                                  [(i, "FAILED", None) for i in ack["task_ids"]])
                 self.assertTrue(all(r["error"] for r in result["job_results"]))
-                self.assertFalse(self.core.waiting_by_submitter)
+                self.assertEqual(await self.core.Compute_Pending("alice"), [])
                 self.assertFalse(self.slurm.submissions)
 
-    async def test_atomic_per_submitter_limit_is_released_on_allocation(self):
-        request, package = self.wire(self.plan(2))
-        replies = await asyncio.gather(self.open_request(request), self.open_request(request))
-        self.assertCountEqual([r[0]["accepted"] for r in replies], [True, False])
-        ack, result_reader, ongoing = next(r for r in replies if r[0]["accepted"])
-        wf = self.core.workflows_by_id[ack["workflow_id"]]
-        extra, _ = self.wire()
-        extra_ack, _, _ = await self.open_request(extra)
-        self.assertTrue(extra_ack["accepted"])
-        bob, _ = self.wire(self.plan(2), "bob")
-        bob_ack, _, _ = await self.open_request(bob)
-        self.assertTrue(bob_ack["accepted"])
-        self.assertFalse((await self.open_request(bob))[0]["accepted"])
-        # A full compute quota cannot consume or restrict CI's admission.
-        ci, _, _ = await self.open_request({
-            "type": "submit", "ci_task_list": [dict(self.task(), task_id="ci-shard")],
-            "ci_workflow_context": {"repository_name": "repo", "workflow_name": "build",
-                                    "workflow_started_at": "20261127-120000", "ci_checkout_dir": str(self.project)},
-        }, self.settings.ci_socket_path)
-        self.assertEqual(ci["type"], "submitted")
-        self.assertEqual(len(self.core.waiting_by_submitter["alice"]), 3)
-        ongoing.write(package)
-        await ongoing.drain()
-        await wait_for(lambda: len(wf.slurm_job_ids) == 2)
-        self.assertFalse((await self.open_request(extra))[0]["accepted"])
-        # Prevent dispatch so the distinction between allocation and Worker start is observable.
-        with patch.object(self.core, "send_job_to_executor", return_value=None):
-            self.slurm.states[wf.slurm_job_ids[0]] = "RUNNING"
-            await wait_for(lambda: len(self.core.waiting_by_submitter["alice"]) == 2)
-            job = self.core.slurm_jobs_by_id[wf.slurm_job_ids[0]]
-            self.assertFalse(job.dispatched_to_executor)
-            self.assertEqual(job.snapshot()["state"], "ALLOCATED")
-            self.assertTrue((await self.open_request(extra))[0]["accepted"])
-            await self.core.poll_slurm_allocations()
-            self.assertFalse((await self.open_request(extra))[0]["accepted"])
-        self.slurm.states[wf.slurm_job_ids[1]] = "RUNNING"
-        self.assertTrue((await self.read_result(result_reader))["success"])
-
-    async def test_total_task_limit_and_administrator_cancel(self):
+    async def test_concurrent_uploads_share_the_slurm_pending_limit(self):
         self.permission.policies[self.tokens["alice"]]["task_limit"] = 1
+        request, package = self.wire()
+        replies = await asyncio.gather(self.open_request(request), self.open_request(request))
+        self.assertTrue(all(ack["accepted"] for ack, _, _ in replies))
+        workflows = [self.core.workflows_by_id[ack["workflow_id"]] for ack, _, _ in replies]
+        self.assertEqual(await self.core.Compute_Pending("alice"), [])
+
+        entered_sbatch = asyncio.Event()
+        return_sbatch = asyncio.Event()
+        submit = self.slurm.submit_slurm_external_job
+
+        async def delayed_submit(resources, workflow_id, task_id):
+            entered_sbatch.set()
+            await return_sbatch.wait()
+            return await submit(resources, workflow_id, task_id)
+
+        with patch.object(self.slurm, "submit_slurm_external_job", side_effect=delayed_submit):
+            try:
+                for _, _, writer in replies:
+                    writer.write(package)
+                    await writer.drain()
+                for ack, reader, _ in replies:
+                    uploaded = json.loads(await asyncio.wait_for(reader.readline(), 5))
+                    self.assertEqual(uploaded, {"type": "source_received", "workflow_id": ack["workflow_id"]})
+                await asyncio.wait_for(entered_sbatch.wait(), 5)
+                await wait_for(lambda: all(workflow.source_prepared for workflow in workflows))
+            finally:
+                return_sbatch.set()
+            await wait_for(lambda: all(workflow.submission_complete for workflow in workflows))
+
+        self.assertEqual(len(self.slurm.submissions), 1)
+        admitted, = (index for index, workflow in enumerate(workflows) if workflow.slurm_job_ids)
+        rejected = await self.read_result(replies[1 - admitted][1])
+        task, = rejected["job_results"]
+        self.assertEqual((task["state"], task["job_id"]), ("FAILED", None))
+        self.assertIn("Slurm pending task limit exceeded", task["error"])
+        workflow = workflows[admitted]
+        job_id, = workflow.slurm_job_ids
+        token = self.tokens["alice"]
+        query = {"type": "query_task", "workflow_id": workflow.workflow_id, "task_id": "task-0", "token": token}
+        status, _, _ = await self.open_request(query)
+        self.assertEqual((status["job_id"], status["state"], status["queue_reason"]), (job_id, "QUEUED", "Resources"))
+
+        # Slurm allocation releases a queue slot before the Worker starts.
+        with patch.object(self.core, "send_job_to_executor", return_value=None):
+            self.slurm.states[job_id] = "RUNNING"
+            job = self.core.slurm_jobs_by_id[job_id]
+            await wait_for(lambda: job.snapshot()["state"] == "ALLOCATED")
+            self.assertFalse(job.dispatched_to_executor)
+            self.assertEqual(await self.core.Compute_Pending("alice"), [])
+            ack, next_reader, writer = await self.open_request(request)
+            self.assertTrue(ack["accepted"])
+            writer.write(package)
+            await writer.drain()
+            next_workflow = self.core.workflows_by_id[ack["workflow_id"]]
+            await wait_for(lambda: bool(next_workflow.slurm_job_ids))
+            next_job, = next_workflow.slurm_job_ids
+            pending, = await self.core.Compute_Pending("alice")
+            self.assertEqual(pending["job_id"], next_job)
+            ci, _, _ = await self.open_request({
+                "type": "submit", "ci_task_list": [dict(self.task(), task_id="ci-shard")],
+                "ci_workflow_context": {"repository_name": "repo", "workflow_name": "build",
+                                        "workflow_started_at": "20261127-120000", "ci_checkout_dir": str(self.project)},
+            }, self.settings.ci_socket_path)
+            self.assertEqual(ci["type"], "submitted")
+        self.slurm.states[next_job] = "RUNNING"
+        self.assertTrue((await self.read_result(replies[admitted][1]))["success"])
+        self.assertTrue((await self.read_result(next_reader))["success"])
+
+    async def test_administrator_cancel_preserves_query_ownership(self):
         request, package = self.wire()
         ack, reader, writer = await self.open_request(request)
         self.assertTrue(ack["accepted"], ack)
         workflow = self.core.workflows_by_id[ack["workflow_id"]]
-        self.assertFalse((await self.open_request(request))[0]["accepted"])
         writer.write(package)
         await writer.drain()
         uploaded = json.loads(await asyncio.wait_for(reader.readline(), 5))
@@ -499,8 +535,8 @@ class ComputeTest(LocalComputeCase):
         job_id, = workflow.slurm_job_ids
         with patch.object(self.core, "send_job_to_executor", return_value=None):
             self.slurm.states[job_id] = "RUNNING"
-            await wait_for(lambda: not self.core.waiting_by_submitter.get("alice"))
-            self.assertFalse((await self.open_request(request))[0]["accepted"])
+            job = self.core.slurm_jobs_by_id[job_id]
+            await wait_for(lambda: job.snapshot()["state"] == "ALLOCATED")
             control = {"workflow_id": workflow.workflow_id, "task_id": "task-0"}
             for user, action in (("bob", "cancel_task"), ("admin", "query_task")):
                 denied, _, _ = await self.open_request({**control, "type": action, "token": self.tokens[user]})
@@ -509,9 +545,6 @@ class ComputeTest(LocalComputeCase):
             self.assertIn(cancelled["state"], {"CANCELLING", "CANCELLED"})
             result = await self.read_result(reader)
         self.assertEqual(result["job_results"][0]["state"], "CANCELLED")
-        admitted, _, writer = await self.open_request(request)
-        self.assertTrue(admitted["accepted"], admitted)
-        writer.close()
 
     async def test_submission_duration_rejects_entire_batch_and_publishes_policy(self):
         policy = self.permission.policies[self.tokens["alice"]]
@@ -631,7 +664,7 @@ class ComputeTest(LocalComputeCase):
         ci, _, _ = await self.open_request(request, self.settings.ci_socket_path)
         self.assertFalse(ci["success"])
         self.assertFalse(self.core.workflows_by_id)
-        self.assertFalse(self.core.waiting_by_submitter)
+        self.assertEqual(await self.core.Compute_Pending("alice"), [])
         self.assertFalse(list(self.settings.workflow_result_root.iterdir()))
         self.assertTrue(existing.is_dir())
         self.assertFalse((self.root / "new").exists())
@@ -652,13 +685,13 @@ class ComputeTest(LocalComputeCase):
         self.assertIn("synchronized", rejected["error"])
         self.assertFalse(target.exists())
         self.assertEqual(list(self.settings.workflow_result_root.iterdir()), [])
-        self.assertFalse(self.core.waiting_by_submitter)
+        self.assertEqual(await self.core.Compute_Pending("alice"), [])
         replies = await asyncio.gather(self.open_request(request), self.open_request(request))
         self.assertCountEqual([response["accepted"] for response, _, _ in replies], [True, False])
-        accepted, _, writer = next(reply for reply in replies if reply[0]["accepted"])
+        _, _, writer = next(reply for reply in replies if reply[0]["accepted"])
         self.assertTrue(target.is_dir())
         self.assertEqual(len(list(self.settings.workflow_result_root.iterdir())), 1)
-        self.assertEqual(self.core.waiting_by_submitter["alice"], {(accepted["workflow_id"], "task-0")})
+        self.assertEqual(await self.core.Compute_Pending("alice"), [])
         writer.close()  # Full disconnect before sending any archive bytes.
         try:
             await writer.wait_closed()
@@ -666,7 +699,7 @@ class ComputeTest(LocalComputeCase):
             pass
         await wait_for(lambda: (target / "job_index.json").is_file())
         self.assertEqual(json.loads((target / "job_index.json").read_text())[0]["state"], "FAILED")
-        self.assertFalse(self.core.waiting_by_submitter)
+        self.assertEqual(await self.core.Compute_Pending("alice"), [])
         self.assertFalse(self.slurm.submissions)
 
     async def test_sbatch_failure_and_command_exit_do_not_cancel_siblings(self):
@@ -687,7 +720,8 @@ class ComputeTest(LocalComputeCase):
             writer.write(package)
             await writer.drain()
             await wait_for(lambda: workflow.submission_complete)
-        self.assertEqual(self.core.waiting_by_submitter["alice"], {
+        self.assertEqual({(row["workflow_id"], row["task_id"])
+                          for row in await self.core.Compute_Pending("alice")}, {
             (workflow.workflow_id, "task-1"), (workflow.workflow_id, "task-2"),
         })
         self.slurm.states.update(dict.fromkeys(workflow.slurm_job_ids, "RUNNING"))
@@ -701,7 +735,7 @@ class ComputeTest(LocalComputeCase):
         self.assertEqual((second["state"], second["exit_code"]), ("FAILED", 37))
         self.assertEqual((Path(second["result_dir"]) / "console.log").read_text(), "command ran\n")
         self.assertEqual((third["state"], third["exit_code"]), ("PASSED", 0))
-        self.assertFalse(self.core.waiting_by_submitter)
+        self.assertEqual(await self.core.Compute_Pending("alice"), [])
 
     async def test_daemon_stops_with_an_idle_ci_connection_and_partial_compute_upload(self):
         _, idle = await asyncio.open_unix_connection(self.settings.ci_socket_path)
@@ -714,7 +748,7 @@ class ComputeTest(LocalComputeCase):
         self.server.cancel()
         done, _ = await asyncio.wait({self.server}, timeout=2)
         self.assertIn(self.server, done, "daemon waited for an idle client during shutdown")
-        self.assertFalse(self.core.waiting_by_submitter)
+        self.assertEqual(await self.core.Compute_Pending("alice"), [])
         self.assertFalse(self.slurm.submissions)
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
             self.assertNotEqual(client.connect_ex((self.compute.network.listen_host, self.compute.network.listen_port)), 0)

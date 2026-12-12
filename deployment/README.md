@@ -9,7 +9,7 @@
 在开发源码目录中，实际配置统一放在 `config/`。各组件只读取其负责的配置；`.example` 文件是示例，不会被自动启用。控制器和执行器的安装配置在安装前检查，Runner 的 Shell 配置仅检查语法、不执行其中的命令，代理配置使用其自身的 TOML 校验规则。
 
 - `config/submitter.toml`：控制器根路径、执行器 SSH 连接及默认分区。使用 `templates/submitter.toml.example` 作为起点。
-- `config/compute_submitter.toml` 可选。启用算例时必须填写控制器固定本机 IP（`listen_host`）、TCP 端口（`listen_port`，默认 8766）、TLS 证书及私钥绝对路径（`tls_cert_file`、`tls_key_file`）；证书身份须匹配客户端使用的固定地址。权限服务地址、超时、等待名额及结果目录配置沿用现有字段。用户令牌、授权表及 TLS 私钥不随控制器打包。再次部署保留运行目录已有的算例配置；迁移旧配置时须手动移除 `socket_path`，填写新的网络字段，将旧 `token_sha256` 迁移至权限服务并移除本地摘要。算例的客户端调用和节点解释器要求见 [CI 与算例的两个专用提交器](../docs/ci-runners_v3.md#ci-与算例的两个专用提交器)。
+- `config/compute_submitter.toml` 可选。启用算例时填写控制器固定本机 IP（`listen_host`）、TCP 端口（`listen_port`，默认 8766）、TLS 证书及私钥绝对路径（`tls_cert_file`、`tls_key_file`）。证书身份须匹配客户端使用的固定地址。权限服务地址、超时和结果目录沿用现有字段，私有集群 GPU 用户还需配置对应的 Slurm Account。再次部署保留运行目录已有的算例配置。迁移旧 Unix Socket 配置时，移除 `socket_path`，填写网络字段，将旧 `token_sha256` 迁移至权限服务后移除本地摘要。用户令牌、授权表及 TLS 私钥不随控制器打包。算例调用和节点解释器要求见 [CI 与算例的两个专用提交器](../docs/ci-runners_v3.md#ci-与算例的两个专用提交器)。
 - `config/inventory.toml`：Slurm 节点及分区资源。使用 `templates/inventory.toml.example` 作为起点。
 - `config/slurm.toml` 可选：机构算力池的独立配置，使用 `templates/slurm.toml.example` 为起点。未提供时保持私有集群行为。实际登录地址、Lustre 路径、Python、Account、QoS、GPU 参数留待机构确认；在线调整额度保存在控制器运行目录的同名配置中，普通重新部署不覆盖。机构任务接入前还须在 `compute_submitter.toml` 指定 `permission_report_token_file`，由控制器使用专用凭据上报 Compute 和 CI 的实际用量。
 - `config/nodes/<node>.toml`：该执行器的本地拓扑、Python 路径及部署根目录。使用 `templates/executor.toml.example` 作为起点。
@@ -29,6 +29,8 @@ python3 deployment/deploy.py core --root /path/to/ci_runner_core --python /path/
 ```
 
 默认构建并配置 Slurm。`--deps-prefix` 指定私有编译依赖；`--jobs` 指定编译并行数，`--port` 指定 Slurm 私有端口。`--layout-only` 仅生成源码和配置，不编译 Slurm。详见 [Slurm 说明](../SLURM/README.md)。
+
+私有集群接受普通 GPU 算例前，需要连接 SlurmDBD，并为用户的 Slurm Account 配置 GPU 总量和分型号并发额度。运行配置和迁移步骤见 [普通算例的 GPU 并发额度](../SLURM/README.md#普通算例的-gpu-并发额度)。
 
 从旧的平铺目录迁移时，先执行上面的控制器安装以更新 `run-submitter.sh` 和 Runner 启动脚本。已有 Slurm 安装可以使用 `--layout-only`。
 

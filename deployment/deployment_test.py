@@ -172,6 +172,7 @@ class DeploymentTest(unittest.TestCase):
         (self.config / "slurm.toml").write_text(
             '[pools.example]\nssh_target="user@slurm.example.invalid"\n'
             f'executor_root={json.dumps(str(root))}\nbase_python_path={json.dumps(sys.executable)}\n'
+            '[pools.example.compute_accounts]\nfixture_user="fixture-account"\n'
             '[pools.example.partitions.cpu]\ncpus=36\nmemory_mib=409600\ngpus=0\nci=true\n'
         )
         self.run_deploy("slurm-executor", "--pool", "example", "--config-dir", self.config)
@@ -180,9 +181,11 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(runtime["pool"], "example")
         self.assertEqual(runtime["executor_root"], str(root))
         self.assertEqual(runtime["partitions"]["cpu"]["cpus"], 36)
+        self.assertEqual(runtime["compute_accounts"], {"fixture_user": "fixture-account"})
         self.assertNotIn("ssh_target", runtime)
         self.assertFalse((target / "executor.py").exists())
-        for name in ("slurm_executor.py", "batch_job.sh", "archive_transfer.py", "ci_pytest_progress.py"):
+        for name in ("slurm_executor.py", "batch_job.sh", "archive_transfer.py", "ci_pytest_progress.py",
+                     "slurm_gpu_quota.py"):
             self.assertTrue((target / name).is_file())
         result = subprocess.run([str(target / "run.sh"), "--help"],
                                 check=True, capture_output=True, text=True)
@@ -635,6 +638,32 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(conf["SelectTypeParameters"], "CR_Core_Memory")
         self.assertEqual(conf["PreemptType"], "preempt/none")
         self.assertEqual(conf["AccountingStorageType"], "accounting_storage/none")
+
+    def test_private_slurm_config_enforces_accounting_limits_and_tracks_typed_gpus(self):
+        vendor = self._config_fixture_vendor()
+        controller = self.root / "controller"
+        etc = controller / "slurm/etc"
+        etc.mkdir(parents=True)
+        settings = etc / "accounting.toml"
+        settings.write_text('host = "accounting.example.invalid"\nport = 16819\n')
+        args = ("core", "--root", controller, "--layout-only", "--config-dir", self.config,
+                "--vendor-dir", vendor)
+        self.run_deploy(*args)
+        config_path = etc / "slurm.conf"
+        original = config_path.read_text()
+        config = dict(line.split("=", 1) for line in original.splitlines() if line)
+        self.assertEqual(config["AccountingStorageType"], "accounting_storage/slurmdbd")
+        self.assertEqual(config["AccountingStorageHost"], "accounting.example.invalid")
+        self.assertEqual(config["AccountingStoragePort"], "16819")
+        self.assertEqual(config["AccountingStorageEnforce"], "limits")
+        self.assertEqual(config["AccountingStorageTRES"], "gres/gpu,gres/gpu:example-gpu")
+        self.assertTrue((controller / "runner/submitter/slurm_gpu_quota.py").is_file())
+
+        settings.unlink()
+        refused = self.run_deploy(*args, check=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("accounting.toml is required", refused.stderr)
+        self.assertEqual(config_path.read_text(), original)
 
     def test_slurm_bootstrap_sets_reservation_factors_on_create_and_update(self):
         spec = importlib.util.spec_from_file_location("slurm_deploy", REPO / "SLURM/deploy.py")

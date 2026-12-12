@@ -7,7 +7,7 @@
 1. 中心通过 SSH `receive-source <repository> <workflow_id>` 传入源码 tar。解包在私有临时目录完成后再发布源码。
 2. `rpc` 读取 stdin 中的一条任务 JSON，记录提交意图、调用站点的 `sbatch`，返回 Slurm Job ID。
 3. 批脚本在已分配的节点中执行 `run-task`，保留 Slurm 配置的资源可见性，向 `CI_JOB_RESULT_DIR` 及 console.log 写入结果。
-4. 中心使用 `rpc` 查询任务状态、控制台、取消任务和可见资源。任务终止以 `sacct` 为准，资源用量来自实际 AllocTRES/AllocCPUS/ElapsedRaw；若终态已确认但用量尚未完整，则等待后续查询，不能用请求值估算。
+4. 中心使用 `rpc` 查询 Slurm 排队原因、任务状态、控制台、取消任务和可见资源。排队任务来自 `squeue`。运行资源和终态用量来自 `sacct` 的实际分配；用量未返回时继续查询。
 5. 结束后 `send-report <workflow_id> <task_id>` 通过 stdout 输出结果 tar（一个 Job ID 目录）。中心确认收到后调用 `cleanup`；整个 Workflow 完成后调用 `cleanup-source <workflow_id>`。
 
 任务的工作区、CI 环境和小型回执分别保存：
@@ -28,6 +28,8 @@
 ## 执行环境
 
 普通 Compute 使用任务指定的计算节点 Python 解释器；CPU CI 使用部署配置的基础 Python 在共享目录创建 Workflow venv 和 pip 锁，保留现有报告及 pytest 事件约定。Slurm 自身负责资源限制及取消。
+
+普通 GPU 算例使用 `[pools.<pool>.compute_accounts]` 为认证用户配置的专属 Slurm Account。每个卡型对应一个 Slurm GRES 类型。站点管理员应启用 SlurmDBD 和 Accounting 限额，按权限服务给出的 GPU 总数与卡型额度配置账户的 `GrpTRES`。执行器校验这些设置后投递任务。账户额度暂满时，用户可按 Slurm Job ID 看到排队状态和原因。CPU CI 仍使用池的默认账户和原有提交规则。
 
 源码中的符号链接保留链接本身，不检查目标存在性；解包不会沿符号链接写入包外。任务访问不可见的外部路径时正常报错。结果仅回收指定结果目录中的产物，不自动扫描任务访问过的其他路径。
 

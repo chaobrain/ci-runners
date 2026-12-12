@@ -29,6 +29,21 @@ python3 deploy.py --prefix /path/to/slurm run
 
 默认分区由提交器配置决定；Slurm 只负责资源分配，各节点实际 CPU/GPU 映射和 worker 执行由执行器负责。
 
+## 普通算例的 GPU 并发额度
+
+在私有 Slurm 的运行前缀下创建 `etc/accounting.toml`。统一安装时，运行前缀是控制器根目录下的 `slurm/`。该文件由部署者维护。
+
+```toml
+host = "accounting.example.invalid"
+port = 6819
+```
+
+启动脚本用这份配置接入已有的 SlurmDBD，启用 `AccountingStorageEnforce=limits`，并从 inventory 生成 GPU 总量和各 GRES 型号的 `AccountingStorageTRES`。SlurmDBD 需使用兼容的 Slurm 版本、支持 MariaDB 的构建，以及和私有控制器匹配的 `auth/slurm` 密钥。现有普通用户构建脚本提供连接 SlurmDBD 的客户端组件，数据库服务由部署者另外提供。未配置 Accounting 时，CI 仍可启动，普通 GPU 算例的额度检查会报告缺少 Accounting。
+
+在 SlurmDBD 注册 inventory 中的 `cluster_name`，并给 CI 提交账号保留其默认 Slurm Account。为每位普通算例用户创建独立 Slurm Account，将运行提交器的 Unix 账号加入这些 Account，并在 `compute_submitter.toml` 的 `[users.<用户名>]` 下填写对应 `account`。在各 Account 的关联上设置 `GrpTRES`，例如 `gres/gpu=2,gres/gpu:example-gpu=2`。总量和分型号限额需与权限服务一致，型号使用实际 GRES 名称。提交器账号需要能够用 `sacctmgr show association` 读取该 Account 的关联。权限服务额度调整时，同步更新 Slurm 的 Accounting 限额。
+
+升级前先暂停普通算例投递，处理仍使用旧 Account 的排队和运行作业，再启用新的 Account 归属，以便所有在运行的普通 GPU 作业都纳入正确的用户额度。升级后，从同一 Slurm 实例检查 `scontrol show config` 的记账与限额配置、Account 的 `GrpTRES`，以及 `squeue` 中 GPU 超出并发额度的作业是否仍持有 Job ID 并等待分配。
+
 ## 专用独占分区
 
 使用 inventory 的可选 `priority_tier`（默认 1）和 `exclusive = "NODE"`

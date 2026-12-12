@@ -31,7 +31,7 @@ class ComputeSubmitter:
         plan = await self.admission.check(request, permissions)
         workflow = self.scheduler.register_workflow(
             source="compute", submitter=plan.user.name, context=plan.context, tasks=plan.tasks,
-            adapter=ComputeSubmission(self.scheduler), waiting_limit=plan.user.waiting_limit,
+            adapter=ComputeSubmission(self.scheduler),
             task_limit=plan.task_limit, result_dir=plan.result_dir,
         )
         return workflow, plan.package

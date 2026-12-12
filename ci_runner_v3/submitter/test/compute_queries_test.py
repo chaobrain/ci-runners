@@ -17,9 +17,12 @@ from ci_server_test import MemoryWriter, StatusSlurm, config, status_node
 
 
 class QuerySlurm(StatusSlurm):
+    PENDING = ("squeue", "--noheader", "--states=PENDING", "--format=%i|%k|%r")
+
     def __init__(self, settings):
         super().__init__(settings)
         self.replies.update({
+            self.PENDING: "",
             ("squeue", "--noheader", "--states=all", "--format=%i|%P|%T|%N|%Q|%r"):
                 "101|gpu|PENDING||50|Resources\n102|gpu|RUNNING|node-a|80|None\n"
                 "120|gpu|PENDING||99|Resources\n121|gpu|PENDING||10|Resources\n",
@@ -70,9 +73,9 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
             tasks = [dict(task, task_id="ci-0") for task in tasks]
         return self.scheduler.register_workflow(source=source, submitter=user,
                                                 context=WorkflowContext(f"{source}-{user}", ""),
-                                                tasks=tasks, adapter=Mock(), waiting_limit=20, task_limit=20)
+                                                tasks=tasks, adapter=Mock(), task_limit=20)
 
-    def add_job(self, workflow, task_index, job_id, *, running=False):
+    def add_job(self, workflow, task_index, job_id, *, running=False, reason="Resources"):
         task = workflow.tasks[task_index]
         job = SlurmJob(job_id, workflow.workflow_id, task)
         if running:
@@ -80,6 +83,9 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
             job.started = True
             job.dispatched_to_executor = True
             job.allocated_at = time.monotonic()
+        else:
+            self.slurm.replies[self.slurm.PENDING] += (
+                f"{job_id}|workflow={workflow.workflow_id} task={task['task_id']}|{reason}\n")
         workflow.compute_tasks[task["task_id"]].job_id = job_id
         workflow.slurm_job_ids.append(job_id)
         self.scheduler.slurm_jobs_by_id[job_id] = job
@@ -93,7 +99,7 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_queue_positions_ownership_and_all_registered_tasks(self):
         workflow = self.register(count=3)
-        self.add_job(workflow, 0, 101)
+        self.add_job(workflow, 0, 101, reason="AssocGrpGRES")
         self.add_job(workflow, 1, 102, running=True)
         other = self.register("bob")
         self.add_job(other, 0, 120)
@@ -103,13 +109,17 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result["job_count"], result["pending_count"], result["running_count"]), (4, 3, 1))
         self.assertEqual((result["task_count"], result["user_task_count"], result["task_limit"]), (3, 3, 8))
         self.assertEqual([row["queue_position"] for row in result["task_list"]], [2, None, None])
-        self.assertEqual([row["state"] for row in result["task_list"]], ["QUEUED", "RUNNING", "WAITING"])
-        self.assertNotIn("reason", json.dumps(result))
+        self.assertEqual([row["state"] for row in result["task_list"]], ["QUEUED", "RUNNING", "PREPARING"])
+        self.assertEqual([row["queued"] for row in result["task_list"]], [True, False, False])
+        self.assertEqual([row["queue_reason"] for row in result["task_list"]], ["AssocGrpGRES", None, None])
+        self.assertEqual((result["user_pending_count"], result["task_remaining"]), (1, 7))
         self.assertNotIn(other.workflow_id, json.dumps(result))
         task = await self.request("query_task", workflow_id=ident, task_id="task-0")
         self.assertEqual(task["queue_position"], 2)
+        self.assertEqual(task["queue_reason"], "AssocGrpGRES")
         self.assertIsNone(task["error"])
         result = await self.request("query_workflow")
+        self.assertEqual(result["user_pending_count"], 1)
         self.assertEqual([row["workflow_id"] for row in result["workflows"]], [ident])
         self.assertEqual([row["queue_position"] for row in result["workflows"][0]["task_list"]], [2, None, None])
         calls = len(self.slurm.calls)
@@ -130,10 +140,25 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         self.slurm.replies[key] = "101|gpu|PENDING||N/A|Resources\n120|gpu|PENDING||99|Resources\n"
         result = await self.request("query_task", workflow_id=workflow.workflow_id, task_id="task-0")
         self.assertIsNone(result["queue_position"])
+        self.assertTrue(result["queued"])
+        self.slurm.replies[self.slurm.PENDING] = ""
         job.state_unknown = True
         result = await self.request("query_task", workflow_id=workflow.workflow_id, task_id="task-0")
         self.assertEqual(result["state"], "UNKNOWN")
+        self.assertFalse(result["queued"])
         self.assertIsNone(result["queue_position"])
+
+    async def test_read_failure_does_not_project_cached_queued_jobs_as_pending(self):
+        workflow = self.register()
+        self.add_job(workflow, 0, 101)
+        self.scheduler.Compute_Pending = AsyncMock(side_effect=RuntimeError)
+        result = await self.request("query_workflow")
+        task, = result["workflows"][0]["task_list"]
+        self.assertEqual(task["state"], "UNKNOWN")
+        self.assertIsNone(task["queued"])
+        self.assertIsNone(task["queue_reason"])
+        self.assertIsNone(result["user_pending_count"])
+        self.assertIsNone(result["task_remaining"])
 
     async def test_user_status_scoped_device_and_quota(self):
         workflow = self.register(count=2)
@@ -141,7 +166,8 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         self.scheduler.executor_channels_by_name["node-a"] = Mock()
         self.scheduler.gpu_status["node-a"] = (time.monotonic(), {0: "busy", 1: "busy", 2: "free", 3: "free"})
         result = await self.request("query_user_status")
-        self.assertEqual((result["task_limit"], result["user_task_count"], result["task_remaining"]), (8, 2, 6))
+        self.assertEqual((result["task_limit"], result["user_task_count"], result["task_remaining"]), (8, 2, 8))
+        self.assertEqual(result["user_pending_count"], 0)
         self.assertEqual((result["running_task_count"], result["running_workflow_count"]), (1, 1))
         self.assertEqual(result["running_workflows"], [{"workflow_id": workflow.workflow_id, "task_count": 1,
                                                        "task_ids": ["task-0"]}])
@@ -156,11 +182,12 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all("node-c" not in " ".join(call) for call in self.slurm.calls))
         self.assertTrue(all(call[:3] == ("scontrol", "show", "nodes") and len(call) == 6
                             or call[:3] == ("scontrol", "show", "drainedtres") and "NodeName=node-a,node-b" in call
+                            or call == self.slurm.PENDING
                             for call in self.slurm.calls))
-        # The Slurm allocation may vanish before the external JobWorker
-        # stops. Do not free the user's GPU count during this interval.
+        # GPU usage is the physical allocation Slurm controls, independent
+        # of later external JobWorker cleanup.
         running_job.allocation_released = True
-        self.assertEqual((await self.request("query_user_status"))["gpu_used"], 1)
+        self.assertEqual((await self.request("query_user_status"))["gpu_used"], 0)
         self.scheduler.gpu_status["node-a"] = (time.monotonic() - 1000, {3: "free"})
         again = (await self.request("query_user_status"))["nodes"][0]["gpu"]["devices"]
         self.assertEqual(again[3]["state"], "unknown")
@@ -169,7 +196,7 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(disabled["compute_enabled"])
         self.assertEqual(disabled["nodes"], [])
         self.assertEqual(disabled["user_task_count"], 2)
-        self.assertEqual(len(self.slurm.calls), calls)
+        self.assertEqual(self.slurm.calls[calls:], [self.slurm.PENDING])
 
     def completed(self, user, *, timestamp=True):
         workflow = self.register(user)
@@ -208,7 +235,7 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["task_list"][0]["state"], "UNKNOWN")
         self.assertEqual(self.scheduler.user_task_count("alice"), 1)
         self.assertEqual((await self.request("query_task", workflow_id=mine.workflow_id, task_id="task-0"))["state"], "PASSED")
-        self.assertEqual(self.slurm.calls, [])
+        self.assertEqual(self.slurm.calls, [self.slurm.PENDING])
 
     async def test_admin_target_info_reverse_lookup_and_paginated_history(self):
         active = self.register()
@@ -281,7 +308,7 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["counts"], {"requested": 2, "skipped": 0, "failed": 0})
         self.assertTrue(all(row["state"] == "CANCELLED" and row["cancel_requested"] for row in result["tasks"]))
         self.assertEqual({row["workflow_id"] for row in result["tasks"]}, {mine.workflow_id})
-        self.assertEqual(other.compute_tasks["task-0"].state, "WAITING")
+        self.assertEqual(other.compute_tasks["task-0"].state, "PREPARING")
         self.assertEqual(ci.workflow_phase, "QUEUED")
         again = await self.request("cancel_user_tasks", "admin-token", user_id="alice")
         self.assertEqual(again["counts"]["skipped"], 2)
@@ -327,8 +354,8 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mapping[compute.workflow_id]["source"], "compute")
         task, = mapping[compute.workflow_id]["task_list"]
         self.assertEqual({key: task[key] for key in ("task_id", "job_id", "state")},
-                         {"task_id": "task-0", "job_id": None, "state": "WAITING"})
-        self.assertIn("wait_reason", task)
+                         {"task_id": "task-0", "job_id": None, "state": "PREPARING"})
+        self.assertIsNone(task["queue_reason"])
         self.assertEqual(task["gpu_committed"], {})
         self.assertIn("devices", allowed["snapshot"]["nodes"][0]["gpu"])
         self.assertEqual(mapping[ci.workflow_id]["source"], "ci")
@@ -348,17 +375,22 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         self.permission.policies["alice-token"]["allowed_pools"] = ["local", "example"]
         self.permission.policies["alice-token"]["pool_policies"] = {
             "example": {"balance": 1.5, "max_task_minutes": 60}}
-        self.scheduler.native.Scheduler_RPC = AsyncMock(return_value={
-            "type": "resources", "nodes": [{"node": "institution-node", "partition": "gpu_a", "state": "MIXED",
-                                          "cpus": 48, "memory_mib": 131072, "gres": "gpu:tesla:6"}]
-        })
+        self.native_pending = []
+
+        async def pool_rpc(pool, request):
+            if request["type"] == "pending_queue":
+                return {"type": "pending_queue", "jobs": self.native_pending}
+            return {"type": "resources", "nodes": [{"node": "institution-node", "partition": "gpu_a", "state": "MIXED",
+                                                   "cpus": 48, "memory_mib": 131072, "gres": "gpu:tesla:6"}]}
+
+        self.scheduler.native.Scheduler_RPC = AsyncMock(side_effect=pool_rpc)
 
     def _pool_register(self, user):
         tasks = [{"command": ["true"], "resources": {"cpus": 2, "gpus": 1, "memory": "2G", "minutes": 20,
                                                     "partition": "gpu_a", "gpu_type": "H100"}}]
         workflow = self.scheduler.register_workflow(source="compute", submitter=user,
                                                       context=WorkflowContext(f"native-{user}", "", pool="example"),
-                                                      tasks=tasks, adapter=Mock(), waiting_limit=10, task_limit=10)
+                                                      tasks=tasks, adapter=Mock(), task_limit=10)
         task = workflow.tasks[0]
         record = self.scheduler.native._new_record(workflow, task)
         return workflow, record
@@ -369,22 +401,28 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         self.add_job(local, 0, 101)
         native, first = self._pool_register("alice")
         other, second = self._pool_register("bob")
-        self.scheduler.native._update(first, reserved=True, job_id=101, state="QUEUED")
-        self.scheduler.native._update(second, reserved=True, job_id=102, state="RUNNING")
+        self.scheduler.native._update(first, job_id=101, state="QUEUED")
+        self.scheduler.native._update(second, job_id=102, state="RUNNING")
+        native.slurm_job_ids.append(101)
+        other.slurm_job_ids.append(102)
+        self.native_pending.append({"workflow_id": native.workflow_id, "task_id": "task-0",
+                                    "job_id": 101, "reason": "QOSGrpGRES"})
         self.slurm.calls.clear()
         task = await self.request("query_task", workflow_id=native.workflow_id, task_id="task-0")
         self.assertEqual((task["pool"], task["job_id"], task["state"]), ("example", 101, "QUEUED"))
+        self.assertEqual(task["queue_reason"], "QOSGrpGRES")
         self.assertIsNone(task["queue_position"])  # actual institution priorities are not available
         queue = await self.request("query_queue", workflow_id=native.workflow_id)
         self.assertEqual((queue["pool"], queue["pending_count"], queue["running_count"]), ("example", 1, 1))
+        self.assertEqual((queue["user_pending_count"], queue["task_remaining"]), (2, 6))
         self.assertNotIn(other.workflow_id, json.dumps(queue))
         status = await self.request("query_user_status", pool="example")
         self.assertEqual(status["balance"], 1.5)
         self.assertEqual(status["max_task_minutes"], 60)
-        self.assertEqual(status["partitions"]["gpu_a"]["remaining"]["gpus"], 1)
-        self.assertIsNone(status["gpu_used"])
+        self.assertEqual(status["partitions"]["gpu_a"]["remaining"]["gpus"], 3)
+        self.assertEqual(status["gpu_used"], 0)
         self.assertNotIn(other.workflow_id, json.dumps(status))
-        self.assertEqual(self.slurm.calls, [])
+        self.assertTrue(all(call == self.slurm.PENDING for call in self.slurm.calls))
         public = await self.request("status", "admin-token", pool="example")
         self.assertTrue(public["success"])
         self.assertEqual(public["snapshot"]["version"], 1)
@@ -395,6 +433,11 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.request("query_task", workflow_id=local.workflow_id, task_id="task-0"))["queue_position"], 2)
         rows = await self.request("query_workflow", pool="example")
         self.assertEqual([row["workflow_id"] for row in rows["workflows"]], [native.workflow_id])
+        self.native_pending.clear()
+        self.scheduler.native._update(first, state="RUNNING", usage={"cpus": 2, "memory_mib": 2048,
+                                      "gpus": {"H100": 1}, "started_at": "2026-12-10T08:00:00+00:00"})
+        status = await self.request("query_user_status", pool="example")
+        self.assertEqual((status["user_pending_count"], status["task_remaining"], status["gpu_used"]), (1, 7, 1))
 
     async def test_native_capacity_is_admin_only_and_not_node_administration(self):
         self._pool_enable()

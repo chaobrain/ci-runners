@@ -100,7 +100,7 @@ def copy_controller_tools(bundle: Path) -> None:
     ))
     shutil.copy2(REPO / "templates/runner.conf.example", bundle / "runner/runner.conf.example")
     shutil.copy2(REPO / "templates/proxy.toml.example", bundle / "runner/proxy.toml.example")
-    copy_files(REPO / "docs", bundle / "docs", ("ci-runners_v3.md", "ci-consumer-migration.md"))
+    copy_files(REPO / "docs", bundle / "docs", ("ci-runners_v3.md", "ci-consumer-migration.md", "design.md"))
 
 
 def prepare_core(bundle: Path, config: Path, vendor: Path, map_only: bool, *, runtime_root: Path | None = None) -> None:
@@ -174,7 +174,7 @@ def Executor_DeploySlurm(config_path: Path, pool_name: str, root=None, python=No
     executable = os.path.abspath(executable)
     target = executor_root / "executor"
     files = ((NATIVE_EXECUTOR, ("slurm_executor.py", "batch_job.sh", "README.md")),
-             (PROTOCOL, ("archive_transfer.py",)), (EXECUTOR, ("ci_pytest_progress.py",)))
+             (PROTOCOL, ("archive_transfer.py", "slurm_gpu_quota.py")), (EXECUTOR, ("ci_pytest_progress.py",)))
     for source, names in files:
         for name in names:
             if not (source / name).is_file():

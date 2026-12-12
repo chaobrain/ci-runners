@@ -94,10 +94,39 @@ class SlurmDeployment:
         }
 
     def configure(self):
+        def _accounting_configuration():
+            settings_path = self.config_path.with_name("accounting.toml")
+            if not settings_path.exists():
+                if self.config_path.exists() and re.search(
+                    r"(?im)^\s*AccountingStorageType\s*=\s*accounting_storage/slurmdbd\s*(?:#.*)?$",
+                    self.config_path.read_text(encoding="utf-8"),
+                ):
+                    raise ValueError("accounting.toml is required by the existing SlurmDBD configuration")
+                return ["AccountingStorageType=accounting_storage/none"]
+            with settings_path.open("rb") as stream:
+                settings = tomllib.load(stream)
+            host = settings.get("host")
+            port = settings.get("port", 6819)
+            if (set(settings) - {"host", "port"} or not isinstance(host, str)
+                    or not re.fullmatch(r"[A-Za-z0-9_.:-]+", host)
+                    or type(port) is not int or not 1 <= port <= 65535):
+                raise ValueError("accounting.toml requires a SlurmDBD host and optional TCP port")
+            gpu_types = sorted({group["gres_type"] for node in self.inventory["nodes"].values()
+                                for group in node.get("gpu_groups", [])})
+            tres = ["gres/gpu", *(f"gres/gpu:{gpu_type}" for gpu_type in gpu_types)]
+            return [
+                "AccountingStorageType=accounting_storage/slurmdbd",
+                f"AccountingStorageHost={host}",
+                f"AccountingStoragePort={port}",
+                "AccountingStorageEnforce=limits",
+                f"AccountingStorageTRES={','.join(tres)}",
+            ]
+
         if os.getuid() == 0:
             raise ValueError("use the ordinary CI runner user, not root")
         if not 1024 <= self.port < 65536:
             raise ValueError("SlurmctldPort must be an unprivileged TCP port")
+        accounting = _accounting_configuration()
         hostname = socket.gethostname()
         address = socket.gethostbyname(hostname)
         # NoCtldInAddrAny binds to the local hostname's resolved address.
@@ -132,7 +161,7 @@ class SlurmDeployment:
             "SchedulerType=sched/backfill",
             "SchedulerParameters=bf_continue,bf_window=4320,bf_resolution=300,"
             f"bf_min_prio_reserve={RESERVATION_PRIORITY_THRESHOLD}",
-            "AccountingStorageType=accounting_storage/none", "",
+            *accounting, "",
         ]), encoding="utf-8")
         self.config_path.with_name("gres.conf").write_text(render_gres_config(self.inventory), encoding="utf-8")
 

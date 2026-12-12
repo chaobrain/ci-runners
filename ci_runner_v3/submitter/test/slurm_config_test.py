@@ -71,6 +71,8 @@ class Pool_ConfigTests(unittest.TestCase):
         selected, = Pool_ConstrainTasks(self.pool, [_pool_task(gpus=0)], "compute")
         self.assertEqual(selected["resources"]["partition"], "cpu")
         self.assertNotIn("gpu_type", selected["resources"])
+        selected, = Pool_ConstrainTasks(self.pool, [task], "compute", gpu_models={"l40": 1})
+        self.assertEqual(selected["resources"]["partition"], "gpu_b")
 
     def test_pool_rejects_invalid_limits_and_private_features(self):
         for settings in ({"cpus": 13}, {"memory": "25G"}, {"gpus": 4},
@@ -98,6 +100,11 @@ class Pool_ConfigTests(unittest.TestCase):
         self.assertEqual(self.config_path.read_bytes(), unchanged)
         self.assertEqual(self.pool.partitions["cpu"].gpus, 0)
 
+    def test_pool_requires_distinct_compute_accounts(self):
+        self.config_path.write_text(POOL_FIXTURE + '\n[pools.example.compute_accounts]\nalice="fixture"\nbob="FIXTURE"\n')
+        with self.assertRaisesRegex(ValueError, "dedicated"):
+            Pool_Load(self.config_path)
+
     def test_ci_pool_rejects_entire_gpu_workflow(self):
         context = {"pool": "example", "ci_checkout_dir": str(self.root), "repository_name": "repo",
                    "workflow_name": "cpu", "workflow_started_at": "20260101-000000"}
@@ -117,8 +124,8 @@ class Pool_ComputeAdmissionTests(unittest.IsolatedAsyncioTestCase):
             path = Path(temporary) / "slurm.toml"
             path.write_text(POOL_FIXTURE)
             scheduler = Mock(config=SimpleNamespace(native_pools=Pool_Load(path)))
-            admission = ComputeAdmission(scheduler, {"default_waiting_limit": 2})
-            policy = ComputePermission("fixture", "user", True, ("example",), (), (), 0, {}, 8, 20,
+            admission = ComputeAdmission(scheduler, {})
+            policy = ComputePermission("fixture", "user", True, ("example",), ("H100",), (), 2, {"h100": 1}, 8, 20,
                                        balance=0.001)
             permission = Mock(query_compute=AsyncMock(return_value=policy))
             request = {"type": "submit_compute", "token": "fixture-token", "workflow_context": {
@@ -131,7 +138,6 @@ class Pool_ComputeAdmissionTests(unittest.IsolatedAsyncioTestCase):
             permission.query_compute.assert_awaited_once_with("fixture-token", "example")
             self.assertEqual(plan.context.pool, "example")
             self.assertEqual(plan.task_limit, 8)
-            self.assertEqual(plan.user.waiting_limit, 2)
             self.assertEqual(len(plan.tasks), 2)
             scheduler.update_gpu_policy.assert_not_called()
             for balance in (0, -1, None):

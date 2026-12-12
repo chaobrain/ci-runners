@@ -27,6 +27,7 @@ if not Path(__file__).with_name("ci_pytest_progress.py").is_file():
 
 from archive_transfer import Archive_Extract
 from ci_pytest_progress import PytestProgress, read_job_pytest_events
+from slurm_gpu_quota import Quota_AssociationArgs, Quota_ConfigArgs, Quota_VerifyAssociation, Quota_VerifyConfig
 
 
 TERMINAL_STATES = {
@@ -36,6 +37,7 @@ TERMINAL_STATES = {
 ACCOUNTING_FIELDS = (
     "JobIDRaw,State%32,ExitCode,ElapsedRaw,AllocCPUS,AllocTRES%4096,NodeList%1024,Start,End,Partition,Comment%4096,JobName%4096"
 )
+ACTIVE_ALLOCATION_STATES = {"RUNNING", "COMPLETING", "SUSPENDED"}
 
 
 # Main Slurm operations
@@ -46,7 +48,6 @@ def Slurm_Submit(root, request, settings=None):
     if not source.is_dir() or source.is_symlink():
         raise ValueError("Workflow source must be staged on the shared filesystem")
     resources = request["resources"]
-    args = _slurm_resource_args(resources, settings)
     command = request["command"]
     if not isinstance(command, list) or not command or not all(isinstance(arg, str) for arg in command):
         raise ValueError("command must be a nonempty argv list")
@@ -67,6 +68,12 @@ def Slurm_Submit(root, request, settings=None):
                 return {"type": "submitted", **_executor_identity(request), **existing}
             return _executor_unknown(job_dir, request)
 
+        gpu_gres_type = None
+        submit_settings = settings
+        if request.get("source") == "compute" and resources["gpus"]:
+            account, gpu_gres_type = _slurm_compute_account(settings or {}, request)
+            submit_settings = {**settings, "account": account}
+        args = _slurm_resource_args(resources, submit_settings)
         result_dir = job_dir / "result"
         result_dir.mkdir(mode=0o700, exist_ok=True)
         manifest = {
@@ -78,6 +85,7 @@ def Slurm_Submit(root, request, settings=None):
             "source_dir": str(source), "result_dir": str(result_dir),
             "workflow_env_dir": str(root / "envs" / request["workflow_id"]),
             "gpu_model": partition.get("gpu_model") or resources.get("gpu_type") or resources.get("gpu_group"),
+            "gpu_gres_type": gpu_gres_type,
             "submitted_at": datetime.now().isoformat(timespec="seconds"),
         }
         _executor_write_json(manifest_path, manifest)
@@ -115,9 +123,13 @@ def Slurm_Submit(root, request, settings=None):
 
 def Slurm_Query(root, request, settings=None):
     directory = _executor_job_dir(root, request)
-    if not (directory / "task.json").is_file():
+    if not (directory / "task.json").is_file() and not request.get("settle_submission"):
         return _executor_unknown(directory, request)
     with _executor_lock(directory):
+        if (request.get("settle_submission") and not (directory / "task.json").is_file()
+                and not (directory / "refused.json").is_file()):
+            # Fence a delayed submit RPC before claiming that no job exists.
+            _executor_write_json(directory / "refused.json", {"error": "institutional submission did not arrive"})
         receipt = _executor_receipt(directory, request, settings)
         if receipt is None:
             return _executor_unknown(directory, request)
@@ -132,18 +144,23 @@ def Slurm_Query(root, request, settings=None):
         }
         try:
             queue = _executor_run(settings, "squeue", "--noheader", "--states=all",
-                                  f"--jobs={job_id}", "--format=%T|%N|%k")
+                                  f"--jobs={job_id}", "--format=%T|%N|%k|%r")
         except subprocess.CalledProcessError:
             queue = ""
+        active = None
         for line in queue.splitlines():
             fields = [value.strip() for value in line.split("|")]
-            if len(fields) < 2:
+            if len(fields) != 4:
                 continue
-            state, node = fields[:2]
-            if len(fields) > 2 and fields[2] != _executor_comment(request):
+            state, node, comment, reason = fields
+            if comment != _executor_comment(request):
                 continue
             if state not in TERMINAL_STATES:
-                return _executor_progress(directory, manifest, {**response, "state": state, "node": node})
+                active = {**response, "state": state, "node": node,
+                          "queue_reason": _slurm_queue_reason(reason) if state == "PENDING" else None}
+                if state not in ACTIVE_ALLOCATION_STATES:
+                    return _executor_progress(directory, manifest, active)
+                break
 
         # Absence from squeue is not proof of completion. Wait for accounting.
         # A confirmed terminal state and complete usage are separate facts.
@@ -155,6 +172,8 @@ def Slurm_Query(root, request, settings=None):
         except (OSError, subprocess.SubprocessError):
             if terminal is not None:
                 return terminal
+            if active is not None:
+                return _executor_progress(directory, manifest, active)
             raise
         for line in accounting.splitlines():
             fields = [value.strip() for value in line.split("|")]
@@ -180,8 +199,16 @@ def Slurm_Query(root, request, settings=None):
                 response = _executor_progress(directory, manifest, response)
                 _executor_write_json(directory / "terminal.json", response)
                 return response
-            return _executor_progress(directory, manifest, response)
-        return terminal or _executor_progress(directory, manifest, response)
+            if state in ACTIVE_ALLOCATION_STATES:
+                try:
+                    response["usage"] = _slurm_usage(manifest, elapsed, cpus, tres, start, end, actual_partition)
+                except ValueError:
+                    pass
+                else:
+                    if active is not None:
+                        active["usage"] = response["usage"]
+            return _executor_progress(directory, manifest, active or response)
+        return terminal or _executor_progress(directory, manifest, active or response)
 
 
 def Slurm_Cancel(root, request, settings=None):
@@ -230,6 +257,34 @@ def Slurm_Resources(settings=None):
         # Older Slurm output may not expose a detailed per-node view.
         nodes = []
     return {"type": "resources", "partitions": partitions, "nodes": nodes}
+
+
+def Slurm_PendingQueue(settings=None):
+    output = _executor_run(settings, "squeue", "--noheader", "--me", "--states=PENDING", "--format=%i|%k|%r")
+    jobs = []
+    identities = set()
+    for line in output.splitlines():
+        fields = line.split("|", 2)
+        if len(fields) != 3:
+            raise ValueError("incomplete institutional Slurm queue")
+        job_id, comment, reason = (field.strip() for field in fields)
+        match = re.fullmatch(r"workflow=([A-Za-z0-9_.-]+) task=([A-Za-z0-9_.-]+)", comment)
+        if match is None:
+            continue
+        workflow_id, task_id = map(_executor_path_segment, match.groups())
+        if (workflow_id, task_id) in identities or not re.fullmatch(r"[1-9]\d*", job_id):
+            raise ValueError("ambiguous institutional Slurm queue task")
+        identities.add((workflow_id, task_id))
+        jobs.append({"workflow_id": workflow_id, "task_id": task_id, "job_id": int(job_id),
+                     "reason": _slurm_queue_reason(reason)})
+    return {"type": "pending_queue", "jobs": jobs}
+
+
+def _slurm_queue_reason(reason):
+    code = reason.split(",", 1)[0]
+    if not code:
+        return None
+    return code if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", code) else "Other"
 
 
 # Executor entry points
@@ -381,6 +436,8 @@ def Executor_RPC(root, request, settings=None):
     try:
         if request["type"] == "resources":
             return Slurm_Resources(settings)
+        if request["type"] == "pending_queue":
+            return Slurm_PendingQueue(settings)
         return handlers[request["type"]](root, request, settings)
     except (KeyError, ValueError, TypeError, OSError, subprocess.SubprocessError) as error:
         if isinstance(request, dict) and request.get("type") == "task":
@@ -582,6 +639,9 @@ def _slurm_usage(manifest, elapsed, cpus, alloc_tres, start, end, actual_partiti
                    if key.startswith("gres/gpu:") and value.isdecimal()}
     gpu_count = int(tres["gres/gpu"]) if "gres/gpu" in tres else sum(gpu_entries.values())
     model = manifest.get("gpu_model")
+    gres_type = manifest.get("gpu_gres_type")
+    if gres_type and (gpu_count != manifest["resources"]["gpus"] or gpu_entries != {gres_type: gpu_count}):
+        raise ValueError("actual GPU allocation differs from the authorized request")
     expected_partition = manifest["resources"].get("partition")
     if actual_partition and expected_partition and actual_partition != expected_partition:
         raise ValueError("actual partition differs from the assigned partition")
@@ -657,6 +717,49 @@ def _executor_ci_venv(task):
     return python, pip_lock
 
 
+def _slurm_compute_account(settings, request):
+    user = _executor_path_segment(request.get("compute_user"))
+    account = settings.get("compute_accounts", {}).get(user)
+    if not account:
+        raise ValueError("institutional Slurm GPU quota account is unavailable")
+    resources = request["resources"]
+    partitions = settings.get("partitions", {})
+    selected = partitions[resources["partition"]]
+    model = selected["gpu_model"].casefold()
+    gres_type = (selected.get("gres_type") or settings.get("gpu_type") or "").casefold()
+    if not gres_type:
+        raise ValueError("institutional GPU partition requires a typed Slurm GRES")
+    policy = resources.get("_gpu_quota")
+    if (not isinstance(policy, dict) or type(policy.get("total")) is not int
+            or not isinstance(policy.get("models"), dict)):
+        raise ValueError("institutional GPU permission is unavailable")
+    limits = {key.casefold(): value for key, value in policy["models"].items()}
+    if (type(limits.get(model)) is not int or not 0 < resources["gpus"] <= limits[model]
+            or resources["gpus"] > policy["total"]):
+        raise ValueError("institutional GPU request exceeds permission limit")
+    model_by_gres = {}
+    gres_limits = {}
+    for partition in partitions.values():
+        name = partition.get("gpu_model")
+        gres = partition.get("gres_type") or settings.get("gpu_type")
+        if not name or not gres:
+            continue
+        name, gres = name.casefold(), _executor_path_segment(gres).casefold()
+        if model_by_gres.setdefault(gres, name) != name:
+            raise ValueError("institutional GPU models must use distinct Slurm GRES types")
+        if name in limits:
+            gres_limits[gres] = limits[name]
+    if sum(name == model for name in model_by_gres.values()) != 1:
+        raise ValueError("institutional GPU model must use a single Slurm GRES type")
+    try:
+        cluster = Quota_VerifyConfig(_executor_run(settings, *Quota_ConfigArgs()), models=gres_limits)
+        association = _executor_run(settings, *Quota_AssociationArgs(account, cluster))
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError("institutional Slurm GPU quota is unavailable") from None
+    Quota_VerifyAssociation(association, account, policy["total"], gres_limits)
+    return account, gres_type
+
+
 def _slurm_resource_args(resources, settings=None):
     cpus, gpus, minutes = (resources[key] for key in ("cpus", "gpus", "minutes"))
     if any(type(n) is not int for n in (cpus, gpus, minutes)) or cpus < 1 or gpus < 0 or minutes < 1:
@@ -723,6 +826,15 @@ def _executor_config(path):
         raise ValueError("Slurm command directory must be absolute")
     if settings.get("gpu_request", "gpus") not in ("gpus", "gres"):
         raise ValueError("invalid GPU request style")
+    accounts = settings.get("compute_accounts", {})
+    if not isinstance(accounts, dict):
+        raise ValueError("invalid institutional compute accounts")
+    for user, account in accounts.items():
+        _executor_path_segment(user)
+        _executor_path_segment(account)
+    names = {account.casefold() for account in accounts.values()}
+    if len(names) != len(accounts) or settings.get("account", "").casefold() in names:
+        raise ValueError("institutional compute accounts must be dedicated to one user")
     return root.resolve(), name, settings
 
 

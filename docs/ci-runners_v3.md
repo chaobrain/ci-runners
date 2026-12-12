@@ -176,7 +176,7 @@ TLS 是独立的跨设备通信安全机制，不属于用户 Token 权限认证
 
 提交者按上节配置个人 `~/.netrc`，并将凭据文件放在上传范围之外。管理员将 Token 摘要存入**独立权限服务**的私有 JSON 权限表。本地联调使用同级 `permission_server` 目录的 `server.py`，按照该目录的说明准备测试权限表并启动服务。控制器默认向 `http://127.0.0.1:8765/compute/permission` 发送 `{"type":"query_compute_permission","token":"..."}`；可用 `permission_server_url`、`permission_server_timeout` 调整地址和超时（秒）。每次提交或控制请求都远程认证，服务不可用时拒绝，不使用本地凭据回退。
 
-从旧版本升级时，先在权限服务中配置用户身份和授权，再从控制器 `compute_submitter.toml` 手动移除旧的 `token_sha256` 项。保留非凭据设置：`default_waiting_limit` 按认证后的用户名生效，`users.<提交者>.waiting_limit` 可覆盖默认值。可选的 `account` 由服务端传给 Slurm。`result_roots` 指定提交者可使用的结果父目录。没有本地用户名配置时使用默认等待上限及默认结果目录，不代表认证失败。部署不会覆盖已有配置。
+控制器按权限服务返回的用户身份校验提交。旧的 `default_waiting_limit` 和 `users.<提交者>.waiting_limit` 已停用。权限服务的 `task_limit` 限制同一提交者跨池的 Slurm PENDING 数。GPU 用户在 `users.<提交者>.account` 配置独立 Slurm Account。各池的 Slurm 使用 Account 上的 `GrpTRES` 限制实际分配的 GPU 总数和各 GPU 类型。机构池在 `compute_accounts` 中配置对应映射。`result_roots` 指定提交者可使用的结果父目录。部署保留现有配置文件。[排队与 GPU 配额设计](design.md)
 
 完成用户侧固定地址及可信证书配置后，在含 `run.py` 的项目目录中执行下面的命令（无需启动本地服务）。将 CLI 路径换成用户侧安装位置，将解释器路径换成计算节点上已备好依赖的可执行文件。
 
@@ -217,7 +217,7 @@ python3 "$COMPUTE_SUBMITTER_PATH" attach "$workflow_id"
 python3 "$COMPUTE_SUBMITTER_PATH" status                    # 管理员
 ```
 
-查询和取消返回一行 JSON。本人任务查询和接回终端以权限服务返回的 `user` 校验归属；仅 `cancel_task` 允许已认证管理员取消其他人的普通算例。`state` 区分排队、运行、取消、失败、超时和未知，`job_id` 在拿到 Slurm 回执前为空。`waiting` / `submitter_waiting` 表示等待名额，`user_task_count` / `task_remaining` 表示未完成 Task 总量及余量。`queue_position` 为当前全局 PENDING 队列按优先级排列的一基序号，非排队或未知时为空；它不保证执行顺序。`user-status` 仅查询授权节点并汇总本人并行数量、额度及设备使用状况。`history` 可选 Workflow ID，复用保留的调度日志及结果索引。
+查询和取消返回一行 JSON。本人任务查询和接回终端以权限服务返回的 `user` 校验归属；仅 `cancel_task` 允许已认证管理员取消其他人的普通算例。`state` 区分排队、运行、取消、失败、超时和未知，`job_id` 在拿到 Slurm 回执前为空。`queued` 和 `queue_reason` 来自 Slurm PENDING 队列。`user_pending_count` 与 `task_remaining` 表示本人当前排队数和可继续提交的数量。`user_task_count` 继续显示未完成任务数。`queue_position` 为当前全局 PENDING 队列按优先级排列的一基序号，非排队或未知时为空；它不保证执行顺序。`user-status` 仅查询授权节点并汇总本人并行数量、额度及设备使用状况。`history` 可选 Workflow ID，复用保留的调度日志及结果索引。
 
 管理 `status` 通过独立 `query_status_permission` 校验管理员 Token。Compute 和 CI Socket 两个入口均使用管理员个人 `~/.netrc`。CI 客户端从 `COMPUTE_SUBMITTER_CONFIG` 指定的文件读取 `controller_host`，默认使用 `~/.config/compute/compute_submitter.toml`。普通算例查询不返回他人 Task 详情。有效 Token 但撤销新算例使用权的用户仍可查看本人既有任务。GPU 额度用于单 Task 规格检查及实际占用展示，本阶段未实现 Slurm GPU 并发硬额度。
 

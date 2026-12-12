@@ -35,21 +35,25 @@ compute_config="$HOME/.config/compute/compute_submitter.toml"
 python3 "$compute_client" --config "$compute_config" query-workflow
 ```
 
-工作区提供 `query_queue.py` 时，可用 `python3 query_queue.py` 查看本人处于 `WAITING` 或 `QUEUED` 的任务。从列表中复制 `workflow_id` 和 `task_id` 即可操作指定任务。
+工作区提供 `query_queue.py` 时，可用 `python3 query_queue.py` 查看本人在各池 Slurm 排队的任务。列表包含 Slurm Job ID 和排队原因。从列表中复制 `workflow_id` 和 `task_id` 即可操作指定任务。
+
+`user_pending_count` 是本人跨算例池的 Slurm `PENDING` 任务数。`task_limit` 限制这一数量，任务获得分配后即释放排队名额。GPU 额度按各池实际分配的 GPU 计算。GPU 额度暂满的任务已取得 Slurm Job ID，可通过 `queue_reason` 确认排队原因。
 
 队列列表用分割线区分任务。通过同一用户环境的工作区 `submit.py` 发起的提交会显示完整入口路径和调用时间。记录保存在本机的 `$XDG_STATE_HOME/ComputeResource/submissions`，缺省使用 `~/.local/state/ComputeResource/submissions`。缺少本机记录时，入口显示 `未记录`，并显示能从 Workflow ID 取得的控制器受理时间。
 
 | CLI 命令 | 用途 |
 | --- | --- |
 | `query-workflow [workflow_id]` | 查询本人的活动工作流，也可指定一个工作流 |
-| `query <workflow_id> <task_id>` | 查询一个任务的状态、等待原因和队列位置 |
+| `query <workflow_id> <task_id>` | 查询一个任务的状态、Slurm 排队原因和队列位置 |
 | `query-queue <workflow_id>` | 查看指定工作流中各任务的队列位置，其中 `pending_count` 是整个算力池的 Slurm 排队数 |
-| `user-status` | 查看本人等待数量、任务和资源额度 |
+| `user-status` | 查看本人排队数量、排队余量和资源额度 |
 | `history [workflow_id]` | 查询本人的已结束工作流 |
 
 ## 提交任务
 
 CLI 和 SDK 使用相同的计划结构。`source.root` 是本地待打包目录，命令在计算节点解包后的目录中运行。`environment.python_path` 填计算节点上的解释器绝对路径。省略 `source.include` 时会打包整个目录，填写后只打包列出的相对路径。
+
+源码就绪后，控制器检查排队总量并向对应 Slurm 投递。`accepted` 表示控制器登记了此次提交。收到 Slurm Job ID 才能确认该任务已投递。如果超过排队上限，终态会给出原因。
 
 以下 `plan.json` 假定 `/path/to/job` 目录内有 `run.py`。
 

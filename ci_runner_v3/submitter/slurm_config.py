@@ -37,6 +37,7 @@ class Pool_Config:
     gpu_request: str = "gpus"
     partitions: dict[str, Partition_Config] = field(default_factory=dict)
     gpu_type: str | None = None
+    compute_accounts: dict[str, str] = field(default_factory=dict)
 
 
 def Pool_Load(path: Path | None) -> dict[str, Pool_Config]:
@@ -55,7 +56,7 @@ def Pool_MemoryMiB(memory: str) -> int:
     return (count + 1023) // 1024 if suffix == "K" else count * 1024 ** "MGTP".index(suffix)
 
 
-def Pool_ConstrainTasks(pool: Pool_Config, tasks: list[dict], source: str) -> list[dict]:
+def Pool_ConstrainTasks(pool: Pool_Config, tasks: list[dict], source: str, *, gpu_models=None) -> list[dict]:
     """Select a fixed permitted partition before registration, without reserving capacity."""
     normalized = []
     for task in tasks:
@@ -90,6 +91,7 @@ def Pool_ConstrainTasks(pool: Pool_Config, tasks: list[dict], source: str) -> li
                          if name in allowed and (source != "ci" or partition.ci)
                          and bool(gpus) == bool(partition.gpu_model)
                          and (model is None or model == partition.gpu_model.casefold())
+                         and (not gpus or gpu_models is None or gpus <= gpu_models.get(partition.gpu_model.casefold(), 0))
                          and cpus <= partition.cpus and memory <= partition.memory_mib and gpus <= partition.gpus), None)
         if selected is None:
             raise ValueError("task exceeds institutional pool resource limits or no permitted partition fits")
@@ -167,7 +169,7 @@ def _pool_parse(settings: dict) -> dict[str, Pool_Config]:
             raise ValueError("local is reserved for the private pool")
         if not isinstance(raw, dict) or set(raw) - {
             "ssh_target", "executor_root", "base_python_path", "slurm_bin_dir", "account",
-            "qos", "gpu_request", "gpu_type", "partitions",
+            "qos", "gpu_request", "gpu_type", "partitions", "compute_accounts",
         }:
             raise ValueError("invalid institutional pool configuration")
         target = raw["ssh_target"]
@@ -187,6 +189,15 @@ def _pool_parse(settings: dict) -> dict[str, Pool_Config]:
         for key in ("account", "qos", "gpu_type"):
             if key in raw:
                 path_component(raw[key])
+        accounts = raw.get("compute_accounts", {})
+        if not isinstance(accounts, dict):
+            raise ValueError("invalid institutional compute accounts")
+        for user, account in accounts.items():
+            path_component(user)
+            path_component(account)
+        account_names = {account.casefold() for account in accounts.values()}
+        if len(account_names) != len(accounts) or raw.get("account", "").casefold() in account_names:
+            raise ValueError("institutional compute accounts must be dedicated to one user")
         gpu_request = raw.get("gpu_request", "gpus")
         if gpu_request not in ("gpus", "gres"):
             raise ValueError("gpu_request must be gpus or gres")
@@ -210,5 +221,6 @@ def _pool_parse(settings: dict) -> dict[str, Pool_Config]:
                 raise ValueError("invalid GPU model or CI partition")
             partitions[partition] = Partition_Config(*limits, gpu_model=model, ci=ci, gres_type=gres_type)
         pools[name] = Pool_Config(name, target, **paths, account=raw.get("account"), qos=raw.get("qos"),
-                                  gpu_request=gpu_request, gpu_type=raw.get("gpu_type"), partitions=partitions)
+                                  gpu_request=gpu_request, gpu_type=raw.get("gpu_type"), partitions=partitions,
+                                  compute_accounts=accounts)
     return pools

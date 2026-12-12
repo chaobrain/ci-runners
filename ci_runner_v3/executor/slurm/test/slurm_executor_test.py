@@ -44,7 +44,18 @@ class SlurmExecutor_Tests(unittest.TestCase):
         self.job_dir = self.root / "jobs" / "wf" / "task-0"
 
     def _executor_submit(self):
-        with patch.object(slurm_executor, "_slurm_run", return_value="123;example") as run:
+        replies = ["123;example"]
+        if self.request.get("source") == "compute" and self.request["resources"]["gpus"]:
+            self.settings["compute_accounts"] = {"alice": "fixture-alice"}
+            self.settings["partitions"]["example-gpu"]["gres_type"] = "tesla"
+            self.request["compute_user"] = "alice"
+            self.request["resources"]["_gpu_quota"] = {"total": 2, "models": {"H100": 1}}
+            replies[:0] = [
+                "ClusterName = fixture\nAccountingStorageType = accounting_storage/slurmdbd\n"
+                "AccountingStorageEnforce = limits\nAccountingStorageTRES = gres/gpu,gres/gpu:tesla",
+                "fixture-alice|||gres/gpu=2,gres/gpu:tesla=1",
+            ]
+        with patch.object(slurm_executor, "_slurm_run", side_effect=replies) as run:
             response = slurm_executor.Slurm_Submit(self.root, self.request, self.settings)
         return response, run.call_args.args
 
@@ -79,6 +90,48 @@ class SlurmExecutor_Tests(unittest.TestCase):
         self.assertNotIn("--account=not-site-account", args)
         self.assertNotIn("--qos=not-site-qos", args)
         self.assertFalse(any(arg.startswith("--gpus=") for arg in args))
+
+    def test_executor_compute_uses_verified_account_and_typed_gpu(self):
+        self.request["source"] = "compute"
+        self.settings.update(account="example-account", gpu_request="gres")
+        response, args = self._executor_submit()
+        self.assertEqual(response["job_id"], 123)
+        self.assertIn("--account=fixture-alice", args)
+        self.assertIn("--gres=gpu:tesla:1", args)
+        self.assertNotIn("--account=example-account", args)
+
+    def test_executor_disabled_accounting_refuses_compute_gpu_before_submission(self):
+        self.request.update(type="task", source="compute", compute_user="alice")
+        self.request["resources"]["_gpu_quota"] = {"total": 2, "models": {"H100": 1}}
+        self.settings.update(compute_accounts={"alice": "fixture-alice"}, gpu_type="tesla")
+        config = "ClusterName = fixture\nAccountingStorageType = accounting_storage/none"
+        with patch.object(slurm_executor, "_slurm_run", return_value=config) as run:
+            response = slurm_executor.Executor_RPC(self.root, self.request, self.settings)
+        self.assertEqual(response["state"], "NOT_SUBMITTED")
+        self.assertIn("SlurmDBD", response["error"])
+        self.assertEqual([call.args[0] for call in run.call_args_list], ["scontrol"])
+        self.assertFalse((self.job_dir / "task.json").exists())
+
+    def test_executor_pending_queue_uses_owned_jobs_and_slurm_reason(self):
+        rows = "123|workflow=wf task=task-0|AssocGrpGRES\n124|unrelated|Priority"
+        with patch.object(slurm_executor, "_slurm_run", return_value=rows) as run:
+            response = slurm_executor.Executor_RPC(self.root, {"type": "pending_queue"}, self.settings)
+        self.assertEqual(response, {"type": "pending_queue", "jobs": [
+            {"job_id": 123, "workflow_id": "wf", "task_id": "task-0", "reason": "AssocGrpGRES"},
+        ]})
+        self.assertIn("--states=PENDING", run.call_args.args)
+        self.assertIn("--me", run.call_args.args)
+
+    def test_executor_running_query_uses_actual_allocation(self):
+        self._executor_submit()
+        queue = "RUNNING|node-example|workflow=wf task=task-0|None"
+        allocation = ("123|RUNNING|0:0|5|3|cpu=3,mem=2G,gres/gpu=1,gres/gpu:tesla=1|node-example|"
+                      "2026-12-10T10:00:00|Unknown|example-gpu|workflow=wf task=task-0")
+        with patch.object(slurm_executor, "_slurm_run", side_effect=[queue, allocation]):
+            response = slurm_executor.Slurm_Query(self.root, self.request, self.settings)
+        self.assertEqual(response["state"], "RUNNING")
+        self.assertEqual(response["usage"]["cpus"], 3)
+        self.assertEqual(response["usage"]["gpus"], {"H100": 1})
 
     def test_executor_query_completed_usage(self):
         self._executor_submit()
@@ -182,7 +235,7 @@ class SlurmExecutor_Tests(unittest.TestCase):
                 return ""
             if "--format=%i|%k" in args:
                 return "123|workflow=wf task=task-0"
-            return "PENDING|(null)|workflow=wf task=task-0"
+            return "PENDING|(null)|workflow=wf task=task-0|Resources"
 
         with patch.object(slurm_executor, "_slurm_run", side_effect=_executor_fake_slurm) as run:
             response = slurm_executor.Slurm_Submit(self.root, self.request, self.settings)
@@ -192,8 +245,16 @@ class SlurmExecutor_Tests(unittest.TestCase):
             recovered = slurm_executor.Slurm_Query(self.root, self.request, self.settings)
             self.assertEqual(recovered["job_id"], 123)
             self.assertEqual(recovered["state"], "PENDING")
+            self.assertEqual(recovered["queue_reason"], "Resources")
             self.assertEqual(slurm_executor.Slurm_Submit(self.root, self.request, self.settings)["job_id"], 123)
         self.assertEqual(sum(call.args[0] == "sbatch" for call in run.call_args_list), 1)
+
+    def test_executor_reconciliation_prevents_late_submission_after_missing_intent(self):
+        with patch.object(slurm_executor, "_slurm_run") as run:
+            response = slurm_executor.Slurm_Query(self.root, {**self.request, "settle_submission": True})
+            self.assertTrue(response["submission_refused"])
+            self.assertEqual(slurm_executor.Slurm_Submit(self.root, self.request, self.settings), response)
+        run.assert_not_called()
 
     def test_executor_sbatch_explicit_refusal_is_durable(self):
         rejected = subprocess.CalledProcessError(

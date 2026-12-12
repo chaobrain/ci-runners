@@ -9,7 +9,6 @@ tls_cert_file = "/path/to/controller-cert.pem"
 tls_key_file = "/path/to/controller-key.pem"
 # Optional maximum source TAR size (default 1 GiB).
 # max_package_bytes = 1073741824
-default_waiting_limit = 2
 permission_server_url = "http://127.0.0.1:8765/compute/permission"
 permission_server_timeout = 5
 # Required when reporting usage from an institutional pool. Keep the
@@ -20,6 +19,6 @@ permission_server_timeout = 5
 # Optional, non-credential overrides keyed by the authenticated user name.
 # Identity and resource authorization are managed by the permission server.
 # [users.example]
-# waiting_limit = 4
+# GPU-enabled users require an individual account with Slurm GrpTRES limits.
 # account = "example"
 # result_roots = ["/path/to/authorized/results"]

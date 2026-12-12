@@ -91,14 +91,14 @@ class ComputeAdmissionTests(unittest.TestCase):
         self.assertEqual(resources["_allowed_nodes"], ["node-b"])
         self.assertEqual(resources["_allowed_gpu_models_by_node"], {"node-b": {"rtx_3090": 2}})
 
-    def test_drain_or_unknown_not_eligible_but_allocated_is(self):
+    def test_slurm_controls_temporarily_unavailable_nodes_and_partitions(self):
         for state in ("IDLE+DRAIN", "IDLE+DYNAMIC_NORM+EXTERNAL+DRAIN",
                       "MIXED+FAIL", "DOWN", "UNKNOWN", "IDLE+NO_RESPOND"):
             self.snapshot["nodes"][0]["state"] = state
-            self.assertEqual(self.constrain()["_allowed_nodes"], ["node-b"])
+            self.assertEqual(self.constrain()["_allowed_nodes"], ["node-a", "node-b"])
         self.snapshot["nodes"][1]["state"] = "DOWN"
-        with self.assertRaises(ValueError):
-            self.constrain()
+        self.snapshot["_partition_records"]["gpu"]["State"] = "DOWN"
+        self.assertEqual(self.constrain()["_allowed_nodes"], ["node-a", "node-b"])
 
     def test_dynamic_normal_external_node_is_eligible(self):
         self.snapshot["nodes"][0]["state"] = "IDLE+DYNAMIC_NORM+EXTERNAL"

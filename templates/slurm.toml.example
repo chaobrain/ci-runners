@@ -8,7 +8,11 @@ base_python_path = "/path/to/python3"
 # account = "example"
 # qos = "example"
 gpu_request = "gpus" # or gres; configure for the actual cluster
-# gpu_type = "tesla" # actual GRES type, if required by the cluster
+# gpu_type = "tesla" # default GRES type when the pool has a single GPU model
+
+# Each account is dedicated to one authenticated Compute user in this Slurm.
+# [pools.institution.compute_accounts]
+# compute_user = "dedicated_account"
 
 [pools.institution.partitions.c_2T]
 cpus = 36
@@ -22,7 +26,7 @@ memory_mib = 24576
 gpus = 3
 gpu_model = "H100"
 ci = false
-# gres_type = "tesla"
+gres_type = "h100"
 
 [pools.institution.partitions.g_l40]
 cpus = 12
@@ -30,4 +34,4 @@ memory_mib = 24576
 gpus = 3
 gpu_model = "L40"
 ci = false
-# gres_type = "tesla"
+gres_type = "l40"

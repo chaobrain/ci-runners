@@ -20,7 +20,7 @@ TASK_FIELDS = (
     "task_id", "job_id", "state", "executor_name", "requested_resources", "allocation",
     "queue_seconds", "elapsed_seconds", "progress", "exit_code", "error", "result_dir",
     "allocation_started_at", "allocation_ended_at", "worker_started_at", "deadline_epoch",
-    "hard_deadline_epoch", "wait_reason", "gpu_committed",
+    "hard_deadline_epoch", "queue_reason", "wait_reason", "gpu_committed",
 )
 HISTORY_TASK_FIELDS = TASK_FIELDS
 
@@ -34,8 +34,19 @@ def own_live(scheduler, user):
             if workflow.source == "compute" and workflow.submitter == user}
 
 
-def waiting_count(scheduler, user):
-    return len(scheduler.waiting_by_submitter.get(user, ()))
+async def _queue_pending(scheduler, user):
+    """Take one ownership-scoped Slurm snapshot for counts and task projections."""
+    try:
+        return {(row["workflow_id"], row["task_id"]): row
+                for row in await scheduler.Compute_Pending(user)}
+    except READ_ERRORS:
+        return None
+
+
+def _queue_quota(pending, limit):
+    count = None if pending is None else len(pending)
+    return {"user_pending_count": count, "submitter_waiting": count, "task_limit": limit,
+            "task_remaining": None if count is None else max(0, limit - count)}
 
 
 def find_workflow(scheduler, workflow_id, user):
@@ -77,8 +88,8 @@ def historical_task_status(scheduler, history, task_id):
     for key in ("queue_seconds", "elapsed_seconds", "allocation_started_at", "allocation_ended_at",
                 "worker_started_at", "deadline_epoch", "hard_deadline_epoch", "wait_reason"):
         fields.setdefault(key, None)
-    return {**fields, "workflow_id": history["workflow_id"], "waiting": False,
-            "submitter_waiting": waiting_count(scheduler, history["user"]), "queue_position": None}
+    return {**fields, "workflow_id": history["workflow_id"], "waiting": False, "queued": False,
+            "user_pending_count": None, "submitter_waiting": None, "queue_position": None, "queue_reason": None}
 
 
 def _workflow_pool(workflow, record=None):
@@ -113,35 +124,48 @@ async def positions_or_unknown(scheduler, pool="local"):
         return {}
 
 
-def project_live_task(scheduler, workflow, task_id, positions):
+def _queue_project(status, pending, positions):
+    row = pending.get((status["workflow_id"], status["task_id"])) if pending is not None else None
+    queued = None if pending is None else row is not None
+    state = status["state"]
+    if queued and state not in TERMINAL_TASK_STATES and state != "CANCELLING":
+        state = "QUEUED"
+    elif not queued and state == "QUEUED":
+        # The controller's last poll can lag behind allocation or cancellation.
+        state = "UNKNOWN"
+    reason = row.get("reason") if row else None
+    job_id = row["job_id"] if row else status.get("job_id")
+    count = None if pending is None else len(pending)
+    return {**status, "state": state, "job_id": job_id, "queued": queued, "waiting": queued,
+            "queue_reason": reason, "wait_reason": reason,
+            "user_pending_count": count, "submitter_waiting": count,
+            "queue_position": positions.get(str(job_id)) if queued else None}
+
+
+def _task_live(scheduler, workflow, task_id):
     if path_component(task_id) not in workflow.compute_tasks:
         raise ValueError(NOT_FOUND)
     status = scheduler.compute_task_status(workflow, task_id)
     if _workflow_pool(workflow) != "local":
         status = {**status, "pool": _workflow_pool(workflow)}
-    return {**status, "queue_position": positions.get(str(status["job_id"]))
-            if status["state"] == "QUEUED" else None}
+    return status
 
 
 async def query_task_status(scheduler, workflow, task_id):
     # Do not issue even a read-only queue command for a missing task.
-    if path_component(task_id) not in workflow.compute_tasks:
-        raise ValueError(NOT_FOUND)
-    status = scheduler.compute_task_status(workflow, task_id)
-    pool = _workflow_pool(workflow)
-    positions = await positions_or_unknown(scheduler, pool) if status["state"] == "QUEUED" else {}
-    if pool != "local":
-        status = {**status, "pool": pool}
-    return {**status, "queue_position": positions.get(str(status["job_id"]))
-            if status["state"] == "QUEUED" else None}
+    status = _task_live(scheduler, workflow, task_id)
+    pending = await _queue_pending(scheduler, workflow.submitter)
+    positions = (await positions_or_unknown(scheduler, _workflow_pool(workflow))
+                 if pending and (workflow.workflow_id, task_id) in pending else {})
+    return _queue_project(status, pending, positions)
 
 
-def workflow_tasks(scheduler, workflow, record, positions):
+def workflow_tasks(scheduler, workflow, record, pending, positions):
     if workflow is not None:
-        return [project_live_task(scheduler, workflow, task["task_id"], positions)
-                for task in workflow.tasks]
-    return [historical_task_status(scheduler, record, task["task_id"])
-            for task in record["task_list"]]
+        tasks = [_task_live(scheduler, workflow, task["task_id"]) for task in workflow.tasks]
+    else:
+        tasks = [historical_task_status(scheduler, record, task["task_id"]) for task in record["task_list"]]
+    return [_queue_project(task, pending, positions) for task in tasks]
 
 
 def active_workflows(scheduler, user):
@@ -176,12 +200,14 @@ def job_holds_resources(scheduler, job, workflow):
                      or job.slurm_job_id in scheduler.exclusive_node_owners.values())))
 
 
-def live_usage(scheduler, user):
+def live_usage(scheduler, user, pending):
     """Current ordinary Task usage; unconfirmed allocations stay unknown."""
     running = []
     totals = Counter()
     model_totals = Counter()
-    unknown = (any(record["user"] == user and record.get("pool", "local") == "local" and record["unreleased_task_ids"]
+    queued = pending or {}
+    unknown = (any(record["user"] == user and record.get("pool", "local") == "local"
+                   and any((record["workflow_id"], task_id) not in queued for task_id in record["unreleased_task_ids"])
                    for record in scheduler.recovered_workflows.values())
                or any(owner == user for owner, _ in scheduler.legacy_unverified_tasks.values()))
     unknown_cpu = unknown_ram = unknown_gpu = unknown_model = bool(unknown)
@@ -191,6 +217,8 @@ def live_usage(scheduler, user):
         running_ids = []
         for task in workflow.tasks:
             task_id = task["task_id"]
+            if (workflow.workflow_id, task_id) in queued:
+                continue
             record = workflow.compute_tasks[task_id]
             job = scheduler.slurm_jobs_by_id.get(record.job_id)
             resources = task["resources"]
@@ -222,6 +250,8 @@ def live_usage(scheduler, user):
                 unknown_ram = True
             else:
                 totals["memory_mib"] += ram
+            if job.allocation_released:
+                continue
             if gpu_ids is None:
                 unknown_gpu = unknown_model = True
                 continue
@@ -353,68 +383,64 @@ def project_nodes(scheduler, nodes, *, public=False):
     return projected
 
 
-async def _pool_user_status(scheduler, permission, pool):
+async def _pool_user_status(scheduler, permission, pool, pending):
     """Report site capacity separately from this user's verified allocation facts."""
     _pool_check(scheduler, pool)
     user = permission.user
     visible = permission.compute_enabled and pool in permission.allowed_pools
     snapshot = await scheduler.native.Pool_Status(pool) if visible else {}
     partitions = snapshot.get("partitions", {})
-    model_limits = Counter()
-    model_remaining = Counter()
-    for row in partitions.values():
-        if row["gpu_model"]:
-            model_limits[row["gpu_model"]] += row["limit"]["gpus"]
-            model_remaining[row["gpu_model"]] += row["remaining"]["gpus"]
+    queued = pending or {}
     running = []
     unknown_cpu = unknown_gpu = unknown_memory = False
     totals = Counter()
     models = Counter()
-    commitments = Counter()
     for row in scheduler.native.records.values():
         if row["pool"] != pool or row["user"] != user or row["source"] != "compute" or row["terminal"]:
             continue
+        if (row["workflow_id"], row["task_id"]) in queued:
+            continue
         resources = row["resources"]
-        if row["reserved"]:
-            if resources.get("gpu_type"):
-                commitments[resources["gpu_type"]] += resources["gpus"]
-            usage = row.get("usage")
-            if usage is None:
-                unknown_cpu = unknown_memory = True
-                if resources.get("gpus"):
-                    unknown_gpu = True
-            else:
-                totals.update(cpu=usage["cpus"], memory_mib=usage["memory_mib"])
-                models.update(usage["gpus"])
+        usage = row.get("usage")
+        if usage and not usage.get("ended_at"):
+            totals.update(cpu=usage["cpus"], memory_mib=usage["memory_mib"])
+            models.update({model.casefold(): count for model, count in usage["gpus"].items()})
+        elif usage is None and (row["job_id"] is not None or row["state"] in {"SUBMITTING", "RECONCILING", "UNKNOWN"}):
+            unknown_cpu = unknown_memory = True
+            if resources.get("gpus"):
+                unknown_gpu = True
         if row["state"] == "RUNNING":
             running.append((row["workflow_id"], row["task_id"]))
     running_by_workflow = defaultdict(list)
     for workflow_id, task_id in running:
         running_by_workflow[workflow_id].append(task_id)
-    task_count = scheduler.user_task_count(user)
+    gpu_used = None if unknown_gpu else sum(models.values())
+    model_used = None if unknown_gpu else dict(models)
+    gpu_remaining = None if unknown_gpu else max(0, permission.gpu_limit - gpu_used)
+    model_remaining = None if unknown_gpu else {model: max(0, limit - models[model.casefold()])
+                                                for model, limit in permission.gpu_model_limits.items()}
     return {"type": "user_status", "user": user, "pool": pool, "compute_enabled": permission.compute_enabled,
-            "allowed_pools": list(permission.allowed_pools), "allowed_gpu_models": list(model_limits),
+            "allowed_pools": list(permission.allowed_pools), "allowed_gpu_models": list(permission.allowed_gpu_models),
             "allowed_nodes": list(permission.allowed_nodes), "observed_at": snapshot.get("observed_at", observed_at()),
-            "balance": permission.balance, "task_limit": permission.task_limit,
-            "max_task_minutes": permission.max_task_minutes, "user_task_count": task_count,
-            "task_remaining": max(0, permission.task_limit - task_count), "submitter_waiting": waiting_count(scheduler, user),
+            "balance": permission.balance, "max_task_minutes": permission.max_task_minutes,
+            "user_task_count": scheduler.user_task_count(user), **_queue_quota(pending, permission.task_limit),
             "running_task_count": len(running), "running_workflow_count": len(running_by_workflow),
             "running_workflows": [{"workflow_id": workflow_id, "task_count": len(task_ids), "task_ids": task_ids}
                                   for workflow_id, task_ids in running_by_workflow.items()],
             "cpu_used": None if unknown_cpu else totals["cpu"], "memory_used_mib": None if unknown_memory else totals["memory_mib"],
-            "gpu_used": None if unknown_gpu else sum(models.values()), "gpu_model_used": None if unknown_gpu else dict(models),
-            "gpu_limit": sum(model_limits.values()), "gpu_model_limits": dict(model_limits),
-            "gpu_committed": sum(commitments.values()), "gpu_model_committed": dict(commitments),
-            "gpu_policy_source": "pool_capacity",
-            "gpu_remaining": sum(model_remaining.values()), "gpu_model_remaining": dict(model_remaining),
-            "gpu_dispatch_remaining": sum(model_remaining.values()), "gpu_model_dispatch_remaining": dict(model_remaining),
+            "gpu_used": gpu_used, "gpu_model_used": model_used,
+            "gpu_limit": permission.gpu_limit, "gpu_model_limits": permission.gpu_model_limits,
+            "gpu_committed": gpu_used, "gpu_model_committed": model_used,
+            "gpu_policy_source": "permission_service",
+            "gpu_remaining": gpu_remaining, "gpu_model_remaining": model_remaining,
+            "gpu_dispatch_remaining": gpu_remaining, "gpu_model_dispatch_remaining": model_remaining,
             "partitions": partitions, "nodes": snapshot.get("nodes", []),
             "executor_connected": snapshot.get("executor_connected", False)}
 
 
-async def query_user_status(scheduler, permission, pool="local"):
+async def _user_status(scheduler, permission, pool, pending):
     if pool != "local":
-        return await _pool_user_status(scheduler, permission, pool)
+        return await _pool_user_status(scheduler, permission, pool, pending)
     user = permission.user
     names = (set(permission.allowed_nodes) & scheduler.config.executor_names
              if permission.compute_enabled and "local" in permission.allowed_pools else set())
@@ -429,16 +455,14 @@ async def query_user_status(scheduler, permission, pool="local"):
             nodes = [unknown_node(name) for name in sorted(names)]
 
     public_nodes = project_nodes(scheduler, nodes, public=True)
-    running, usage = live_usage(scheduler, user)
+    running, usage = live_usage(scheduler, user, pending)
     gpu_used = usage["gpu_used"]
     gpu_model_used = usage["gpu_model_used"]
-    task_count = scheduler.user_task_count(user)
     return {"type": "user_status", "user": user, "compute_enabled": permission.compute_enabled,
             "allowed_pools": list(permission.allowed_pools), "allowed_gpu_models": list(permission.allowed_gpu_models),
             "allowed_nodes": list(permission.allowed_nodes), "observed_at": observed_at(),
-            "task_limit": permission.task_limit, "max_task_minutes": permission.max_task_minutes, "user_task_count": task_count,
-            "task_remaining": max(0, permission.task_limit - task_count),
-            "submitter_waiting": waiting_count(scheduler, user),
+            "max_task_minutes": permission.max_task_minutes, "user_task_count": scheduler.user_task_count(user),
+            **_queue_quota(pending, permission.task_limit),
             "running_task_count": sum(row["task_count"] for row in running),
             "running_workflow_count": len(running), "running_workflows": running,
             "gpu_limit": permission.gpu_limit, "gpu_model_limits": permission.gpu_model_limits,
@@ -459,7 +483,7 @@ async def query_compute(scheduler, permission, request):
     if pool_filter is not None:
         _pool_check(scheduler, pool_filter)
     if action == "query_user_status":
-        return await query_user_status(scheduler, permission, pool_filter or "local")
+        return await _user_status(scheduler, permission, pool_filter or "local", await _queue_pending(scheduler, user))
     if action == "query_history":
         if workflow_id is not None:
             record = load_history(scheduler, workflow_id, user)
@@ -483,13 +507,22 @@ async def query_compute(scheduler, permission, request):
                          if _workflow_pool(workflow, record) == pool_filter]
             if workflow_id is not None and not workflows:
                 raise ValueError(NOT_FOUND)
-        return {"type": "workflows", "workflows": await project_workflows(scheduler, workflows)}
+        pending = await _queue_pending(scheduler, user)
+        return {"type": "workflows", **_queue_quota(pending, permission.task_limit),
+                "workflows": await project_workflows(scheduler, workflows, pending)}
 
     workflow, record = find_workflow(scheduler, workflow_id, user)
     if action == "query_task":
         task_id = request["task_id"]
-        result = (await query_task_status(scheduler, workflow, task_id) if workflow is not None
-                  else historical_task_status(scheduler, record, task_id))
+        if workflow is not None:
+            result = await query_task_status(scheduler, workflow, task_id)
+        else:
+            result = historical_task_status(scheduler, record, task_id)
+            if not record["finished"]:
+                pending = await _queue_pending(scheduler, user)
+                positions = (await positions_or_unknown(scheduler, _workflow_pool(workflow, record))
+                             if pending and (workflow_id, task_id) in pending else {})
+                result = _queue_project(result, pending, positions)
         return {"type": "task", **result}
     if action == "query_queue":
         pool = _workflow_pool(workflow, record)
@@ -497,13 +530,17 @@ async def query_compute(scheduler, permission, request):
             queue = await _pool_queue(scheduler, pool)
         except READ_ERRORS:
             raise ValueError("Slurm queue status unavailable") from None
-        tasks = workflow_tasks(scheduler, workflow, record, _pool_positions(queue))
+        pending = await _queue_pending(scheduler, user)
+        tasks = workflow_tasks(scheduler, workflow, record, pending, _pool_positions(queue))
         jobs = queue["jobs"]
+        pending_count = (sum(job["state"] == "PENDING" for job in jobs)
+                         if queue.get("pending_known", True) else None)
         result = {"type": "queue", "workflow_id": workflow_id, "observed_at": queue["observed_at"],
-                "job_count": len(jobs), "pending_count": sum(job["state"] == "PENDING" for job in jobs),
+                "job_count": len(jobs) if pending_count is not None else None, "pending_count": pending_count,
                 "running_count": sum(job["state"] == "RUNNING" for job in jobs), "task_count": len(tasks),
-                "user_task_count": scheduler.user_task_count(user), "task_limit": permission.task_limit,
-                "task_list": [{key: task[key] for key in ("task_id", "job_id", "state", "queue_position")}
+                "user_task_count": scheduler.user_task_count(user), **_queue_quota(pending, permission.task_limit),
+                "task_list": [{key: task[key] for key in ("task_id", "job_id", "state", "queued", "queue_reason",
+                                                          "queue_position")}
                               for task in tasks]}
         if pool != "local":
             result["pool"] = pool
@@ -511,15 +548,17 @@ async def query_compute(scheduler, permission, request):
     raise ValueError("invalid compute query")
 
 
-async def project_workflows(scheduler, workflows):
-    pools = list(dict.fromkeys(_workflow_pool(workflow, record)
-                               for workflow, record in workflows if workflow is not None))
+async def project_workflows(scheduler, workflows, pending):
+    workflow_ids = {workflow.workflow_id if workflow is not None else record["workflow_id"]
+                    for workflow, record in workflows}
+    pools = sorted({row.get("pool", "local") for row in (pending or {}).values()
+                    if row["workflow_id"] in workflow_ids})
     positions = dict(zip(pools, await asyncio.gather(*(positions_or_unknown(scheduler, pool) for pool in pools))))
     results = []
     for workflow, record in workflows:
         pool = _workflow_pool(workflow, record)
         row = {"workflow_id": workflow.workflow_id if workflow is not None else record["workflow_id"],
-               "task_list": workflow_tasks(scheduler, workflow, record, positions.get(pool, {}))}
+               "task_list": workflow_tasks(scheduler, workflow, record, pending, positions.get(pool, {}))}
         if pool != "local":
             row["pool"] = pool
         results.append(row)
@@ -550,10 +589,11 @@ async def query_user_info(scheduler, requester, permission, request):
     policy = asdict(permission)
     if policy.get("balance") is None:
         policy.pop("balance", None)
+    pending = await _queue_pending(scheduler, permission.user)
     return {"type": "user_info", "requester": requester, "user": permission.user,
             "permission": policy,
-            "status": await query_user_status(scheduler, permission, pool_filter or "local"),
-            "active_workflows": await project_workflows(scheduler, workflows),
+            "status": await _user_status(scheduler, permission, pool_filter or "local", pending),
+            "active_workflows": await project_workflows(scheduler, workflows, pending),
             "history": {"workflows": [history_projection(row) for row in page[:limit]], "next_cursor": next_cursor}}
 
 
@@ -617,7 +657,8 @@ async def cancel_user_tasks(scheduler, user):
     return {"type": "cancel_user_tasks", "accepted": True, "user_id": user, "tasks": outcomes, "counts": counts}
 
 
-def status_workflows(scheduler, pool="local"):
+def status_workflows(scheduler, pool, queue):
+    reasons = {str(job["job_id"]): job.get("reason") for job in queue if job["state"] == "PENDING"}
     rows = []
     for workflow in scheduler.workflows_by_id.values():
         if workflow.workflow_phase == "FINISHED" or _workflow_pool(workflow) != pool:
@@ -637,8 +678,11 @@ def status_workflows(scheduler, pool="local"):
                 snapshot = jobs[task_id].snapshot()
             else:
                 snapshot = {"task_id": task_id, "job_id": None, "state": "WAITING"}
-            tasks.append({key: snapshot[key] for key in ("task_id", "job_id", "state", "wait_reason", "gpu_committed",
+            tasks.append({key: snapshot[key] for key in ("task_id", "job_id", "state", "gpu_committed",
                                                          "allocation", "allocation_started_at", "allocation_ended_at") if key in snapshot})
+            if workflow.source == "compute":
+                reason = reasons.get(str(snapshot["job_id"]))
+                tasks[-1].update(queue_reason=reason, wait_reason=reason)
             if pool != "local":
                 tasks[-1]["node"] = snapshot.get("node")
         rows.append({"workflow_id": workflow.workflow_id, "user": workflow.submitter,
@@ -684,7 +728,7 @@ async def query_status(scheduler, permission_client, request):
             snapshot["nodes"] = project_nodes(scheduler, snapshot["nodes"])
         else:
             snapshot = {"version": 1, **await scheduler.native.Pool_Status(pool)}
-        snapshot["workflows"] = status_workflows(scheduler, pool)
+        snapshot["workflows"] = status_workflows(scheduler, pool, snapshot["jobs"])
     except READ_ERRORS:
         return {"type": "status", "success": False, "error": "Slurm resource status unavailable"}
     return {"type": "status", "success": True, "snapshot": snapshot}

@@ -85,15 +85,17 @@ class Native_Scheduler:
             "allocation_ended_at": usage.get("ended_at"), "allocation_end_observed_at": record.get("ended_observed"),
             "worker_started_at": record.get("worker_started_at"),
             "deadline_epoch": None, "hard_deadline_epoch": None,
-            "gpu_committed": {resources["gpu_type"]: resources["gpus"]}
-            if record["reserved"] and resources.get("gpus") and resources.get("gpu_type") else {},
+            "queue_reason": record.get("queue_reason") if state == "QUEUED" else None,
+            "wait_reason": record.get("queue_reason") if state == "QUEUED" else None,
+            "gpu_committed": usage.get("gpus", {}) if not record["terminal"] else {},
         }
 
     def Pool_Commitments(self, pool, partition):
         cpus = memory = gpus = 0
         for record in self.records.values():
             resources = record["resources"]
-            if record["pool"] == pool and record["reserved"] and resources["partition"] == partition:
+            if (record["pool"] == pool and record["source"] == "ci" and record["reserved"]
+                    and resources["partition"] == partition):
                 cpus += resources["cpus"]
                 memory += Pool_MemoryMiB(resources["memory"])
                 gpus += resources["gpus"]
@@ -109,11 +111,13 @@ class Native_Scheduler:
 
     async def Pool_Status(self, pool):
         configured = self.config.native_pools[pool]
-        site = None
-        try:
-            site = await self.Scheduler_RPC(pool, {"type": "resources"})
-        except _ERRORS:
-            pass
+        site, pending = await asyncio.gather(
+            self.Scheduler_RPC(pool, {"type": "resources"}), self.Scheduler_Pending(pool),
+            return_exceptions=True,
+        )
+        site = None if isinstance(site, Exception) else site
+        pending_known = not isinstance(pending, Exception)
+        pending = pending if pending_known else []
         partitions = {}
         for name, capacity in configured.partitions.items():
             committed = self.Pool_Commitments(pool, name)
@@ -121,13 +125,39 @@ class Native_Scheduler:
             partitions[name] = {"limit": limit, "committed": committed,
                                 "remaining": {key: max(0, limit[key] - committed[key]) for key in limit},
                                 "gpu_model": capacity.gpu_model, "ci": capacity.ci}
-        jobs = [{"job_id": str(row["job_id"]), "state": "PENDING" if row["state"] == "QUEUED" else row["state"],
-                 "partitions": [row["resources"]["partition"]], "workflow_id": row["workflow_id"],
-                 "task_id": row["task_id"]}
-                for row in self.records.values() if row["pool"] == pool and not row["terminal"] and row["job_id"]]
+        jobs = []
+        pending_tasks = {(row["workflow_id"], row["task_id"]) for row in pending}
+        for row in pending:
+            record = self.Scheduler_Record(row["workflow_id"], row["task_id"])
+            if record is not None and record["pool"] == pool and not record["terminal"]:
+                jobs.append({**row, "job_id": str(row["job_id"]), "state": "PENDING",
+                             "partitions": [record["resources"]["partition"]]})
+        for row in self.records.values():
+            if (row["pool"] == pool and not row["terminal"] and row["job_id"] and row["state"] != "QUEUED"
+                    and (row["workflow_id"], row["task_id"]) not in pending_tasks):
+                jobs.append({"job_id": str(row["job_id"]), "state": row["state"],
+                             "partitions": [row["resources"]["partition"]], "workflow_id": row["workflow_id"],
+                             "task_id": row["task_id"]})
         return {"pool": pool, "observed_at": utc_now(), "partitions": partitions,
                 "jobs": jobs, "nodes": (site or {}).get("nodes", []), "site": site,
-                "executor_connected": site is not None}
+                "executor_connected": site is not None, "pending_known": pending_known}
+
+    async def Scheduler_Pending(self, pool):
+        response = await self.Scheduler_RPC(pool, {"type": "pending_queue"})
+        rows = response.get("jobs")
+        if response.get("type") != "pending_queue" or not isinstance(rows, list):
+            raise ValueError("invalid institutional Slurm queue")
+        identities = set()
+        for row in rows:
+            if (not isinstance(row, dict) or set(row) != {"workflow_id", "task_id", "job_id", "reason"}
+                    or type(row["job_id"]) is not int or row["job_id"] <= 0
+                    or row["reason"] is not None and not isinstance(row["reason"], str)):
+                raise ValueError("invalid institutional Slurm queue task")
+            key = path_component(row["workflow_id"]), path_component(row["task_id"])
+            if key in identities:
+                raise ValueError("duplicate institutional Slurm queue task")
+            identities.add(key)
+        return rows
 
     async def Scheduler_Transfer(self, pool, *args, stdin=None, stdout=None, timeout=120):
         process = await asyncio.create_subprocess_exec(
@@ -182,7 +212,7 @@ class Native_Scheduler:
             self._update(record, cancel_requested=True)
         if compute is not None:
             compute.cancel_requested = True
-            if record is None or not record["reserved"] and record["job_id"] is None:
+            if record is None or not record.get("submitted_at") and record["job_id"] is None:
                 self.scheduler.finish_unsubmitted_task(workflow, task_id, "CANCELLED")
         self.scheduler.append_event(workflow, "cancel_requested", task_id=task_id,
                                     job_id=record["job_id"] if record else None)
@@ -260,7 +290,8 @@ class Native_Scheduler:
         record = {"pool": workflow.context.pool, "workflow_id": workflow.workflow_id,
                   "task_id": task["task_id"], "user": workflow.submitter, "source": workflow.source,
                   "resources": task["resources"], "result_root": str(workflow.workflow_result_dir),
-                  "job_id": None, "terminal": False, "reserved": False, "state": "WAITING",
+                  "job_id": None, "terminal": False, "reserved": False,
+                  "state": "PREPARING" if workflow.source == "compute" else "WAITING",
                   "cancel_requested": False, "console_offset": 0, "report_state": None,
                   "usage_reported": False, "cleanup_done": False}
         self._update(record)
@@ -290,16 +321,17 @@ class Native_Scheduler:
 
     async def _state(self, workflow, record, **fields):
         old = record["state"]
+        old_reason = record.get("queue_reason")
         self._update(record, **fields)
         compute = workflow.compute_tasks.get(record["task_id"])
         if compute is not None:
             compute.state = record["state"]
             compute.job_id = record["job_id"]
             compute.error = record.get("error")
-            compute.wait_reason = "POOL_CAPACITY" if record["state"] == "WAITING" else None
         if record["job_id"] is not None and record["job_id"] not in workflow.slurm_job_ids:
             workflow.slurm_job_ids.append(record["job_id"])
-        if record["state"] != old or "job_id" in fields or fields.get("terminal"):
+        if (record["state"] != old or old_reason != record.get("queue_reason")
+                or "job_id" in fields or fields.get("terminal")):
             try:
                 self.scheduler.append_event(workflow, "task_state", task_id=record["task_id"],
                                             job_id=record["job_id"], state=record["state"],
@@ -340,8 +372,26 @@ class Native_Scheduler:
             for row in rows:
                 await self._unsubmitted(workflow, row, "FAILED", "institutional source preparation failed")
         else:
-            await asyncio.gather(*(self._run_task(workflow, task, row)
-                                   for task, row in zip(workflow.tasks, rows)))
+            if workflow.source == "compute":
+                async def submit():
+                    for task, row in zip(workflow.tasks, rows):
+                        await self._submit_task(workflow, task, row)
+
+                try:
+                    await self.scheduler.Compute_SubmitBatch(workflow, submit)
+                except _ERRORS as exc:
+                    for row in rows:
+                        if not row["terminal"] and not row.get("submitted_at"):
+                            cancelled = workflow.cancelled or row["cancel_requested"]
+                            await self._unsubmitted(workflow, row, "CANCELLED" if cancelled else "FAILED",
+                                                    None if cancelled else str(exc))
+                for row in rows:
+                    if not row["terminal"] and not row.get("submitted_at"):
+                        await self._unsubmitted(workflow, row, "CANCELLED")
+                await asyncio.gather(*(self._monitor(workflow, row) for row in rows if not row["terminal"]))
+            else:
+                await asyncio.gather(*(self._run_task(workflow, task, row)
+                                       for task, row in zip(workflow.tasks, rows)))
         if attempted and all(row["job_id"] is None or row.get("report_state") == "COLLECTED" for row in rows):
             try:
                 await self.Scheduler_Transfer(workflow.context.pool, "cleanup-source", workflow.workflow_id)
@@ -351,37 +401,51 @@ class Native_Scheduler:
         await self.Workflow_Finalize(workflow)
 
     async def _run_task(self, workflow, task, record):
-        compute = workflow.compute_tasks.get(record["task_id"])
         while not record["reserved"]:
-            if workflow.journal_failed or workflow.cancelled or record["cancel_requested"] or compute is not None and compute.cancel_requested:
+            if workflow.journal_failed or workflow.cancelled or record["cancel_requested"]:
                 await self._unsubmitted(workflow, record, "FAILED" if workflow.journal_failed else "CANCELLED")
                 return
             if self._try_reserve(record):
                 break
-            if compute is not None:
-                compute.wait_reason = "POOL_CAPACITY"
             await asyncio.sleep(self.config.poll_interval)
-        await self._state(workflow, record, state="SUBMITTING")
+        await self._submit_task(workflow, task, record)
+        if not record["terminal"]:
+            await self._monitor(workflow, record)
+
+    async def _submit_task(self, workflow, task, record):
+        compute = workflow.compute_tasks.get(record["task_id"])
         if workflow.journal_failed:
             await self._unsubmitted(workflow, record, "FAILED", "workflow journal unavailable")
             return
-        if workflow.cancelled or record["cancel_requested"] or compute is not None and compute.cancel_requested:
+        if workflow.cancelled or record["cancel_requested"] or (compute is not None and compute.cancel_requested):
             await self._unsubmitted(workflow, record, "CANCELLED")
+            return
+        await self._state(workflow, record, state="SUBMITTING", submitted_at=record.get("submitted_at") or utc_now())
+        if workflow.journal_failed or workflow.cancelled or record["cancel_requested"]:
+            await self._unsubmitted(workflow, record, "FAILED" if workflow.journal_failed else "CANCELLED")
             return
         request = self._request(record, "task", command=task["command"], env=task.get("env", {}),
                                 resources=record["resources"], source=workflow.source,
                                 python_path=workflow.context.python_path, task_inputs=task.get("task_inputs", {}),
                                 pytest_event_file=task.get("pytest_event_file", "results/pytest-events.jsonl"))
+        if compute is not None:
+            request["compute_user"] = workflow.submitter
         try:
             response = await self.Scheduler_RPC(record["pool"], request)
+            if (response.get("workflow_id"), response.get("task_id")) != (record["workflow_id"], record["task_id"]):
+                raise ValueError("institutional task identity mismatch")
             if response.get("state") == "NOT_SUBMITTED" and response.get("submission_known"):
-                await self._unsubmitted(workflow, record, "FAILED", response.get("error", "sbatch refused"))
+                await self._unsubmitted(workflow, record,
+                                        "CANCELLED" if record["cancel_requested"] else "FAILED",
+                                        response.get("error", "sbatch refused"))
                 return
             if response.get("job_id") is not None:
                 await self._bind(workflow, record, response)
+                return
         except _ERRORS:
             pass  # An absent reply is not permission to submit again.
-        await self._monitor(workflow, record)
+        if record["job_id"] is None:
+            await self._state(workflow, record, state="RECONCILING")
 
     async def _bind(self, workflow, record, response):
         job_id = response["job_id"]
@@ -399,7 +463,12 @@ class Native_Scheduler:
     async def _monitor(self, workflow, record):
         while not record["terminal"]:
             try:
-                response = await self.Scheduler_RPC(record["pool"], self._request(record, "query_task"))
+                request = self._request(record, "query_task")
+                if record["job_id"] is None:
+                    request["settle_submission"] = True
+                response = await self.Scheduler_RPC(record["pool"], request)
+                if (response.get("workflow_id"), response.get("task_id")) != (record["workflow_id"], record["task_id"]):
+                    raise ValueError("institutional task identity mismatch")
                 if response.get("job_id") is not None:
                     await self._bind(workflow, record, response)
                 if response.get("type") == "done" and record["job_id"] is not None:
@@ -421,7 +490,6 @@ class Native_Scheduler:
                     except _ERRORS:
                         pass
                 if state in {"RUNNING", "COMPLETING", "SUSPENDED"}:
-                    self.scheduler.release_waiting_slot(workflow, record["task_id"])
                     mapped = "RUNNING"
                     if not record.get("started"):
                         elapsed = max(0, (datetime.now(timezone.utc) -
@@ -430,15 +498,17 @@ class Native_Scheduler:
                 elif state in {"PENDING", "CONFIGURING"}:
                     mapped = "QUEUED"
                 else:
-                    mapped = "UNKNOWN"
+                    mapped = "RECONCILING" if record["job_id"] is None else "UNKNOWN"
                 await self._state(workflow, record, state=mapped, node=response.get("node"),
-                                  progress=response.get("progress", {}))
+                                  progress=response.get("progress", {}),
+                                  queue_reason=response.get("queue_reason") if state == "PENDING" else None,
+                                  usage=None if mapped == "QUEUED" else response.get("usage") or record.get("usage"))
                 if record["progress"]:
                     await workflow.adapter.send_event(workflow, {"type": "progress", "workflow_id": workflow.workflow_id,
                                                                 "jobs": [self.Task_Snapshot(record)]})
             except _ERRORS:
                 if not record["terminal"]:
-                    await self._state(workflow, record, state="UNKNOWN")
+                    await self._state(workflow, record, state="RECONCILING" if record["job_id"] is None else "UNKNOWN")
             if not record["terminal"]:
                 await asyncio.sleep(self.config.poll_interval)
         if record["job_id"] is not None:
@@ -486,7 +556,6 @@ class Native_Scheduler:
             # Native terminal facts are already durable. Keep the usage
             # record for the reporter to persist and retry independently.
             workflow.add_error("infrastructure", f"institutional allocation journal unavailable: {exc}")
-        self.scheduler.release_waiting_slot(workflow, record["task_id"])
         self.scheduler.release_task_quota(workflow, record["task_id"])
         if conclusion != "PASSED":
             workflow.add_error("task", f"{record['task_id']}: {state}", task_id=record["task_id"], state=conclusion)
@@ -646,12 +715,6 @@ class Native_Scheduler:
                 released = {event.get("task_id") for event in events if event.get("event") == "task_released"}
                 workflow.compute_tasks = {task["task_id"]: ComputeTask(quota_released=task["task_id"] in released)
                                           for task in tasks}
-                for task in tasks:
-                    record = self.Scheduler_Record(workflow_id, task["task_id"])
-                    if (record is not None and record["reserved"] and not record["terminal"]
-                            and not record.get("started")):
-                        self.scheduler.waiting_by_submitter.setdefault(workflow.submitter, set()).add(
-                            (workflow_id, task["task_id"]))
                 self.scheduler.recovered_workflows.pop(workflow_id, None)
             self.scheduler.workflows_by_id[workflow_id] = workflow
             self.scheduler.start_background(self._resume_workflow(workflow))
@@ -661,12 +724,11 @@ class Native_Scheduler:
             record = self.Scheduler_Record(workflow.workflow_id, task["task_id"])
             if record is None:
                 record = self._new_record(workflow, task)
-            if not record["reserved"] and not record["terminal"]:
+            if not record.get("submitted_at") and record["job_id"] is None and not record["terminal"]:
                 await self._unsubmitted(workflow, record, "CANCELLED", "controller restarted before submission")
                 return
             if record["terminal"]:
                 await self._state(workflow, record, **record)
-                self.scheduler.release_waiting_slot(workflow, record["task_id"])
                 self.scheduler.release_task_quota(workflow, record["task_id"])
                 if record["job_id"] is not None:
                     try:

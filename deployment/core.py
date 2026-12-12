@@ -28,7 +28,7 @@ BUNDLE = Path(__file__).resolve().parent
 # Source role -> relative paths in the controller bundle and its runtime directory.
 CONTROLLER_PROGRAMS = {
     "protocol": ("submission_protocol.py", "node_inventory.py", "node_admin.py", "compute_queries.py",
-                 "archive_transfer.py"),
+                 "archive_transfer.py", "slurm_gpu_quota.py"),
     "persistent_logs": ("allocation_ledger.py",),
     "executor/local": ("ci_pytest_progress.py", "service_logs.py"),
     "ci_client": ("test_map_store.py", "ci_slurm_output.py", "ci_client.py"),

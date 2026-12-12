@@ -50,6 +50,8 @@ class Compute_Display:
         details = [job["state"]]
         if job.get("job_id") is not None:
             details.append(f"Job {job['job_id']}")
+        if reason := job.get("queue_reason"):
+            details.append(f"Slurm 排队 {reason}")
         if node := job.get("executor_name"):
             details.append(node)
         if (gpus := job.get("allocation", {}).get("gpus")) is not None:

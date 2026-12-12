@@ -184,7 +184,7 @@ TCP 请求的 JSON 头：
 1. 客户端发送以 LF 结束的 JSON 请求头，不要提前发送二进制包。
 2. 服务端验证 Token 与任务准入后，返回接收确认或拒绝。
 3. 若收到 `accepted: true`，客户端在同一连接上继续发送恰好 `package.size` 字节的原始 tar 包（不是 Base64 或 JSON），服务端核对 SHA-256。
-4. 上传校验成功后收到 `source_received`，随后持续读取 JSON Lines 事件直至 `result` 或 `error`。上传确认不等于任务已执行，也不等于源码解包成功。
+4. 上传校验成功后收到 `source_received`，随后持续读取 JSON Lines 事件直至 `result` 或 `error`。源码就绪后检查本人跨池 Slurm `PENDING` 数量，合规任务向 Slurm 投递。排队上限超出时在终态说明原因，Slurm Job ID 确认任务已投递。
 5. 完成上传后，断开客户端连接不会取消算例；上传中断则会使未提交任务失败。后续可通过 `query_workflow`、`query_task` 或 `attach` 重新查询/查看输出。
 
 接收确认：
@@ -203,7 +203,7 @@ TCP 请求的 JSON 头：
 ```json
 {
   "accepted": false,
-  "error": "submitter waiting task limit exceeded"
+  "error": "compute permission denied"
 }
 ```
 
@@ -398,7 +398,7 @@ Compute 的事件消费者过慢导致实时输出队列溢出时，可能以如
 {"type":"cancel_task","token":"<TOKEN>","workflow_id":"20261210-080000-compute-11111111111111111111111111111111","task_id":"task-0"}
 ```
 
-普通用户只能取消自己的 Compute Task，管理员可以取消其他用户的 Compute Task；该接口不适用于 CI。未提交的 WAITING Task 可直接转为 CANCELLED；运行或分配中的任务可能先进入 CANCELLING，须继续查询确认实际停止和资源释放。重复取消或取消已完成历史任务是幂等的，不会对未经确认的历史 Slurm Job ID 发出取消命令。
+普通用户只能取消自己的 Compute Task，管理员可以取消其他用户的 Compute Task；该接口不适用于 CI。还在准备源码的任务可直接取消。已提交或正在核实回执的任务可能先显示 CANCELLING，须继续查询以确认实际停止和资源释放。重复取消和取消已完成的历史任务都是幂等操作。控制器只对已确认的 Slurm Job ID 发出取消命令。
 
 返回 `type: "task"`，其余字段与 `query_task` 的 Task 状态响应一致。取消尚未提交的任务示例：
 
@@ -512,12 +512,14 @@ Compute 的事件消费者过慢导致实时输出队列溢出时，可能以如
   "worker_started_at": null,
   "deadline_epoch": null,
   "hard_deadline_epoch": null,
-  "gpu_committed": {"example_gpu": 1},
+  "gpu_committed": {},
   "result_dir": null,
   "workflow_id": "20261210-080000-compute-00000000000000000000000000000001",
-  "wait_reason": null,
-  "waiting": false,
-  "submitter_waiting": 0,
+  "queue_reason": "AssocGrpGRES",
+  "queued": true,
+  "wait_reason": "AssocGrpGRES",
+  "waiting": true,
+  "submitter_waiting": 1,
   "queue_position": 2
 }
 ```
@@ -528,7 +530,7 @@ Compute 的事件消费者过慢导致实时输出队列溢出时，可能以如
 | --- | --- |
 | `workflow_id`, `task_id` | 工作流和任务标识。 |
 | `job_id`, `executor_name` | Slurm Job ID（整数，未提交时为 `null`）；执行节点名称，未知为空字符串。 |
-| `state` | 任务状态：`WAITING`（控制器等待）、`SUBMITTING`（提交中）、`RECONCILING`（提交结果确认中）、`QUEUED`（Slurm 排队）、`ALLOCATED`（已分配）、`RUNNING`、`CANCELLING`、`UNKNOWN` 或终态 `PASSED`、`FAILED`、`TIMEOUT`、`INFRA_ERROR`、`CANCELLED`。 |
+| `state` | `PREPARING`（源码准备）、`SUBMITTING`（提交中）、`RECONCILING`（提交结果确认中）、`QUEUED`（Slurm 排队）、`ALLOCATED`（已分配）、`RUNNING`、`CANCELLING`、`UNKNOWN` 或终态 `PASSED`、`FAILED`、`TIMEOUT`、`INFRA_ERROR`、`CANCELLED`。 |
 | `requested_resources` | 实际任务记录中的 `cpus`、`memory`、`gpus`、`minutes`、`exclusive` 等已有字段。 |
 | `allocation` | 已确认分配的资源数量，含 `cpus`、`gpus`、`memory_mib`；尚无分配信息时为 `{}`。 |
 | `queue_seconds`, `elapsed_seconds` | Slurm 排队时长、执行进度中的耗时（秒）；未知为 `null`。 |
@@ -536,16 +538,17 @@ Compute 的事件消费者过慢导致实时输出队列溢出时，可能以如
 | `exit_code`, `error`, `result_dir` | 退出码、错误描述、任务结果目录；未确定或不存在时为 `null`。 |
 | `allocation_started_at`, `allocation_ended_at`, `allocation_end_observed_at`, `worker_started_at` | Slurm 分配开始、结束、观察确认结束、执行器启动时间（ISO 8601 时间字符串或 `null`）；其中 `allocation_end_observed_at` 为实时任务字段，历史查询不包含该字段。 |
 | `deadline_epoch`, `hard_deadline_epoch` | 任务期限与硬期限（Unix 秒时间戳）；未知为 `null`。 |
-| `wait_reason` | 当前等待原因，例如 `GPU_QUOTA`、`GPU_LIMIT_CHANGED` 或 `null`。 |
-| `gpu_committed` | 已为任务承诺的 GPU 数量，按模型索引；无承诺为 `{}`，旧历史任务可能没有该字段。 |
-| `waiting`, `submitter_waiting` | 任务是否处于控制器等待集合、该用户的等待任务总数。 |
-| `queue_position` | Slurm Pending 队列中的位置（从 1 开始，按优先级降序和 Job ID 排序）。仅在 `QUEUED` 且队列信息可确认时有值；其他情况为 `null`，不代表调度开始时间。 |
+| `queued`, `queue_reason` | 是否观测到该任务在 Slurm `PENDING`，以及 Slurm 报告的原因代码，例如 `AssocGrpGRES` 或 `Resources`。未知为 `null`。 |
+| `gpu_committed` | 已观测到任务占用的 GPU 数量，按型号索引。排队任务为 `{}`。旧历史记录可能包含按原规则统计的投递承诺。 |
+| `waiting`, `wait_reason`, `submitter_waiting` | 兼容字段，分别对应 `queued`、`queue_reason` 和本人跨池的 `user_pending_count`。 |
+| `queue_position` | Slurm Pending 队列中的位置（从 1 开始，按优先级降序和 Job ID 排序）。队列信息不足时为 `null`。位置仅反映队列快照。 |
 
 ### `query_workflow` — 查询工作流
 
 可选：`workflow_id`（字符串）。指定时查询单个自身工作流（包含可读取的历史记录），省略时列出自身未完成工作流，包括控制器重启后恢复的未知任务。
 返回 `workflows` 数组，即使查询单个也使用数组；无活动工作流时为空数组。
 每个 `task_list` 元素与 `query_task` 返回的任务对象结构相同，但不含最外层的 `type: "task"`。
+`user_pending_count` 统计本人跨池的 Slurm `PENDING` 任务数。`task_limit` 为权限限额，`task_remaining` 为排队余量。队列不可用时，数量和余量为 `null`。
 
 请求：
 
@@ -561,6 +564,10 @@ Compute 的事件消费者过慢导致实时输出队列溢出时，可能以如
 ```json
 {
   "type": "workflows",
+  "user_pending_count": 1,
+  "submitter_waiting": 1,
+  "task_limit": 8,
+  "task_remaining": 7,
   "workflows": [
     {
       "workflow_id": "20261210-080000-compute-00000000000000000000000000000001",
@@ -583,12 +590,14 @@ Compute 的事件消费者过慢导致实时输出队列溢出时，可能以如
           "worker_started_at": null,
           "deadline_epoch": null,
           "hard_deadline_epoch": null,
-          "gpu_committed": {"example_gpu": 1},
+          "gpu_committed": {},
           "result_dir": null,
           "workflow_id": "20261210-080000-compute-00000000000000000000000000000001",
-          "wait_reason": null,
-          "waiting": false,
-          "submitter_waiting": 0,
+          "queue_reason": "AssocGrpGRES",
+          "queued": true,
+          "wait_reason": "AssocGrpGRES",
+          "waiting": true,
+          "submitter_waiting": 1,
           "queue_position": 2
         }
       ]
@@ -601,8 +610,8 @@ Compute 的事件消费者过慢导致实时输出队列溢出时，可能以如
 
 必填：`workflow_id`（字符串）。返回目标工作流的全部已登记任务（包括尚未提交 Slurm 的任务）。
 `job_count`、`pending_count`、`running_count` 为全局 Slurm 队列的汇总数量，不包含其他用户的任务详情；
-`task_count` 为此工作流任务数，`user_task_count` 为当前用户计入任务额度的数量，`task_limit` 为认证权限中的任务上限。
-Slurm 队列查询失败时返回 `Slurm queue status unavailable`。
+`task_count` 为此工作流任务数，`user_task_count` 为本人未完成的任务数，`user_pending_count` 为本人跨池已入队且仍为 `PENDING` 的任务数。`task_limit` 和 `task_remaining` 使用 `user_pending_count` 口径。
+Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队列计数不可确认时为 `null`。
 
 请求：
 
@@ -626,9 +635,12 @@ Slurm 队列查询失败时返回 `Slurm queue status unavailable`。
   "running_count": 1,
   "task_count": 1,
   "user_task_count": 1,
+  "user_pending_count": 1,
+  "submitter_waiting": 1,
   "task_limit": 8,
+  "task_remaining": 7,
   "task_list": [
-    {"task_id": "task-0", "job_id": 101, "state": "QUEUED", "queue_position": 2}
+    {"task_id": "task-0", "job_id": 101, "state": "QUEUED", "queued": true, "queue_reason": "AssocGrpGRES", "queue_position": 2}
   ]
 }
 ```
@@ -662,25 +674,26 @@ Slurm 队列查询失败时返回 `Slurm queue status unavailable`。
   "max_task_minutes": 1440,
   "observed_at": "2026-12-10T08:00:00+00:00",
   "user_task_count": 1,
+  "user_pending_count": 1,
   "task_remaining": 7,
-  "submitter_waiting": 0,
+  "submitter_waiting": 1,
   "running_task_count": 0,
   "running_workflow_count": 0,
   "running_workflows": [],
-  "cpu_used": null,
-  "memory_used_mib": null,
-  "gpu_used": null,
-  "gpu_model_used": null,
-  "gpu_committed": 1,
-  "gpu_model_committed": {"example_gpu": 1},
-  "gpu_dispatch_remaining": 1,
-  "gpu_model_dispatch_remaining": {"example_gpu": 1},
+  "cpu_used": 0,
+  "memory_used_mib": 0,
+  "gpu_used": 0,
+  "gpu_model_used": {},
+  "gpu_committed": 0,
+  "gpu_model_committed": {},
+  "gpu_dispatch_remaining": 2,
+  "gpu_model_dispatch_remaining": {"example_gpu": 2},
   "effective_gpu_limit": 2,
   "effective_gpu_model_limits": {"example_gpu": 2},
   "gpu_policy_observed_at": "2026-12-10T07:59:50+00:00",
   "gpu_policy_source": "last_authenticated_submission",
-  "gpu_model_remaining": null,
-  "gpu_remaining": null,
+  "gpu_model_remaining": {"example_gpu": 2},
+  "gpu_remaining": 2,
   "nodes": [
     {
       "node": "demo-node",
@@ -720,10 +733,9 @@ Slurm 队列查询失败时返回 `Slurm queue status unavailable`。
 主要字段：
 
 - `compute_enabled`、`allowed_pools`、`allowed_gpu_models`、`allowed_nodes`、`gpu_limit`、`gpu_model_limits`、`task_limit`、`max_task_minutes` 是本次认证返回的有效权限。
-- `task_remaining = max(0, task_limit - user_task_count)`；`running_workflows` 每项为 `{"workflow_id":"…","task_count":1,"task_ids":["task-0"]}`，仅含已开始执行或收到进度、尚未结束且状态非未知的任务。
+- `task_remaining = max(0, task_limit - user_pending_count)`。`running_workflows` 每项为 `{"workflow_id":"…","task_count":1,"task_ids":["task-0"]}`，仅含已开始执行或收到进度、尚未结束且状态非未知的任务。
 - `cpu_used`、`memory_used_mib`、`gpu_used`、`gpu_model_used` 统计实际分配且尚不能确认释放的资源；`gpu_remaining`、`gpu_model_remaining` 按本次认证限额和实际用量计算；无法确认的统计以 `null` 表示，不以请求量或 0 代替。
-- `gpu_committed`、`gpu_model_committed` 是 GPU 调度承诺数（含已预留而尚未实际分配的资源）；`gpu_dispatch_remaining`、`gpu_model_dispatch_remaining` 基于最后一次认证提交写入的有效调度策略 `effective_gpu_limit`、`effective_gpu_model_limits` 和当前承诺数计算，而非仅按实际用量计算。
-  `gpu_policy_observed_at` 是该策略观测时间；若无有效策略，相关额度字段为 `null`。旧任务承诺未知时，承诺量及可调度剩余额度同样为 `null`。
+- `gpu_committed`、`gpu_model_committed` 使用 Slurm 已分配数量。`gpu_dispatch_remaining` 和 `gpu_model_dispatch_remaining` 表示可分配余量。私有池的 `effective_gpu_limit`、`effective_gpu_model_limits`、`gpu_policy_observed_at` 记录最近一次提交时观测的限额。排队任务未分配 GPU 时占用量为零，分配无法确认时为 `null`。
 - `nodes` 中 CPU 和内存分别以 CPU 数量、MiB 统计，`unallocated` 是总量减已分配量（不小于 0）。
   `gpu` 包括型号数量、已分配/Drain/未分配且未 Drain 的索引、自动 Drain 索引、各卡状态以及执行器观测新鲜度。
   每卡 `state` 为 `busy`、`failed`、`drained`、`free` 或 `unknown`；`free_indices` 不保证执行器已确认空闲。
@@ -735,7 +747,7 @@ Slurm 队列查询失败时返回 `Slurm queue status unavailable`。
 可选：`workflow_id`（字符串）。省略则返回本人所有已完成工作流，不分页；指定则返回一个元素的数组。
 未完成、未确认完成、其他用户的工作流不会作为历史结果返回；指定此类 ID 会返回未找到错误。
 历史记录可在控制器重启后继续查询。历史任务字段为固定投影，
-不包含实时任务的 `waiting`、`submitter_waiting`、`queue_position`、`workflow_id` 或 `allocation_end_observed_at`；
+不包含实时任务的 `queued`、`waiting`、`submitter_waiting`、`queue_position`、`workflow_id` 或 `allocation_end_observed_at`；
 历史字段缺失时以 `null` 表示。
 
 请求：

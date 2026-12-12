@@ -71,8 +71,10 @@ if command == "sbatch":
         record = {
             "job_id": job, "comment": option("--comment"),
             "name": option("--job-name"), "partition": option("--partition"),
+            "account": option("--account"),
             "cpus": int(option("--cpus-per-task")), "memory": option("--mem"),
             "gpus": int(gpu.rsplit(":", 1)[-1]) if gpu else 0,
+            "gres_type": gpu.split(":")[-2] if gpu else None,
             "state": "PENDING", "args": args,
         }
         write(record)
@@ -83,25 +85,39 @@ if command == "sbatch":
     print(f"{job};fixture")
 elif command == "finish-job":
     record = read(int(args[0]))
-    assert record["state"] == "PENDING"
+    assert record["state"] in ("PENDING", "RUNNING")
     run_batch(record)
+elif command == "mark-running":
+    record = read(int(args[0]))
+    record["state"] = "RUNNING"
+    write(record)
 elif command == "squeue":
     job, name = option("--jobs"), option("--name")
-    for row in records():
+    jobs = records()
+    for row in jobs:
         if (job and str(row["job_id"]) != job) or (name and row["name"] != name):
             continue
         if row["state"] not in ("PENDING", "RUNNING"):
             continue
+        if option("--states") == "PENDING" and row["state"] != "PENDING":
+            continue
+        blocked = row["gpus"] and any(
+            active["job_id"] != row["job_id"] and active["state"] == "RUNNING"
+            and active["account"] == row["account"] and active["gres_type"] == row["gres_type"]
+            and active["gpus"] + row["gpus"] > 2 for active in jobs)
+        reason = "AssocGrpGRES" if blocked else "Resources"
         if option("--format") == "%i|%k":
             print(f"{row['job_id']}|{row['comment']}")
-        elif option("--format") == "%T|%N|%k":
-            print(f"{row['state']}|fixture-node|{row['comment']}")
+        elif option("--format") == "%T|%N|%k|%r":
+            print(f"{row['state']}|fixture-node|{row['comment']}|{reason}")
+        elif option("--format") == "%i|%k|%r":
+            print(f"{row['job_id']}|{row['comment']}|{reason}")
 elif command == "sacct":
     job, name = option("--jobs"), option("--name")
     for row in records():
         if (job and str(row["job_id"]) != job) or (name and row["name"] != name):
             continue
-        if row["state"] in ("PENDING", "RUNNING"):
+        if row["state"] == "PENDING":
             continue
         if name:
             print(f"{row['job_id']}|{row['comment']}|fixture")
@@ -112,10 +128,19 @@ elif command == "sacct":
             elapsed, cpus, start = 7, row["cpus"], "2026-12-10T00:00:00"
             tres = f"cpu={cpus},mem={row['memory']}"
             if row["gpus"]:
-                tres += f",gres/gpu={row['gpus']},gres/gpu:tesla={row['gpus']}"
-        fields = [row["job_id"], row["state"], row["exit_code"], elapsed, cpus, tres,
-                  "fixture-node", start, "2026-12-10T00:00:07", row["partition"], row["comment"]]
+                tres += f",gres/gpu={row['gpus']},gres/gpu:{row['gres_type']}={row['gpus']}"
+        fields = [row["job_id"], row["state"], row.get("exit_code", "0:0"), elapsed, cpus, tres,
+                  "fixture-node", start, "2026-12-10T00:00:07" if row["state"] != "RUNNING" else "Unknown",
+                  row["partition"], row["comment"]]
         print("|".join(map(str, fields)))
+elif command == "scontrol":
+    assert args == ["show", "config"]
+    print("ClusterName = fixture\nAccountingStorageType = accounting_storage/slurmdbd")
+    print("AccountingStorageEnforce = limits\nAccountingStorageTRES = gres/gpu,gres/gpu:h100,gres/gpu:l40")
+elif command == "sacctmgr":
+    assert "cluster=fixture" in args
+    account = next(arg.split("=", 1)[1] for arg in args if arg.startswith("account="))
+    print(f"{account}|||gres/gpu=3,gres/gpu:h100=2,gres/gpu:l40=1")
 elif command == "scancel":
     record = read(int(args[0]))
     assert record["state"] in ("PENDING", "RUNNING")
@@ -142,6 +167,8 @@ class Native_SchedulerTests(LocalComputeCase):
         def permission_fixture(policies):
             for policy in policies.values():
                 policy.update(allowed_pools=["local", "institution"],
+                              allowed_gpu_models=[*policy["allowed_gpu_models"], "H100", "L40"],
+                              gpu_limit=3, gpu_model_limits={**policy["gpu_model_limits"], "H100": 2, "L40": 1},
                               pool_policies={"institution": {"balance": 100, "max_task_minutes": 120}})
             return PermissionFixture(policies, reporter_token=self.reporter_token)
 
@@ -152,7 +179,8 @@ class Native_SchedulerTests(LocalComputeCase):
             script = binaries / "slurm-fixture.py"
             script.write_text(f"#!{sys.executable}\n" + FAKE_SITE)
             script.chmod(0o700)
-            for command in ("sbatch", "squeue", "sacct", "scancel", "sinfo", "finish-job"):
+            for command in ("sbatch", "squeue", "sacct", "scancel", "sinfo", "scontrol", "sacctmgr",
+                            "finish-job", "mark-running"):
                 (binaries / command).symlink_to(script)
             self.lustre = self.root / "lustre"
             self.lustre.mkdir()
@@ -168,23 +196,28 @@ cpus = 12
 memory_mib = 24576
 gpus = 3
 gpu_model = "H100"
+gres_type = "h100"
 [partitions.gpu_b]
 cpus = 12
 memory_mib = 24576
 gpus = 3
 gpu_model = "L40"
+gres_type = "l40"
 """
             remote_settings = (
                 f'executor_root={json.dumps(str(self.lustre))}\n'
                 f'base_python_path={json.dumps(sys.executable)}\n'
                 f'slurm_bin_dir={json.dumps(str(binaries))}\n'
-                'gpu_request="gres"\ngpu_type="tesla"\n'
+                'gpu_request="gres"\n'
             )
+            accounts = 'alice="fixture-alice"\n'
             self.native_executor_config = self.lustre / "executor.toml"
-            self.native_executor_config.write_text('pool="institution"\n' + remote_settings + partitions)
+            self.native_executor_config.write_text('pool="institution"\n' + remote_settings + partitions
+                                                   + "\n[compute_accounts]\n" + accounts)
             pool_file = self.root / "slurm.toml"
             pool_file.write_text('[pools.institution]\nssh_target="fixture"\n' + remote_settings
-                                 + partitions.replace("[partitions.", "[pools.institution.partitions."))
+                                 + partitions.replace("[partitions.", "[pools.institution.partitions.")
+                                 + "\n[pools.institution.compute_accounts]\n" + accounts)
             token_file = self.root / "report-token"
             token_file.write_text(self.reporter_token + "\n")
             # Put the top-level key before the [users.*] tables.
@@ -270,7 +303,8 @@ gpu_model = "L40"
         self.assertEqual(result["report_states"], {"institution": "COLLECTED"})
         self.assertEqual([args[0] for args in self.native_transfers].count("receive-source"), 1)
         site, = self._native_sites()
-        self.assertIn("--gres=gpu:tesla:1", site["args"])
+        self.assertIn("--gres=gpu:h100:1", site["args"])
+        self.assertIn("--account=fixture-alice", site["args"])
         self.assertEqual(site["partition"], "gpu_a")
         self.assertFalse((self.lustre / "source" / ack["workflow_id"]).exists())
         self.assertFalse((self.lustre / "jobs" / ack["workflow_id"] / "task-0" / "result").exists())
@@ -288,7 +322,7 @@ gpu_model = "L40"
         self.assertEqual(queries, [{"type": "query_compute_permission", "pool": "institution",
                                     "token": self.tokens["alice"]}])
 
-    async def test_pending_resources_and_equal_job_ids_do_not_block_private_work(self):
+    async def test_compute_jobs_reach_native_queue_and_equal_job_ids_do_not_block_private_work(self):
         (self.site / "hold").touch()
         plan = self.plan(2, pool="institution")
         for task in plan["task_list"]:
@@ -299,13 +333,13 @@ gpu_model = "L40"
         native = self.core.native
         await wait_for(lambda: native.Scheduler_Record(workflow_id, first) is not None
                        and native.Scheduler_Record(workflow_id, first)["job_id"] == 101
-                       and native.Scheduler_Record(workflow_id, second) is not None)
-        self.assertEqual(len(self._native_sites()), 1)
+                       and native.Scheduler_Record(workflow_id, second)["job_id"] == 102)
+        self.assertEqual(len(self._native_sites()), 2)
         self.assertEqual(native.Pool_Commitments("institution", "cpu"),
-                         {"cpus": 2, "memory_mib": 1024, "gpus": 0})
-        self.assertIsNone(native.Scheduler_Record(workflow_id, second)["job_id"])
-        # New Workflows need a positive balance; the already admitted batch
-        # continues, even when its waiting task has not called sbatch yet.
+                         {"cpus": 0, "memory_mib": 0, "gpus": 0})
+        pending = await native.Scheduler_Pending("institution")
+        self.assertEqual({(row["task_id"], row["job_id"]) for row in pending}, {(first, 101), (second, 102)})
+        # A balance change only affects new Workflows; both jobs are in Slurm.
         self.permission.policies[self.tokens["alice"]]["pool_policies"]["institution"]["balance"] = 0
         denied, _, _ = await self.open_request(self.wire(self.plan(pool="institution"))[0])
         self.assertFalse(denied["accepted"])
@@ -320,14 +354,14 @@ gpu_model = "L40"
             "type": "query_task", "token": self.tokens["alice"], "workflow_id": workflow_id, "task_id": first,
         })
         self.assertEqual((status["pool"], status["job_id"]), ("institution", 101))
-        self.assertEqual(len(self._native_sites()), 1)
+        self.assertEqual(len(self._native_sites()), 2)
         self.assertEqual(self.core.slurm_jobs_by_id[101].workflow_id, own["workflow_id"])
 
-        (self.site / "hold").unlink()
         response, _, _ = await self.open_request({
             "type": "cancel_task", "token": self.tokens["alice"], "workflow_id": workflow_id, "task_id": first,
         })
         self.assertEqual(response["job_id"], 101, response)
+        await self._site_command("finish-job", 102)
         result = await self.read_result(reader)
         self.assertFalse(result["success"])
         self.assertEqual([(row["job_id"], row["state"]) for row in result["job_results"]],
@@ -340,6 +374,40 @@ gpu_model = "L40"
         self.assertEqual(native.Pool_Commitments("institution", "cpu"),
                          {"cpus": 0, "memory_mib": 0, "gpus": 0})
         self.assertEqual([row["pool"] for row in usages.values()], ["institution", "institution"])
+
+    async def _site_command(self, command, job_id):
+        worker = await asyncio.create_subprocess_exec(
+            str(self.site / "bin" / command), str(job_id),
+            env={**os.environ, "NATIVE_FAKE_SITE": str(self.site)},
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        stdout, stderr = await asyncio.wait_for(worker.communicate(), 10)
+        self.assertEqual(worker.returncode, 0, (stdout, stderr))
+
+    async def test_gpu_quota_waits_in_slurm_and_running_job_releases_queue_slot(self):
+        self.permission.policies[self.tokens["alice"]]["task_limit"] = 1
+        (self.site / "hold").touch()
+        plan = self.plan(pool="institution")
+        plan["task_list"][0]["resources"].update(gpus=2)
+        first, first_reader = await self._native_submit(plan)
+        await wait_for(lambda: len(self._native_sites()) == 1)
+        await self._site_command("mark-running", 101)
+        second, second_reader = await self._native_submit(plan)
+        await wait_for(lambda: len(self._native_sites()) == 2)
+        jobs = await self.core.native.Scheduler_Pending("institution")
+        self.assertEqual(jobs, [{"workflow_id": second["workflow_id"], "task_id": "task-0",
+                                 "job_id": 102, "reason": "AssocGrpGRES"}])
+        _, local_reader = await self._native_submit(self.plan())
+        denied = await self.read_result(local_reader)
+        self.assertFalse(denied["success"], denied)
+        self.assertIn("Slurm pending task limit exceeded", denied["job_results"][0]["error"])
+        self.assertFalse(self.slurm.submissions)
+        running = self.core.native.Scheduler_Record(first["workflow_id"], "task-0")
+        await wait_for(lambda: running.get("usage") is not None)
+        self.assertEqual(running["usage"]["gpus"], {"H100": 2})
+        await self._site_command("finish-job", 101)
+        await self._site_command("finish-job", 102)
+        for reader in (first_reader, second_reader):
+            self.assertTrue((await self.read_result(reader))["success"])
 
     async def test_ci_cpu_worker_and_gpu_workflow_rejection(self):
         script = self.project / "ci.py"
@@ -413,17 +481,12 @@ gpu_model = "L40"
         await self._restart_controller()
         await wait_for(lambda: workflow_id in self.core.workflows_by_id)
         self.assertEqual(self.core.native.Pool_Commitments("institution", "cpu"),
-                         {"cpus": 1, "memory_mib": 1024, "gpus": 0})
-        self.assertTrue(job()["reserved"])
+                         {"cpus": 0, "memory_mib": 0, "gpus": 0})
+        self.assertIsNotNone(job()["submitted_at"])
         self.assertEqual(job()["job_id"], 101)
 
         self.permission.unavailable = True
-        worker = await asyncio.create_subprocess_exec(
-            str(self.site / "bin/finish-job"), "101",
-            env={**os.environ, "NATIVE_FAKE_SITE": str(self.site)},
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        stdout, stderr = await asyncio.wait_for(worker.communicate(), 10)
-        self.assertEqual(worker.returncode, 0, (stdout, stderr))
+        await self._site_command("finish-job", 101)
         await wait_for(lambda: self.core.workflows_by_id[workflow_id].workflow_phase == "FINISHED")
         result_path = Path(accepted["report_dir"]) / "institution" / "101"
         self.assertEqual((result_path / "answer").read_text(), "resumed")

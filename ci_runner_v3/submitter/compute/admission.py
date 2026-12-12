@@ -20,20 +20,13 @@ from submission_protocol import validate_submit_context, validate_submit_request
 @dataclass(frozen=True)
 class ComputeUser:
     name: str
-    waiting_limit: int
     result_roots: tuple[Path, ...]
     account: str | None
 
 
-def waiting_limit(value) -> int:
-    if type(value) is not int or value < 0:
-        raise ValueError("waiting limit must be a nonnegative integer")
-    return value
-
-
 def load_users(settings: dict) -> dict[str, ComputeUser]:
-    default_limit = waiting_limit(settings["default_waiting_limit"])
     users = {}
+    accounts = set()
     policies = settings.get("users", {})
     if not isinstance(policies, dict):
         raise ValueError("users must be a table of compute submitters")
@@ -42,13 +35,16 @@ def load_users(settings: dict) -> dict[str, ComputeUser]:
         if not isinstance(policy, dict):
             raise ValueError(f"expected a policy table for {name}")
         if set(policy) - {"waiting_limit", "result_roots", "account"}:
-            raise ValueError("local compute user policies may only specify waiting_limit, result_roots and account; migrate credentials to the permission server")
+            raise ValueError("local compute user policies may only specify result_roots and account; migrate credentials to the permission server")
         roots = policy.get("result_roots", [])
         if not isinstance(roots, list) or any(not isinstance(p, str) or not Path(p).is_absolute() for p in roots):
             raise ValueError("result_roots must be a list of absolute directories")
         account = path_component(policy["account"]) if "account" in policy else None
-        users[name] = ComputeUser(name, waiting_limit(policy.get("waiting_limit", default_limit)),
-                                    tuple(Path(p).resolve() for p in roots), account)
+        if account is not None:
+            if account.casefold() in accounts:
+                raise ValueError("compute users require distinct Slurm Accounts")
+            accounts.add(account.casefold())
+        users[name] = ComputeUser(name, tuple(Path(p).resolve() for p in roots), account)
     return users
 
 
@@ -75,7 +71,6 @@ class ComputePlan:
 class ComputeAdmission:
     def __init__(self, scheduler: Scheduler, settings: dict):
         self.scheduler = scheduler
-        self.default_waiting_limit = waiting_limit(settings["default_waiting_limit"])
         self.max_package_bytes = settings.get("max_package_bytes", DEFAULT_MAX_PACKAGE_BYTES)
         self.users = load_users(settings)
         self._policy_lock = asyncio.Lock()
@@ -100,8 +95,10 @@ class ComputeAdmission:
             raise ValueError("compute permission denied")
         if pool != "local" and (permission.balance is None or permission.balance <= 0):
             raise ValueError("institutional pool balance must be positive")
-        user = self.users.get(permission.user, ComputeUser(permission.user, self.default_waiting_limit, (), None))
+        user = self.users.get(permission.user, ComputeUser(permission.user, (), None))
         result_dir = allowed_result_dir(context["result_dir"], user) if "result_dir" in context else None
+        limits = {model.casefold(): count for model, count in permission.gpu_model_limits.items()}
+        allowed_models = {model.casefold() for model in permission.allowed_gpu_models}
         if pool == "local":
             tasks = validate_compute_tasks(request["task_list"], self.scheduler, user)
             validate_task_minutes(tasks, permission)
@@ -111,13 +108,23 @@ class ComputeAdmission:
                 # Ordinary users must not receive private operator diagnostics.
                 raise ValueError("Slurm resource status unavailable") from None
             tasks = constrain_tasks(tasks, self.scheduler.config, permission, snapshot)
+            pool_models = {model.casefold() for node in snapshot["nodes"] for model in node["gpu"]["models"]}
+            limits = {model: count for model, count in limits.items() if model in pool_models}
         else:
             if pool not in self.scheduler.config.native_pools:
                 raise ValueError("institutional pool unavailable")
             tasks = request["task_list"]
             validate_submit_tasks(tasks)
             validate_task_minutes(tasks, permission)
-            tasks = Pool_ConstrainTasks(self.scheduler.config.native_pools[pool], tasks, "compute")
+            gpu_models = {model: min(count, permission.gpu_limit) for model, count in limits.items()
+                          if model in allowed_models}
+            tasks = Pool_ConstrainTasks(self.scheduler.config.native_pools[pool], tasks, "compute", gpu_models=gpu_models)
+        for task in tasks:
+            resources = task["resources"]
+            if resources["gpus"] or any(resources.get("_allowed_gpu_models_by_node", {}).values()):
+                if pool == "local" and user.account is None:
+                    raise ValueError("GPU quota requires a configured Slurm Account for this user")
+                resources["_gpu_quota"] = {"total": permission.gpu_limit, "models": limits}
         prefix = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-compute")
         workflow_context = WorkflowContext(prefix, "", python_path=context["environment"]["python_path"], pool=pool)
         return ComputePlan(workflow_context, tasks, user, permission.task_limit, result_dir, context["package"])
@@ -187,20 +194,7 @@ def _constraint_matches(value, features):
     return matched
 
 
-def _healthy_node(state):
-    base, *flags = state.split("+")
-    # Allocated/reserved resources may queue compliant requests. EXTERNAL
-    # indicates an external-job allocation; DYNAMIC_NORM marks a normal
-    # dynamically registered node. DEGRADED marks individually
-    # drained TRES, which Slurm excludes without draining the entire node.
-    return base in {"IDLE", "MIXED", "ALLOCATED", "COMPLETING"} and set(flags) <= {
-        "EXTERNAL", "COMPLETING", "PLANNED", "RESERVED", "DEGRADED", "DYNAMIC_NORM",
-    }
-
-
 def _partition_fits(partition, resources, memory, node):
-    if partition.get("State") != "UP":
-        return False
     if not resources.get("exclusive") and (
         partition.get("Exclusive") == "NODE" or partition.get("OverSubscribe") == "EXCLUSIVE"
     ):
@@ -289,8 +283,6 @@ def constrain_tasks(tasks: list[dict], config, permission: ComputePermission, sn
         for node in snapshot["nodes"]:
             name = node["node"]
             if name not in allowed_nodes or explicit_node not in {"auto", name}:
-                continue
-            if not _healthy_node(node["state"]):
                 continue
             if resources["cpus"] > node["cpu"]["total"] or memory > node["memory_mib"]["total"]:
                 continue

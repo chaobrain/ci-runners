@@ -22,7 +22,7 @@ user/
 在包含 `compute_test/` 的项目根目录运行
 
 ```bash
-cd compute_test/compute_demo/compute_resource_4.0
+cd compute_test/compute_demo/ComputeResource
 python3 deployment/deploy.py layout --root ../../working_dir
 ```
 

@@ -1,6 +1,7 @@
 """Exercise the user compute controls against an isolated TLS controller."""
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import sys
@@ -155,3 +156,36 @@ class Compute_ControlTest(LocalComputeCase):
             queue = await self._control_sdk(compute_control.user_queue)
         self.assertEqual(queue["user_pending_count"], 1)
         self.assertEqual([(task["task_id"], task["job_id"]) for task in queue["task_list"]], [("pending", 101)])
+
+    async def test_history_filters_and_sorts_finished_workflows_over_tls(self):
+        now = datetime.now(timezone.utc)
+        job = {"task_id": "task-0", "job_id": 101, "state": "PASSED",
+               "result_dir": "/fixture/ci_runner_core/result/job"}
+
+        def _history_workflow(workflow_id, finished_at):
+            return {"workflow_id": workflow_id, "finished_at": finished_at, "success": True,
+                    "report_dir": "/fixture/ci_runner_core/result", "task_list": [job]}
+
+        workflows = [
+            _history_workflow("earlier", (now - timedelta(hours=2)).astimezone(
+                timezone(timedelta(hours=8))).isoformat()),
+            _history_workflow("expired", (now - timedelta(days=8)).isoformat()),
+            _history_workflow("newest", (now - timedelta(hours=1)).astimezone(
+                timezone(timedelta(hours=-8))).isoformat()),
+            _history_workflow("unknown-time", None),
+            _history_workflow("within-week", (now - timedelta(days=6)).isoformat()),
+        ]
+
+        async def _history_response(request, writer):
+            self.assertEqual(request, {"type": "query_history", "token": self.tokens["alice"]})
+            await send_message(writer, {"type": "history", "workflows": workflows})
+
+        with patch.object(self.compute, "handle_control", side_effect=_history_response):
+            history = await self._control_sdk(compute_control.history)
+            recent = await self._control_sdk(compute_control.history, days=1)
+        self.assertIsInstance(history, list)
+        self.assertEqual([row["workflow_id"] for row in history], ["newest", "earlier", "within-week"])
+        self.assertEqual([row["workflow_id"] for row in recent], ["newest", "earlier"])
+        self.assertEqual(history[0]["task_list"], [{"task_id": "task-0", "job_id": 101, "state": "PASSED"}])
+        self.assertTrue(all("report_dir" not in row for row in history))
+        self.assertEqual(json.loads(json.dumps(history)), history)

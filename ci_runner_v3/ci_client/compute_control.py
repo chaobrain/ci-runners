@@ -1,6 +1,7 @@
 """Query and cancel your ComputeResource jobs over the Compute TLS API."""
 
 import argparse
+from datetime import datetime, timezone
 from pathlib import Path
 import sys
 
@@ -38,6 +39,27 @@ def user_device_status(*, pool=None, config=None) -> dict:
     """Return the authenticated user's device visibility, usage, and limits for a pool."""
     fields = {"pool": pool} if pool is not None else {}
     return _compute_control_reply(config, "query_user_status", "user_status", **fields)
+
+
+def history(days: int = 7, *, config=None) -> list[dict]:
+    """Return this user's completed workflows from the last given number of days, newest first."""
+    if type(days) is not int or days < 1:
+        raise ValueError("days must be a positive integer")
+    response = _compute_control_reply(config, "query_history", "history")
+    now = datetime.now(timezone.utc)
+    window_seconds = days * 86_400
+    records = []
+    for workflow in response["workflows"]:
+        try:
+            finished = datetime.fromisoformat(workflow.get("finished_at"))
+        except (TypeError, ValueError):
+            continue
+        if finished.tzinfo is None:
+            finished = finished.replace(tzinfo=timezone.utc)
+        if 0 <= (now - finished).total_seconds() <= window_seconds:
+            records.append((finished, workflow))
+    records.sort(key=lambda record: record[0], reverse=True)
+    return [workflow for _, workflow in records]
 
 
 def cancel_task(workflow_id, task_id, *, config=None) -> dict:

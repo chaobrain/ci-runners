@@ -77,6 +77,15 @@ status = CS.user_device_status()
 
 `user_queue()` 返回 `user_pending_count`、`task_limit`、`task_remaining` 和 `task_list`。列表中的每个条目包含工作流和任务 ID。读取不到完整排队快照时，`user_pending_count` 为 `None`。
 
+`CS.history()` 返回最近 7 天结束的本人工作流列表，按结束时间从新到旧排列。每条记录包含 `workflow_id`、`finished_at`、`success` 和 `task_list`。可用 `days=` 修改查询范围。
+
+```python
+import json
+import ComputeResource as CS
+
+print(json.dumps(CS.history(days=7), ensure_ascii=False, indent=2))
+```
+
 按需从队列找到工作流 ID 和任务 ID，再运行对应的取消命令。工作流取消保留历史记录，返回的 `task_results` 列出逐任务回执。个别任务的取消请求可能失败，可逐条查看原因。`accepted` 表示各项取消请求均已受理或相应任务已结束，`CANCELLING` 表示仍在处理，`CANCELLED` 表示已取消。单任务取消直接返回该任务的回执。
 
 ## 提交任务

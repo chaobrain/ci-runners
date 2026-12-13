@@ -16,8 +16,10 @@
 """Render the Slurm event stream as native Actions logs and a job summary."""
 
 import base64
+from collections import Counter
 from contextlib import contextmanager
 from html import escape
+from itertools import chain
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -42,6 +44,8 @@ CHECKOUT = re.compile(r".*/ci_task/source/[^/]+/")  # an executor's repository c
 PRIVATE_ADDRESS = re.compile(
     r"\b(?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})\b"
 )
+FAILURE_STATES = {"FAILED", "INFRA_ERROR", "TIMEOUT"}
+TERMINAL_STATES = FAILURE_STATES | {"PASSED", "CANCELLED"}
 
 
 def clean(value):
@@ -130,11 +134,18 @@ def safe_file(value):
     return str(path) if not path.is_absolute() and ".." not in path.parts else ""
 
 
+def _task_label(task, job_id):
+    return f"{task} #{job_id}" if job_id is not None else task
+
+
 class SlurmOutput:
     def __init__(self, tasks, context):
         self.tasks = tasks
         self.context = context
-        self.last_progress = {}
+        self.jobs = {}
+        self.last_failure = {}
+        self.last_overview = None
+        self.last_overview_at = None
         self.nodes = {}
         self.console_printed = {}
         self.console_fragments = {}
@@ -173,36 +184,64 @@ class SlurmOutput:
         with self.group("Requested resources"):
             for task in self.tasks:
                 print(f"{task['task_id']}: {resource_text(task['resources'])}")
+        print("────────── Framework · submission and progress ──────────", flush=True)
 
     def progress(self, job):
         task = job["task_id"]
         progress = job["progress"]
-        counts = {key: progress[key] for key in (*PRIMARY, *EXTRA) if key in progress}
+        self.jobs[task] = job
+        node = self.node(job.get("executor_name"))
         failure = progress.get("last_failed")
+        failures = progress.get("failed", 0) + progress.get("errors", 0)
+        previous_failure, previous_count = self.last_failure.get(task, (None, 0))
+        if failure and (failure != previous_failure or failures > previous_count):
+            self.last_failure[task] = failure, failures
+            label = _task_label(task, job.get("job_id"))
+            location = f" · {node}" if node else ""
+            print(f"[{label}] Test failed: {self.redact(one_line(failure))}{location} | {job['state']} | "
+                  f"{counts_text(progress)} | {duration(job.get('elapsed_seconds'))}", flush=True)
+
+    def _workflow_progress(self):
         now = time.monotonic()
-        last = self.last_progress.get(task)
-        if last:
-            since, previous, last_failure = last
-            new_failure = failure and (
-                failure != last_failure
-                or counts.get("failed", 0) + counts.get("errors", 0)
-                > previous.get("failed", 0) + previous.get("errors", 0)
-            )
-            if not new_failure and (now - since < 30 or (counts == previous and now - since < 60)):
-                return
-        self.last_progress[task] = (now, counts, failure)
-        details = counts_text(counts) if progress.get("has_pytest") else "no pytest results yet"
-        print(
-            f"[{task} @ {self.node(job['executor_name'])}] {job['state']} | {details} | "
-            f"{duration(job['elapsed_seconds'])}",
-            flush=True,
-        )
-        if failure and (not last or new_failure):
-            print(f"[{task}] Failed: {self.redact(one_line(failure))}", flush=True)
+        if self.last_overview_at is not None and now - self.last_overview_at < 60:
+            return
+        states = Counter(job["state"] for job in self.jobs.values())
+        running = []
+        for job in self.jobs.values():
+            if job["state"] == "RUNNING":
+                progress = job.get("progress", {})
+                running.append((
+                    _task_label(job["task_id"], job.get("job_id")),
+                    self.node(job.get("executor_name")) or "—",
+                    counts_text(progress) if progress.get("has_pytest") else "—",
+                    duration(job.get("elapsed_seconds")),
+                ))
+        overview = states, tuple((task, node, counts) for task, node, counts, _ in running)
+        if overview == self.last_overview:
+            return
+        self.last_overview = overview
+        self.last_overview_at = now
+
+        failed = sum(states[state] for state in FAILURE_STATES)
+        finished = sum(states[state] for state in TERMINAL_STATES)
+        details = [f"finished {finished}/{len(self.tasks)}", f"passed {states['PASSED']}", f"failed {failed}",
+                   f"running {states['RUNNING']}", f"queued {states['QUEUED']}"]
+        remaining = len(self.tasks) - len(self.jobs)
+        if remaining > 0:
+            details.append(f"awaiting submission {remaining}")
+        for state in sorted(states.keys() - FAILURE_STATES - {"PASSED", "RUNNING", "QUEUED"}):
+            details.append(f"{state.lower()} {states[state]}")
+        print("[workflow] Progress | " + " | ".join(details), flush=True)
+        if running:
+            width = max(len("Task"), *(len(row[0]) for row in running))
+            with self.group(f"Running tasks ({len(running)})"):
+                print(f"{'Task':<{width}}  {'Node':<8}  {'Elapsed':>12}  Pytest")
+                for task, node, counts, elapsed in running:
+                    print(f"{task:<{width}}  {node:<8}  {elapsed:>12}  {counts}")
 
     def handle(self, event):
         if event["type"] == "submitted":
-            print(f"Submitted {event['workflow_id']}", flush=True)
+            print(f"[workflow] Submitted {event['workflow_id']} | {len(self.tasks)} tasks", flush=True)
         elif event["type"] == "console":
             job = event["job_id"]
             fragment = self.console_fragments.get(job, b"")
@@ -212,7 +251,9 @@ class SlurmOutput:
             data = fragment + base64.b64decode(event["data"], validate=True)
             boundary = data.rfind(b"\n") + 1
             if boundary:
-                self.raw(data[:boundary].decode("utf-8", errors="replace").splitlines())
+                label = _task_label(event["task_id"], job)
+                with self.group(f"Program output · {label}"):
+                    self.raw(data[:boundary].decode("utf-8", errors="replace").split("\n")[:-1])
                 self.console_printed[job] = printed + boundary
             tail = data[boundary:]
             # Leave a very long unterminated line for the final file reader.
@@ -220,25 +261,46 @@ class SlurmOutput:
         elif event["type"] == "progress":
             for job in event["jobs"]:
                 self.progress(job)
+            self._workflow_progress()
         elif event["type"] == "log":
             if event.get("event") == "job_state":
                 job = event["job"]
+                self.jobs[job["task_id"]] = job
+                label = _task_label(job["task_id"], job.get("job_id"))
                 print(
-                    f"[{job['task_id']} #{job['job_id']}] {job['state']} {self.node(job['executor_name'])} "
-                    f"{resource_text(job['allocation'])}".rstrip(),
+                    (f"[{label}] {job['state']} {self.node(job.get('executor_name'))} "
+                     f"{resource_text(job.get('allocation', {}))}").rstrip(),
                     flush=True,
                 )
+            elif event.get("event") == "workflow_status":
+                self._workflow_progress()
             elif event.get("event") == "report_output":
                 print(f"[report] {self.redact(one_line(event['message']))}", flush=True)
             else:
                 print(f"[workflow] {self.redact(one_line(event['message']))}", flush=True)
+
+    def _final_console(self, name, job, folder):
+        job_id = job.get("job_id")
+        title = f"Program output · {_task_label(name, job_id)} · {job.get('state', 'NOT_REPORTED')}"
+        if folder and (path := folder / "console.log").is_file() and not path.is_symlink():
+            with path.open("rb") as console:
+                console.seek(self.console_printed.get(job_id, 0))
+                if first := console.readline():
+                    with self.group(title):
+                        self.raw(line.decode("utf-8", errors="replace") for line in chain((first,), console))
+            return
+        with self.group(title):
+            if tail := self.console_fragments.get(job_id):
+                self.raw([tail.decode("utf-8", errors="replace")])
+            print("Console log unavailable.")
 
     def finish(self, result, summary=None):
         directory = result.get("report_dir")
         report = Path(directory) if directory else None
         if summary is None:
             summary = read_json(report / "summary.json", {}) if report else {}
-        jobs = {job["task_id"]: job for job in result.get("job_results", [])}
+        jobs = {task: job for task, job in self.jobs.items() if job["state"] in TERMINAL_STATES}
+        jobs.update((job["task_id"], job) for job in result.get("job_results", []))
         for job in jobs.values():
             self.node(job.get("executor_name"))
         errors = list(dict.fromkeys([*result.get("errors", []), *summary.get("errors", [])]))
@@ -246,11 +308,12 @@ class SlurmOutput:
         lines = [
             f"## Slurm CI · {status}",
             "",
-            "| Task | Node | Job | State | Pytest | Elapsed |",
-            "|---|---|---|---|---|---|",
+            "| Task | Node | Job | State | Pytest | Queue | Elapsed |",
+            "|---|---|---|---|---|---|---|",
         ]
         failures = []
-        for task in self.tasks:
+        tasks = sorted(self.tasks, key=lambda task: jobs.get(task["task_id"], {}).get("state") not in FAILURE_STATES)
+        for task in tasks:
             name = task["task_id"]
             job = jobs.get(name, {})
             state = job.get("state", "NOT_REPORTED")
@@ -262,20 +325,15 @@ class SlurmOutput:
             columns = (
                 name,
                 self.node(job.get("executor_name")) or "—",
-                job.get("job_id", "—"),
+                job.get("job_id") if job.get("job_id") is not None else "—",
                 state,
                 counts_text(counts) or "—",
+                duration(job.get("queue_seconds")),
                 duration(job.get("elapsed_seconds")),
             )
             lines.append("| " + " | ".join(md(value) for value in columns) + " |")
-            with self.group(f"{name} · {state}"):
-                if folder and (console_path := folder / "console.log").is_file() and not console_path.is_symlink():
-                    with console_path.open("rb") as console:
-                        console.seek(self.console_printed.get(job.get("job_id"), 0))
-                        self.raw(line.decode("utf-8", errors="replace") for line in console)
-                else:
-                    print("Console log unavailable.")
-            if state in ("FAILED", "INFRA_ERROR"):
+            self._final_console(name, job, folder)
+            if state in FAILURE_STATES:
                 cases = normalized.get("failures", [])
                 for case in cases:
                     message = self.redact(case["name"] + (f" — {case['message']}" if case["message"] else ""))
@@ -305,7 +363,13 @@ class SlurmOutput:
             for error in errors:
                 lines.append(f"- {md(self.redact(error))}")
                 print(f"[workflow] {self.redact(one_line(error))}")
-        print(f"Slurm CI: {status}", flush=True)
+        states = Counter(job.get("state") for job in jobs.values())
+        finished = sum(states[state] for state in TERMINAL_STATES)
+        failed = sum(states[state] for state in FAILURE_STATES)
+        cancelled = f" | cancelled {states['CANCELLED']}" if states["CANCELLED"] else ""
+        print("────────── Framework · workflow result ──────────", flush=True)
+        print(f"Slurm CI: {status} | finished {finished}/{len(self.tasks)} | passed {states['PASSED']} | "
+              f"failed {failed}{cancelled}", flush=True)
         if path := os.environ.get("GITHUB_STEP_SUMMARY"):
             with open(path, "a", encoding="utf-8") as stream:
                 stream.write("\n".join(lines) + "\n")

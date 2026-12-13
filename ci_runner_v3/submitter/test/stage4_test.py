@@ -452,22 +452,39 @@ class TaskControlTest(LocalComputeCase):
         self.assertTrue(final["success"])
         self.assertEqual((wf.workflow_result_dir / "node-a/101/console.log").read_bytes(), b"live\nlast\n")
 
-    def test_actions_prints_each_line_once_including_the_final_partial_line(self):
-        task = self.task() | {"task_id": "shard"}
-        display = SlurmOutput([task], {"repository_name": "repo", "workflow_name": "ci"})
-        folder = self.root / "report/node-a/42"
-        folder.mkdir(parents=True)
+    def test_actions_groups_interleaved_console_and_prints_each_line_once(self):
+        tasks = [self.task() | {"task_id": name} for name in ("shard", "other")]
+        display = SlurmOutput(tasks, {"repository_name": "repo", "workflow_name": "ci"})
+        report = self.root / "report"
         log = "first line\n完整行\nlast fragment".encode()
-        (folder / "console.log").write_bytes(log)
+        other_log = b"  other output\n::warning::literal\n"
+        jobs = []
+        for task, job_id, content in zip(tasks, (42, 43), (log, other_log)):
+            folder = report / "node-a" / str(job_id)
+            folder.mkdir(parents=True)
+            (folder / "console.log").write_bytes(content)
+            jobs.append({"task_id": task["task_id"], "job_id": job_id, "executor_name": "node-a",
+                         "state": "PASSED", "result_dir": str(folder)})
+        chunks = [("shard", 42, 0, log[:13], ["first line"]),
+                  ("other", 43, 0, other_log, ["  other output", "::warning::literal"]),
+                  ("shard", 42, 13, log[13:], ["完整行"])]
         stdout = io.StringIO()
         with redirect_stdout(stdout), patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.root / "summary")}):
-            for offset, data in ((0, log[:13]), (13, log[13:])):
-                display.handle({"type": "console", "job_id": 42, "task_id": "shard",
+            for name, job_id, offset, data, lines in chunks:
+                start = len(stdout.getvalue())
+                display.handle({"type": "console", "job_id": job_id, "task_id": name,
                                 "offset": offset, "data": base64.b64encode(data).decode()})
-            display.finish({"success": True, "report_dir": str(self.root / "report"), "job_results": [
-                {"task_id": "shard", "job_id": 42, "executor_name": "node-a", "state": "PASSED", "result_dir": str(folder)}]})
-        for line in log.decode().splitlines():
-            self.assertEqual(stdout.getvalue().count(line), 1)
+                title, stop, *body, resume, end = stdout.getvalue()[start:].splitlines()
+                self.assertEqual(title, f"::group::Program output · {name} #{job_id}")
+                self.assertTrue(stop.startswith("::stop-commands::"))
+                self.assertEqual(body, lines)
+                self.assertEqual(resume, f"::{stop.removeprefix('::stop-commands::')}::")
+                self.assertEqual(end, "::endgroup::")
+            display.finish({"success": True, "report_dir": str(report), "job_results": jobs})
+        rendered = stdout.getvalue()
+        for line in (log + b"\n" + other_log).decode().splitlines():
+            self.assertEqual(rendered.count(line), 1)
+        self.assertRegex(rendered, r"::group::Program output · shard #42[^\n]*\n::stop-commands::[^\n]+\nlast fragment\n")
 
     def test_actions_ignores_native_report_links_and_missing_results(self):
         tasks = [self.task() | {"task_id": name} for name in ("linked", "missing")]

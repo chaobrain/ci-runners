@@ -413,9 +413,9 @@ pytest 子进程 ── 每 5 秒 ──> 执行器父进程
 
 `job_worker.py` 子进程通过自身 stdout 管道以逐行 JSON 向父进程汇报 pytest 运行事件和结果，实际测试命令的 stdout/stderr 写入 Job 日志文件，不混入控制消息。父进程每 5 秒将各任务进度汇总后经原有 SSH 连接发送给提交器；提交器转发给 CI Runner。
 
-GitHub 展示由 Runner 的 `ci_runner_v3/ci_client/ci_slurm_output.py` 统一渲染。准备和任务资源申请使用可折叠分组，排队、资源分配、开始、失败与结束即时输出。每个任务的普通进度最多每 30 秒显示一次，60 秒无变化输出心跳。提交器保留面向仓库的逐行 JSON 协议，包含节点、资源、任务状态、实际退出码和耗时。内部源码传输接口须与执行器版本匹配。
+GitHub 展示由 Runner 的 `ci_runner_v3/ci_client/ci_slurm_output.py` 统一渲染。准备和资源申请使用可折叠分组。框架区即时显示排队、资源分配、开始、失败与结束，仅在状态或测试计数有变化时刷新总进度，每分钟最多一次。展开总进度下的运行分片，可查看节点、已运行时间和 pytest 计数。提交器保留面向仓库的逐行 JSON 协议，包含节点、资源、任务状态、实际退出码和耗时。内部源码传输接口须与执行器版本匹配。
 
-执行器每 5 秒传回每个 Task 新增的 console 字节，Worker 退出时先送出尾部，再发送 `done`。Actions 的 `SlurmOutput` 实时打印完整行，按 Job 记录已显示的字节数。报告回传后，从该位置打印剩余内容，包括末尾没有换行的输出。失败测试通过 Actions 错误注释定位，`GITHUB_STEP_SUMMARY` 显示逐任务结果、失败明细及报告状态。
+执行器每 5 秒传回每个 Task 新增的 console 字节，Worker 退出时先送出尾部，再发送 `done`。Actions 将收到的完整行按「分片名 #作业 ID」放入可折叠的程序输出区。报告回传后，从各分片已显示的位置补齐剩余内容，包括末尾没有换行的输出。失败用例立即显示，最终通过 Actions 错误注释定位。`GITHUB_STEP_SUMMARY` 汇总逐任务结果、测试计数、已有的排队和运行耗时以及报告状态，失败分片排在前面。
 
 CI 使用通用报告声明时，Worker 只为声明 `reports.pytest_events` 的 Task 启用 pytest 统计，并读取所填的相对路径。旧 CI 提交沿用原事件文件。执行器与报告端共用 `ci_pytest_progress.py` 的事件聚合逻辑。普通算例只执行提交命令并回传 console。JUnit、Coverage 与 test-map 按 CI 报告配置处理。
 

@@ -158,33 +158,72 @@ class ReportTest(unittest.TestCase):
         self.assertIn("file=pkg/a_test.py,line=5::pkg/a_test.py::test_a — assert x", output.getvalue())
         self.assertIn("### Failed tests", (self.root / "actions-summary").read_text())
 
-    def test_formatter_redacts_private_details_and_throttles_progress(self):
+    def test_formatter_redacts_details_and_limits_workflow_progress(self):
         task = {"task_id": "check", "resources": {"cpus": 2}}
         folder = self.report / "private-node" / "42"
         folder.mkdir(parents=True)
         (folder / "console.log").write_text("::warning::literal\n/private/example/ci_task/source/workflow/pkg/test.py\n"
                                            "http://10.1.2.3/index private-node\n")
         job = {"task_id": "check", "executor_name": "private-node", "job_id": 42, "state": "RUNNING",
-               "elapsed_seconds": 3, "result_dir": str(folder),
+               "elapsed_seconds": 3, "result_dir": str(folder), "allocation": {},
                "progress": {"has_pytest": True, "passed": 1, "failed": 0, "skipped": 0}}
+        other_task = task | {"task_id": "other"}
+        other_job = job | {"task_id": "other", "job_id": 43}
+        failed_job = job | {"progress": job["progress"] | {"failed": 1, "last_failed": "pkg/test.py::test_a"}}
+        initial = {"type": "progress", "jobs": [job, other_job]}
+        failure = {"type": "progress", "jobs": [failed_job]}
+        heartbeat = {"type": "log", "event": "workflow_status", "phase": "EXECUTING",
+                     "message": "EXECUTING: 0/2 jobs finished", "job_count": 2, "submitted": 2, "finished": 0}
         output = io.StringIO()
-        renderer = SlurmOutput([task], {"repository_name": "repo", "workflow_name": "CI"})
+        renderer = SlurmOutput([task, other_task], {"repository_name": "repo", "workflow_name": "CI"})
         with redirect_stdout(output), patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.root / "summary")}), \
-                patch("ci_slurm_output.time.monotonic", side_effect=[0, 5, 30, 60, 65]):
-            for _ in range(4):
-                renderer.progress(job)
-            job["progress"].update(failed=1, last_failed="pkg/test.py::test_a")
-            renderer.progress(job)
-            job.update(state="FAILED", exit_code=1)
-            renderer.finish({"success": False, "report_dir": str(self.report), "job_results": [job]},
+                patch("ci_slurm_output.time.monotonic", return_value=0) as clock:
+            renderer.handle(initial)
+            self.assertEqual(output.getvalue().count("[workflow] Progress |"), 1)
+            self.assertIn("::group::Running tasks (2)", output.getvalue())
+            clock.return_value = 5
+            renderer.handle(failure)
+            self.assertIn("[check #42] Test failed: pkg/test.py::test_a", output.getvalue())
+            renderer.handle(failure)
+            clock.return_value = 59
+            renderer.handle(heartbeat)
+            self.assertEqual(output.getvalue().count("[workflow] Progress |"), 1)
+            clock.return_value = 60
+            renderer.handle(heartbeat)
+            self.assertEqual(output.getvalue().count("[workflow] Progress |"), 2)
+            clock.return_value = 120
+            renderer.handle({"type": "progress", "jobs": [failed_job | {"elapsed_seconds": 123}]})
+            renderer.handle(heartbeat)
+            self.assertEqual(output.getvalue().count("[workflow] Progress |"), 2)
+            finished = failed_job | {"state": "FAILED", "exit_code": 1}
+            renderer.handle({"type": "log", "event": "job_state", "job": finished})
+            self.assertIn("[check #42] FAILED", output.getvalue())
+            renderer.finish({"success": False, "report_dir": str(self.report), "job_results": [finished]},
                             summary={"reports": {}, "errors": [], "tasks": {}})
         public = output.getvalue() + (self.root / "summary").read_text()
-        self.assertEqual(public.count("RUNNING |"), 3)
+        self.assertEqual(public.count("[check #42] Test failed:"), 1)
         self.assertIn("::stop-commands::", public)
         self.assertIn("pkg/test.py", public)
         self.assertIn("node-1", public)
         for private in ("private-node", "/private/example", "10.1.2.3"):
             self.assertNotIn(private, public)
+
+    def test_actions_summary_lists_failed_jobs_first_and_separates_queue_time(self):
+        cases = {"passed": "PASSED", "failed": "FAILED", "infra": "INFRA_ERROR", "timeout": "TIMEOUT"}
+        tasks = [{"task_id": name} for name in cases]
+        jobs = [{"task_id": name, "state": state, "job_id": index, "queue_seconds": 20, "elapsed_seconds": 65}
+                for index, (name, state) in enumerate(cases.items(), start=1)]
+        summary = self.root / "actions-summary"
+        renderer = SlurmOutput(tasks, {"repository_name": "repo", "workflow_name": "CI"})
+        with redirect_stdout(io.StringIO()), patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}):
+            renderer.finish({"success": False, "job_results": jobs})
+        lines = summary.read_text().splitlines()
+        table = [line.split("|")[1:-1] for line in lines if line.startswith("| ")]
+        header, *rows = [[cell.strip() for cell in row] for row in table]
+        self.assertCountEqual([row[0] for row in rows[:-1]], ["failed", "infra", "timeout"])
+        self.assertEqual(rows[-1][0], "passed")
+        self.assertEqual(rows[0][header.index("Queue")], "20s")
+        self.assertEqual(rows[0][header.index("Elapsed")], "1m 05s")
 
     def test_coverage_merges_declared_inputs_and_permits_an_empty_shard(self):
         first = self.task(reports={"junit": ["temp/junit.xml"], "coverage": "temp/cov"})

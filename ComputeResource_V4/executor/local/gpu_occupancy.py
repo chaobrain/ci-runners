@@ -4,11 +4,14 @@ Return states in Slurm GRES index order, never process identifiers or user
 information. Missing or ambiguous observations are not evidence of an idle GPU.
 """
 import csv
+import json
 import os
 import re
 import subprocess
 import time
 from pathlib import Path
+
+from compute_launcher import Launcher_Request
 
 
 PROBE_TIMEOUT = 2.0
@@ -56,8 +59,12 @@ def _gpu_uuids(output):
     return [devices[address] for address in sorted(devices)]
 
 
-def _configured_gpu_indices(mapping, uuids):
+def GPU_ConfiguredIndices(mapping, uuids):
     """Resolve the existing Slurm -> CUDA map without guessing missing devices."""
+    if (not isinstance(uuids, list) or not uuids
+            or any(not isinstance(uuid, str) or not GPU_UUID.fullmatch(uuid) for uuid in uuids)
+            or len({uuid.lower() for uuid in uuids}) != len(uuids)):
+        raise ValueError("invalid GPU UUID inventory")
     indices = {}
     for index, ordinal in mapping.items():
         # The existing mapper accepts a list as well as a scalar. A GPU IDX
@@ -66,7 +73,7 @@ def _configured_gpu_indices(mapping, uuids):
             ordinal = ordinal[0]
         if type(ordinal) is not int or not 0 <= ordinal < len(uuids):
             raise ValueError("invalid CUDA ordinal")
-        gpu_uuid = uuids[ordinal]
+        gpu_uuid = uuids[ordinal].lower()
         if gpu_uuid in indices:
             raise ValueError("duplicate configured GPU")
         indices[gpu_uuid] = index
@@ -101,7 +108,7 @@ def _process_state(pid, index, active_scopes):
     return "busy"
 
 
-def check_gpu_occupancy(mapping, active_scopes):
+def check_gpu_occupancy(mapping, active_scopes, *, isolated=False):
     """Return a complete IDX -> state snapshot with a bounded NVIDIA probe.
 
     active_scopes maps exact live CI scope names to their Slurm GPU indices.
@@ -112,16 +119,23 @@ def check_gpu_occupancy(mapping, active_scopes):
         return unknown
     deadline = time.monotonic() + PROBE_TIMEOUT
     try:
-        uuids = _gpu_uuids(_query("--query-gpu=uuid,pci.bus_id", deadline))
-        indices = _configured_gpu_indices(mapping, uuids)
-        processes = _rows(_query("--query-compute-apps=gpu_uuid,pid", deadline))
+        if isolated:
+            status = json.loads(Launcher_Request({"operation": "gpu_status"}, timeout=PROBE_TIMEOUT, isolated=True))
+            uuids = status["uuids"]
+            output = status["processes"]
+        else:
+            uuids = _gpu_uuids(_query("--query-gpu=uuid,pci.bus_id", deadline))
+            output = _query("--query-compute-apps=gpu_uuid,pid", deadline)
+        indices = GPU_ConfiguredIndices(mapping, uuids)
+        inventory = {uuid.lower() for uuid in uuids}
+        processes = _rows(output)
         states = {str(index): "free" for index in mapping}
         priority = {"free": 0, "unknown": 1, "busy": 2}
         for gpu_uuid, pid in processes:
             if time.monotonic() >= deadline:
                 raise TimeoutError("GPU probe deadline expired")
             gpu_uuid = gpu_uuid.lower()
-            if gpu_uuid not in uuids:
+            if gpu_uuid not in inventory:
                 raise ValueError("unrecognized process GPU")
             if gpu_uuid not in indices:
                 continue  # Physical GPU not allocated to this executor.
@@ -133,6 +147,6 @@ def check_gpu_occupancy(mapping, active_scopes):
         if time.monotonic() >= deadline:
             raise TimeoutError("GPU probe deadline expired")
         return states
-    except (OSError, subprocess.SubprocessError, ValueError, UnicodeError, csv.Error):
+    except (OSError, subprocess.SubprocessError, RuntimeError, KeyError, TypeError, ValueError, csv.Error):
         # A partial or failed query is never reported as free.
         return unknown

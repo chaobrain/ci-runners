@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic, time
 
-from gpu_occupancy import GPU_STATUS_INTERVAL, check_gpu_occupancy
+from gpu_occupancy import GPU_STATUS_INTERVAL, GPU_ConfiguredIndices, check_gpu_occupancy
 from job_worker import ScopeCleanupError, confirm_scope_stopped, job_scope_name, monotonic_deadline, write_job_test_inputs
 from shared_direct import SharedDirect_Start, SharedDirect_Stop
 from compute_launcher import Identity_Verify, Launcher_Request
@@ -33,6 +33,7 @@ from service_logs import ServiceLogStore
 
 PROGRESS_INTERVAL = 5
 MESSAGE_LIMIT = 32 * 1024 * 1024
+GPU_POLICY_PATH = Path("/usr/local/bin/compute-launcher.gpu.json")
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,13 @@ class ExecutorConfig:
     service_log_retention_days: int = 30
     service_log_max_records: int = 100000
     compute_mode: str = "user_uid"
+    gpu_isolation: bool = False
+
+    def __post_init__(self):
+        if type(self.gpu_isolation) is not bool:
+            raise ValueError("gpu_isolation must be a boolean")
+        if self.gpu_isolation and (self.compute_mode != "user_uid" or not self.gpu_occupancy_monitor):
+            raise ValueError("gpu_isolation requires user_uid and gpu_occupancy_monitor")
 
 
 @dataclass(frozen=True)
@@ -138,6 +146,7 @@ class JobState:
     timeout_requested: bool = False
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
     deadline_wakeup: asyncio.TimerHandle | None = None
+    gpu_isolation: bool = False
 
     def __post_init__(self):
         if self.python_path is not None:
@@ -146,6 +155,11 @@ class JobState:
     @property
     def shared_direct(self):
         return self.shared_output is not None
+
+    @property
+    def _worker_managed(self):
+        """Compute and isolated CI workers must acknowledge startup and termination."""
+        return self.python_path is not None or self.gpu_isolation
 
     def startup_exit_code(self):
         if self.cancel_requested:
@@ -239,6 +253,8 @@ def Executor_ParseConfig(settings):
                 index = int(key)
             except (ValueError, TypeError):
                 raise ValueError(f"{name} requires integer resource indexes") from None
+            if settings.get("gpu_isolation") and name == "slurm_gpu_to_cuda_device" and index in mapping:
+                raise ValueError("gpu_isolation requires unique Slurm GPU indexes")
             local_ids = value if isinstance(value, list) else [value]
             if index < 0 or any(type(item) is not int or item < 0 for item in local_ids):
                 raise ValueError(f"{name} requires nonnegative resource indexes")
@@ -264,6 +280,7 @@ def Executor_ParseConfig(settings):
         slurm_gpu_to_cuda_device=_executor_mapping("slurm_gpu_to_cuda_device"),
         local_resource_groups=settings.get("local_resource_groups", {}),
         gpu_occupancy_monitor=gpu_occupancy_monitor,
+        gpu_isolation=settings.get("gpu_isolation", False),
         service_log_retention_days=retention, service_log_max_records=max_records,
     )
 
@@ -343,18 +360,21 @@ def ensure_shared_venv(config: ExecutorConfig, paths: WorkflowEnvironmentPaths, 
                 and (paths.venv_dir / "pyvenv.cfg").is_file())
 
     marker_exists = paths.ready_marker.is_file()
+    if config.gpu_isolation and marker_exists and not already_ready:
+        raise RuntimeError("Cannot reuse a previous CI workspace on an isolated node")
     if already_ready or marker_exists:
         if not marker_exists or not venv_files_valid() or not paths.pip_lock_path.is_file():
             raise RuntimeError(f"Ready workflow environment is incomplete: {paths.venv_dir}")
         return paths.venv_python
 
-    paths.pip_lock_path.parent.mkdir(parents=True, exist_ok=True)
+    paths.pip_lock_path.parent.mkdir(mode=0o700 if config.gpu_isolation else 0o777, parents=True, exist_ok=True)
     paths.pip_lock_path.touch(exist_ok=True)
     # A failed or interrupted creation can leave bin/python behind. Until the
     # ready marker exists no worker can have used this environment.
     if paths.venv_dir.exists():
         shutil.rmtree(paths.venv_dir)
-    subprocess.run([str(config.base_python_path), "-m", "venv", str(paths.venv_dir)],
+    flags = ["-I"] if config.gpu_isolation else []
+    subprocess.run([str(config.base_python_path), *flags, "-m", "venv", str(paths.venv_dir)],
                    stdout=sys.stderr, check=True)
     if not venv_files_valid():
         raise RuntimeError(f"Workflow virtual environment was not created: {paths.venv_dir}")
@@ -375,11 +395,13 @@ def _worker_confirmStopped(job):
         SharedDirect_Stop(pid, job.worker_start)
         if job.worker_scope:
             confirm_scope_stopped(job.worker_scope)
+    elif job.gpu_isolation:
+        confirm_scope_stopped(job_scope_name(job.slurm_job_id, pid, True), isolated=True)
     else:
         confirm_scope_stopped(job_scope_name(job.slurm_job_id, pid, job.python_path is not None))
 
 
-def _output_prepare(job):
+def _output_prepare(job, ci_environment=None):
     if job.shared_direct:
         output = job.shared_output
         for parent in (output.parent.parent, output.parent):
@@ -398,10 +420,21 @@ def _output_prepare(job):
     output = job_dir / "output"
     output.mkdir(mode=0o700)
     # Ancestors above the executor root are provisioned by the node administrator.
-    subprocess.run(["setfacl", "-m", f"u:{uid}:--x", str(job_dir.parent), str(source.parent),
+    setfacl = "/usr/bin/setfacl" if job.gpu_isolation else "setfacl"
+    subprocess.run([setfacl, "-m", f"u:{uid}:--x", str(job_dir.parent), str(source.parent),
                     str(job_dir)], check=True)
-    subprocess.run(["setfacl", "-R", "-P", "-m", f"u:{uid}:rX,g::---,o::---", str(source)], check=True)
-    subprocess.run(["setfacl", "-m", f"u:{uid}:rwx,d:u::rwx,d:u:{os.geteuid()}:r-x,d:g::---,d:o::---",
+    if job.python_path is not None:
+        subprocess.run([setfacl, "-R", "-P", "-m", f"u:{uid}:rX,g::---,o::---", str(source)], check=True)
+    elif ci_environment is not None:
+        # Only prepare a fresh workflow. Never revisit a tree that a CI job
+        # could already have modified, and never follow venv interpreter links.
+        access = f"u:{uid}:rwX,g::---,o::---,d:u::rwx,d:u:{os.geteuid()}:rwx,d:g::---,d:o::---"
+        subprocess.run([setfacl, "-R", "-P", "-m", access, str(source),
+                        str(ci_environment.venv_dir)], check=True)
+        subprocess.run([setfacl, "-m", f"u:{uid}:rw-", str(ci_environment.pip_lock_path)], check=True)
+        subprocess.run([setfacl, "-m", f"u:{uid}:--x", str(ci_environment.venv_dir.parent),
+                        str(ci_environment.venv_dir.parent.parent)], check=True)
+    subprocess.run([setfacl, "-m", f"u:{uid}:rwx,d:u::rwx,d:u:{os.geteuid()}:r-x,d:g::---,d:o::---",
                     str(output)], check=True)
 
 
@@ -493,7 +526,21 @@ class Executor:
         self.exclusive_cleanup_done = False
         self.active_report_workflow_id = None
         self.fatal_failure = None
+        self.ci_identity = None
+        self.gpu_uuids = []
         self.service_logs = executor_service_logs(config)
+
+    def _gpu_probe(self):
+        """Validate the launcher's PCI-ordered inventory before accepting any jobs."""
+        try:
+            probe = json.loads(Launcher_Request({"operation": "gpu_probe"}, isolated=True))
+            identity, uuids = probe["identity"], probe["uuids"]
+            if Identity_Verify(identity).pw_uid == os.geteuid():
+                raise ValueError("CI needs a separate execution identity")
+            GPU_ConfiguredIndices(self.config.slurm_gpu_to_cuda_device, uuids)
+        except (KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
+            raise ValueError(f"GPU isolation probe failed ({error})") from error
+        self.ci_identity, self.gpu_uuids = identity, uuids
 
     def log_service(self, level, message):
         try:
@@ -606,7 +653,12 @@ class Executor:
         if (exclusive or python_path is not None) and (
                 type(deadline_epoch) not in (int, float) or not 0 < deadline_epoch < float("inf")):
             raise ValueError("Task requires a finite positive deadline_epoch")
-        identity = assigned_job.get("identity") if python_path is not None else None
+        identity = assigned_job.get("identity") if python_path is not None else self.ci_identity
+        if self.config.gpu_isolation:
+            if self.ci_identity is None:
+                raise ValueError("GPU isolation probe has not completed")
+            if python_path is not None and isinstance(identity, dict) and identity.get("uid") == self.ci_identity["uid"]:
+                raise ValueError("CI identity is reserved")
         shared = python_path is not None and self.config.compute_mode == "shared_direct"
         if python_path is not None:
             if assigned_job.get("compute_mode", "user_uid") != self.config.compute_mode:
@@ -639,6 +691,7 @@ class Executor:
             task_inputs=assigned_job.get("task_inputs", {}),
             slurm_allocation=assigned_job["allocation"],
             identity=identity,
+            gpu_isolation=self.config.gpu_isolation,
             shared_output=self.paths.ci_task_root / "outputs" / workflow_id / str(slurm_job_id) if shared else None,
             exclusive=exclusive, deadline_epoch=deadline_epoch, python_path=python_path,
             stream_console=assigned_job.get("stream_console") is True,
@@ -689,7 +742,7 @@ class Executor:
             job.cancel_requested = not timeout
         job.stop_event.set()
         self.admission_changed()
-        if job.python_path is not None and not job.worker_ready:
+        if job._worker_managed and not job.worker_ready:
             return
         if job.job_worker_process is not None and job.job_worker_process.returncode is None:
             try:
@@ -702,9 +755,9 @@ class Executor:
 
     def create_job_result_dir(self, job):
         directory = self.paths.ci_task_root / str(job.slurm_job_id)
-        directory.mkdir(mode=0o700, parents=True, exist_ok=job.python_path is None)
+        directory.mkdir(mode=0o700, parents=True, exist_ok=not job._worker_managed)
         job.job_result_dir = directory
-        if job.python_path is not None:
+        if job._worker_managed:
             (directory / ".compute").touch()
         return job.job_result_dir
 
@@ -755,6 +808,8 @@ class Executor:
         }
         if not job.shared_direct:
             spec["task_inputs"] = job.task_inputs
+        if job.gpu_isolation:
+            spec.update(gpu_isolation=True, identity=job.identity)
         if job.python_path is not None:
             spec.update(source="compute", python_path=job.python_path, compute_mode=self.config.compute_mode)
             if job.shared_direct:
@@ -782,13 +837,19 @@ class Executor:
                 if job.startup_exit_code() is None:
                     await self.ensure_local_repository_source(job)
                     if job.startup_exit_code() is None:
-                        if job.python_path is not None:
-                            await asyncio.to_thread(_output_prepare, job)
-                        else:
+                        ci_environment = None
+                        if job.python_path is None and (not job.gpu_isolation or not workflow.environment_ready):
                             await asyncio.to_thread(ensure_shared_venv, self.config, workflow_paths,
                                                     already_ready=workflow.environment_ready)
+                            ci_environment = workflow_paths
+                        if job._worker_managed:
+                            await asyncio.to_thread(_output_prepare, job, ci_environment)
+                        if ci_environment is not None:
                             workflow.environment_ready = True
                         job.local_job_resources = resolve_local_job_resources(job.slurm_allocation, self.config)
+                        if job.gpu_isolation:
+                            job.local_job_resources["gpu_uuids"] = [
+                                self.gpu_uuids[index] for index in job.local_job_resources["cuda_device_ids"]]
                 exit_code = job.startup_exit_code()
                 if exit_code is not None:
                     job.stopped_by_request = job.cancel_requested
@@ -802,7 +863,7 @@ class Executor:
                 self.log_service("ERROR", f"Job {job.slurm_job_id} preparation failed ({type(error).__name__})")
                 if job.job_worker_process is not None:
                     await self.stop_job_worker(job)
-                    if (job.exclusive or job.python_path is not None) and job.execution_exit_code is None:
+                    if (job.exclusive or job._worker_managed) and job.execution_exit_code is None:
                         await asyncio.to_thread(_worker_confirmStopped, job)
                         # The worker could have started a launcher before an
                         # IPC failure. Without its completion event the
@@ -832,7 +893,7 @@ class Executor:
                 command, job.slurm_job_id, job.local_job_resources["memory_limit"], MESSAGE_LIMIT)
             job_spec["worker_scope"] = job.worker_scope
         else:
-            if job.python_path is not None:
+            if job._worker_managed:
                 (job.job_result_dir / ".handoff-pending").touch()
             job.job_worker_process = await asyncio.create_subprocess_exec(
                 *command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=MESSAGE_LIMIT)
@@ -850,7 +911,7 @@ class Executor:
                 process.terminate()
             except ProcessLookupError:
                 pass
-        if not job.exclusive and job.python_path is None:
+        if not job.exclusive and not job._worker_managed:
             await process.wait()
             return
         try:
@@ -872,7 +933,7 @@ class Executor:
             # Worker monitors run independently of the service coroutines.
             # Any exclusive monitor failure must close the controller channel,
             # not silently strand the workflow waiting for a completion ACK.
-            if (job.exclusive or job.python_path is not None) and self.fatal_failure is not None and not self.fatal_failure.done():
+            if (job.exclusive or job._worker_managed) and self.fatal_failure is not None and not self.fatal_failure.done():
                 self.fatal_failure.set_result(error)
             raise
 
@@ -883,7 +944,7 @@ class Executor:
         try:
             async for line in process.stdout:
                 message = json.loads(line)
-                if message["type"] == "worker_ready" and job.python_path is not None:
+                if message["type"] == "worker_ready" and job._worker_managed:
                     job.worker_ready = True
                     if job.cancel_requested or job.timeout_requested:
                         self.stop_requested_job(job)
@@ -907,7 +968,7 @@ class Executor:
             self.log_service("ERROR", f"Job {job.slurm_job_id} worker channel failed ({type(error).__name__})")
             await self.stop_job_worker(job)
         returncode = await process.wait()
-        if job.exclusive or job.python_path is not None:
+        if job.exclusive or job._worker_managed:
             # Verify separately from the worker. A signal, worker crash or
             # launcher exit must not give the controller a false done ACK.
             await asyncio.to_thread(_worker_confirmStopped, job)
@@ -927,18 +988,21 @@ class Executor:
         if job.cancel_requested and job.python_path is None:
             exit_code = 143
             failure_kind = None
-        if job.python_path is not None and not job.shared_direct:
+        if job._worker_managed and not job.shared_direct:
             unit = job_scope_name(job.slurm_job_id, process.pid, True)
+            request = {"operation": "grant", "unit": unit, "identity": job.identity,
+                       "resources": job.local_job_resources, "output": str(job.job_result_dir / "output")}
             try:
-                await asyncio.to_thread(Launcher_Request, {
-                    "operation": "grant", "unit": unit, "identity": job.identity,
-                    "resources": job.local_job_resources, "output": str(job.job_result_dir / "output"),
-                }, 135)
+                if job.gpu_isolation:
+                    request.update(operation="gpu_grant", gpu_isolation=True, ci=job.python_path is None)
+                    await asyncio.to_thread(Launcher_Request, request, 135, isolated=True)
+                else:
+                    await asyncio.to_thread(Launcher_Request, request, 135)
                 (job.job_result_dir / ".handoff-pending").unlink()
             except (OSError, subprocess.SubprocessError, RuntimeError):
                 self.log_service("ERROR", f"Job {job.slurm_job_id} output ACL handoff failed")
             finally:
-                await asyncio.to_thread(confirm_scope_stopped, unit)
+                await asyncio.to_thread(_worker_confirmStopped, job)
         await self.record_job_completion(job, exit_code, failure_kind)
 
     async def flush_console(self, job):
@@ -1022,14 +1086,17 @@ class Executor:
                 # Snapshot live allocations before probing off the event loop.
                 active_scopes = {
                     (job.worker_scope if job.shared_direct else
-                     job_scope_name(job.slurm_job_id, job.job_worker_process.pid, job.python_path is not None)):
+                     job_scope_name(job.slurm_job_id, job.job_worker_process.pid, job._worker_managed)):
                         frozenset(job.slurm_allocation["gpu_ids"])
                     for job in self.executor_jobs_by_slurm_id.values()
                     if job.execution_exit_code is None and job.job_worker_process is not None
                     and (not job.shared_direct or job.worker_scope)
                 }
                 try:
-                    states = await asyncio.to_thread(check_gpu_occupancy, mapping, active_scopes)
+                    if self.config.gpu_isolation:
+                        states = await asyncio.to_thread(check_gpu_occupancy, mapping, active_scopes, isolated=True)
+                    else:
+                        states = await asyncio.to_thread(check_gpu_occupancy, mapping, active_scopes)
                 except Exception:
                     # An unexpected local probe failure must not stop CI execution.
                     states = {str(index): "unknown" for index in mapping}
@@ -1145,11 +1212,22 @@ class Executor:
         return "; ".join(errors) or None
 
     async def run_executor(self):
+        if self.config.gpu_isolation:
+            await asyncio.to_thread(self._gpu_probe)
+        else:
+            try:
+                GPU_POLICY_PATH.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise ValueError("Managed GPU node requires gpu_isolation")
         self.paths.ci_task_root.mkdir(parents=True, exist_ok=True)
         self.paths.controller_pip_lock_path.touch(exist_ok=True)
         await self.open_controller_channel()
         ready = {"type": "ready", "executor_name": self.config.executor_name, "compute_deadline_v3": True}
-        if self.config.compute_mode == "shared_direct":
+        if self.config.gpu_isolation:
+            ready["compute_identity_v1"] = True
+        elif self.config.compute_mode == "shared_direct":
             if os.access("/usr/bin/taskset", os.X_OK):
                 ready["compute_shared_direct_v1"] = True
             else:

@@ -4,6 +4,7 @@
 The privileged entry only manages named compute units. Paths, commands, task
 inputs and environment are interpreted inside the unprivileged service.
 """
+import errno
 import json
 import math
 import os
@@ -34,19 +35,127 @@ def Identity_Verify(identity, *, running=False):
     return account
 
 
-def Launcher_Command():
+_SYSTEM_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+_ACCOUNTS = Path(__file__).with_suffix(".accounts.json")
+_GPU_POLICY = Path(__file__).with_suffix(".gpu.json")
+_GPU_ROOT = Path("/proc/driver/nvidia/gpus")
+_GPU_CONTROL = ("/dev/nvidiactl", "/dev/nvidia-uvm")
+
+
+def Launcher_Command(*, isolated=False):
+    if isolated:
+        return ["/usr/bin/sudo", "-n", "/usr/local/bin/compute-launcher"]
     binary = shutil.which("compute-launcher")
     if not binary:
         raise RuntimeError("compute-launcher unavailable")
     return ["sudo", "-n", binary]
 
 
-def Launcher_Request(request, timeout=30):
-    result = subprocess.run(Launcher_Command(), input=json.dumps(request).encode(),
+def Launcher_Request(request, timeout=30, *, isolated=False):
+    command = Launcher_Command(isolated=True) if isolated else Launcher_Command()
+    result = subprocess.run(command, input=json.dumps(request).encode(), env=_SYSTEM_ENV if isolated else None,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
     if result.returncode:
+        if isolated and request["operation"] == "gpu_probe":
+            reason = result.stderr.decode(errors="replace").strip()[-512:]
+            raise RuntimeError(f"GPU probe rejected ({reason})")
         raise RuntimeError("compute launcher rejected " + request["operation"])
     return result.stdout
+
+
+def _gpu_inventory():
+    """Read the driver's UUID and device minor together, in CUDA PCI order."""
+    inventory = {}
+    for device in _GPU_ROOT.iterdir():
+        fields = {}
+        for line in (device / "information").read_text().splitlines():
+            key, _, value = line.partition(":")
+            fields[key.strip()] = value.strip()
+        pci = fields["Bus Location"].lower()
+        uuid = fields["GPU UUID"]
+        minor = int(fields["Device Minor"])
+        if (not re.fullmatch(r"[\da-f]{4,8}:[\da-f]{2}:[\da-f]{2}\.[0-7]", pci)
+                or pci != device.name.lower()
+                or not re.fullmatch(r"GPU-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}", uuid, re.I)
+                or not 0 <= minor < 255):
+            raise ValueError("invalid physical GPU identity")
+        address = tuple(int(part, 16) for part in re.split("[:.]", pci))
+        path = f"/dev/nvidia{minor}"
+        node = os.stat(path, follow_symlinks=False)
+        if (not stat.S_ISCHR(node.st_mode) or node.st_rdev != os.makedev(195, minor)
+                or address in inventory):
+            raise ValueError("ambiguous physical GPU device")
+        inventory[address] = ("GPU-" + uuid[4:].lower(), path)
+    devices = dict(inventory[address] for address in sorted(inventory))
+    if not devices or len(devices) != len(inventory) or len(set(devices.values())) != len(inventory):
+        raise ValueError("missing or duplicate physical GPU")
+    return devices
+
+
+def _gpu_accessCheck(denied, allowed=()):
+    """Verify both sides of the device policy under the final task identity."""
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+    for path in denied:
+        try:
+            fd = os.open(path, flags)
+        except PermissionError as error:
+            if error.errno == errno.EPERM:
+                continue
+            raise
+        os.close(fd)
+        raise PermissionError(f"GPU device policy is ineffective for {path}")
+    for path in allowed:
+        os.close(os.open(path, flags))
+
+
+def _gpu_service(account, arguments, *, properties=(), payload=b"", timeout=5):
+    """Fixed diagnostics run outside the executor's SSH session, without root."""
+    command = ["/usr/bin/systemd-run", "--system", "--wait", "--quiet", "--pipe", "--collect",
+               f"--uid={account.pw_uid}", f"--gid={account.pw_gid}", "-p", "NoNewPrivileges=yes",
+               "-p", f"RuntimeMaxSec={timeout}", *properties, *arguments]
+    return subprocess.run(command, cwd="/", env=_SYSTEM_ENV, input=payload, stdout=subprocess.PIPE,
+                          check=True, timeout=timeout + 1).stdout
+
+
+def _gpu_diagnostics(operation, identity, caller):
+    if not Path("/sys/fs/cgroup/cgroup.controllers").is_file():
+        raise RuntimeError("GPU isolation requires unified cgroup v2")
+    devices = _gpu_inventory()
+    result = {"uuids": list(devices)}
+    if operation == "gpu_probe":
+        # Verify both the site-wide login policy and a zero-card job in situ.
+        account = Identity_Verify(identity)
+        for properties in (["--slice=user.slice"], ["--slice=compute.slice", "-p", "DevicePolicy=closed"]):
+            _gpu_service(account, ["/usr/bin/python3", "-I", str(Path(__file__).resolve()), "check"],
+                         properties=properties, payload=json.dumps(list(devices.values())).encode())
+        result["identity"] = identity
+    else:
+        result["processes"] = _gpu_service(
+            pwd.getpwuid(caller), ["/usr/bin/nvidia-smi", "--query-compute-apps=gpu_uuid,pid",
+                                  "--format=csv,noheader,nounits"], timeout=2).decode()
+    print(json.dumps(result))
+    return 0
+
+
+def _gpu_properties(request):
+    devices = _gpu_inventory()
+    allowed = []
+    if request["operation"] == "gpu_run":
+        resources = request["resources"]
+        ids = resources["cuda_device_ids"]
+        uuids = list(devices)
+        if (not isinstance(ids, list) or any(type(i) is not int or not 0 <= i < len(devices) for i in ids)
+                or len(set(ids)) != len(ids) or [uuids[i] for i in ids] != resources["gpu_uuids"]):
+            raise ValueError("GPU assignment does not match the physical inventory")
+        allowed = [devices[uuid] for uuid in resources["gpu_uuids"]]
+    request["denied_devices"] = [path for path in devices.values() if path not in allowed]
+    request["allowed_devices"] = [*_GPU_CONTROL, *allowed] if allowed else []
+    properties = ["--slice=compute.slice", "-p", "DevicePolicy=closed"]
+    for path in request["allowed_devices"]:
+        if not stat.S_ISCHR(os.stat(path, follow_symlinks=False).st_mode):
+            raise ValueError("missing GPU driver device")
+        properties.extend(["-p", f"DeviceAllow={path} rw"])
+    return properties
 
 
 def _output_share(root, service_uid):
@@ -81,15 +190,33 @@ def Launcher_Child(request):
     """Run only after systemd has switched to the exact account and group set."""
     account = Identity_Verify(request["identity"], running=True)
     output = Path(request["output"])
-    if request["operation"] == "grant":
+    ci = request.get("ci", False)
+    if request.get("gpu_isolation"):
+        _gpu_accessCheck(request["denied_devices"], request["allowed_devices"])
+    if request["operation"] in ("grant", "gpu_grant"):
+        if ci and (output / "scratch").exists():
+            shutil.rmtree(output / "scratch")
         _output_share(output, request["service_uid"])
         return 0
-    if time.monotonic() >= request["deadline"]:
+    deadline = request["deadline"]
+    if deadline is not None and time.monotonic() >= deadline:
         print("timeout", flush=True)
         return 124
     os.chdir(request["source"])
-    command, env = Compute_Command(request["python"], request["command"], request["env"],
-                                   request["resources"], output, account)
+    if ci:
+        command, env = request["command"], request["env"]
+        env.update(HOME=account.pw_dir, LOGNAME=account.pw_name, USER=account.pw_name)
+        directories = [output / name for name in ("scratch/bin", "temp", "results")]
+        if "CI_PYTEST_EVENT_FILE" in env:
+            directories.append(Path(env["CI_PYTEST_EVENT_FILE"]).parent)
+        for directory in directories:
+            directory.mkdir(parents=True, exist_ok=True)
+    else:
+        command, env = Compute_Command(request["python"], request["command"], request["env"],
+                                       request["resources"], output, account)
+    if request.get("gpu_isolation"):
+        # Device filtering may renumber CUDA ordinals inside the task.
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(request["resources"]["gpu_uuids"])
     for name, value in request["inputs"].items():
         target = (output / name).resolve()
         if not target.is_relative_to(output.resolve()) or target == output.resolve():
@@ -97,7 +224,7 @@ def Launcher_Child(request):
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("x", encoding="utf-8") as stream:
             stream.write(json.dumps(value, ensure_ascii=False) + "\n")
-    if time.monotonic() >= request["deadline"]:
+    if deadline is not None and time.monotonic() >= deadline:
         print("timeout", flush=True)
         return 124
     # stdout is a private launch acknowledgement. User output goes to the log pipe.
@@ -136,29 +263,56 @@ def _unit_stop(unit):
         raise RuntimeError("cannot confirm compute unit stopped")
 
 
+def _launcher_registry(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600:
+        raise PermissionError(f"{path.name} must be root-owned with mode 0600")
+    return json.loads(path.read_bytes())
+
+
 def Launcher_System(request):
     if os.geteuid() != 0 or not os.environ.get("SUDO_UID"):
         raise PermissionError("restricted launcher requires delegated service identity")
     operation = request["operation"]
-    if operation == "probe":
-        if (not Path("/run/systemd/system").is_dir() or not Path(__file__).with_suffix(".accounts.json").is_file()
+    caller = int(os.environ["SUDO_UID"])
+    if operation not in ("probe", "gpu_probe", "gpu_status"):
+        unit = request["unit"]
+        if not re.fullmatch(r"ci-job-[1-9][0-9]*-[1-9][0-9]*\.service", unit):
+            raise ValueError("invalid compute unit")
+        # Cleanup must remain available even if a policy file has been removed.
+        if operation == "stop":
+            _unit_stop(unit)
+            return 0
+        if operation not in ("run", "grant", "gpu_run", "gpu_grant"):
+            raise ValueError("invalid compute operation")
+    isolated = operation.startswith("gpu_")
+    if not isolated and _GPU_POLICY.exists():
+        raise PermissionError("node requires GPU isolation")
+    if operation in ("probe", "gpu_probe"):
+        if (not Path("/run/systemd/system").is_dir() or not _ACCOUNTS.is_file()
                 or not all(os.access("/usr/bin/" + name, os.X_OK) for name in ("setfacl", "systemctl", "systemd-run"))):
             raise RuntimeError("missing system manager or trusted accounts")
-        print("compute_identity_v1")
-        return 0
-    unit = request["unit"]
-    if not re.fullmatch(r"ci-job-[1-9][0-9]*-[1-9][0-9]*\.service", unit):
-        raise ValueError("invalid compute unit")
-    if operation == "stop":
-        _unit_stop(unit)
-        return 0
-    if operation not in ("run", "grant"):
-        raise ValueError("invalid compute operation")
+        if operation == "probe":
+            print("compute_identity_v1")
+            return 0
+    if isolated:
+        trusted = _launcher_registry(_ACCOUNTS)
+        ci_identity = _launcher_registry(_GPU_POLICY)
+        ci_uid = Identity_Verify(ci_identity).pw_uid
+        if ci_uid == caller or any(entry["uid"] == ci_uid for entry in trusted.values()):
+            raise PermissionError("CI account must be separate from the executor and submitters")
+        if operation in ("gpu_probe", "gpu_status"):
+            return _gpu_diagnostics(operation, ci_identity, caller)
+    else:
+        trusted = json.loads(_ACCOUNTS.read_bytes())
+    ci = request.get("ci", False)
+    if (type(ci) is not bool or (ci and not isolated)
+            or request.get("gpu_isolation", False) is not isolated):
+        raise ValueError("invalid GPU isolation flags")
     account = Identity_Verify(request["identity"])
-    trusted = json.loads(Path(__file__).with_suffix(".accounts.json").read_bytes())
-    entry = trusted.get(account.pw_name)
-    caller = int(os.environ["SUDO_UID"])
+    entry = ci_identity if ci else trusted.get(account.pw_name)
     if (not entry or account.pw_uid in (0, caller) or entry["uid"] != account.pw_uid
+            or (ci and entry["linux_user"] != account.pw_name)
             or entry["gid"] != account.pw_gid or set(entry["groups"]) - {account.pw_gid}
             != set(request["identity"]["groups"]) - {account.pw_gid}):
         raise PermissionError("unapproved execution identity")
@@ -168,20 +322,27 @@ def Launcher_System(request):
     if (not isinstance(cpus, list) or not cpus or any(type(n) is not int or n < 0 for n in cpus)
             or type(memory) is not int or memory <= 0):
         raise ValueError("invalid task resources")
-    seconds = 120 if operation == "grant" else max(1, math.ceil(request["deadline"] - time.monotonic()))
+    limits = _gpu_properties(request) if isolated else []
+    if operation in ("grant", "gpu_grant"):
+        limits.extend(["-p", "RuntimeMaxSec=122"])
+    elif not ci or request["deadline"] is not None:
+        seconds = max(1, math.ceil(request["deadline"] - time.monotonic()))
+        limits.extend(["-p", f"RuntimeMaxSec={seconds + 2}"])
     args = ["/usr/bin/systemd-run", "--system", "--quiet", "--wait", "--pipe", "--collect",
             "--service-type=exec", f"--unit={unit}", f"--uid={account.pw_uid}", f"--gid={account.pw_gid}",
             "-p", "NoNewPrivileges=yes", "-p", "KillMode=control-group", "-p", "TimeoutStopSec=5",
-            "-p", f"RuntimeMaxSec={seconds + 2}", "-p", f"MemoryMax={memory}M",
+            *limits, "-p", f"MemoryMax={memory}M",
             "-p", "AllowedCPUs=" + ",".join(map(str, cpus)),
             "/usr/bin/python3", "-I", str(Path(__file__).resolve()), "child"]
-    return subprocess.run(args, input=json.dumps(request).encode(), cwd="/",
-                          env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}).returncode
+    return subprocess.run(args, input=json.dumps(request).encode(), cwd="/", env=_SYSTEM_ENV).returncode
 
 
 if __name__ == "__main__":
     try:
         payload = json.load(sys.stdin)
+        if sys.argv[1:] == ["check"] and os.geteuid() != 0:
+            _gpu_accessCheck(payload)
+            sys.exit(0)
         if sys.argv[1:] == ["child"] and os.geteuid() != 0:
             sys.exit(Launcher_Child(payload))
         if len(sys.argv) == 1:

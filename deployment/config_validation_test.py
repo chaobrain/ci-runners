@@ -157,6 +157,9 @@ class Deployment_ConfigValidationTest(unittest.TestCase):
         original = (REPO / "templates/executor.toml.example").read_text()
         for contents, message in (
             (original.replace('"user_uid"', '"shared_slurm"'), "compute_mode"),
+            ("gpu_isolation = 1\n" + original, "gpu_isolation"),
+            ("gpu_isolation = true\n" + original.replace('"user_uid"', '"shared_direct"'), "gpu_isolation"),
+            ("gpu_isolation = true\ngpu_occupancy_monitor = false\n" + original, "gpu_isolation"),
             (original.replace("0 = 0", "0 = -1", 1), "nonnegative resource indexes"),
             (original.replace("[slurm_cpu_to_os_cpu]", "[other_cpu]"), "slurm_cpu_to_os_cpu"),
             (original.replace("service_log_retention_days = 30", "service_log_retention_days = 0"),
@@ -168,6 +171,16 @@ class Deployment_ConfigValidationTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn(message, result.stderr)
                 self.assertFalse(self.runtime.exists())
+
+    def test_executorGpuIsolation(self):
+        template = (REPO / "templates/executor.toml.example").read_text()
+        runtime = self.runtime / "executor/executor.toml"
+        for setting, expected in (("", False), ("gpu_isolation = true", True),
+                                  ("", True), ("gpu_isolation = false", False)):
+            with self.subTest(setting=setting, expected=expected):
+                result = self._run_executor(f"{setting}\n{template}")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIs(tomllib.loads(runtime.read_text())["gpu_isolation"], expected)
 
     def test_node_template_settings_and_legacy_mappings(self):
         config = '\n'.join([

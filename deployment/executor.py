@@ -84,6 +84,7 @@ def build_executor_settings(args, node_settings, previous_settings, executor_roo
     return {
         "executor_name": args.node,
         "compute_mode": node_settings.get("compute_mode", previous_settings.get("compute_mode", "user_uid")),
+        "gpu_isolation": node_settings.get("gpu_isolation", previous_settings.get("gpu_isolation", False)),
         "executor_root_dir": str(executor_root),
         "base_python_path": str(choose_python_path(args.python, previous_settings, node_settings)),
         "gpu_occupancy_monitor": choose_gpu_occupancy_monitor({**node_settings, **previous_settings}),

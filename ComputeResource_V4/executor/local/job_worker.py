@@ -6,6 +6,7 @@ import os
 import pwd
 import selectors
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -50,6 +51,9 @@ def write_job_test_inputs(job_result_dir, task_inputs):
 
 def build_job_environment(job_spec):
     job_result_dir = Path(job_spec["job_result_dir"])
+    isolated = job_spec.get("gpu_isolation", False)
+    if isolated:
+        job_result_dir /= "output"
     shared_venv_python = Path(job_spec["shared_venv_python"])
     # A legacy executor does not advertise workflow isolation. Never let a
     # task claim that isolation by overriding its own environment variables.
@@ -59,9 +63,13 @@ def build_job_environment(job_spec):
     job_scratch = job_result_dir / "scratch"
     runner_temp = job_result_dir / "temp"
     results_dir = job_result_dir / "results"
-    for directory in (job_scratch / "bin", runner_temp, results_dir):
-        directory.mkdir(parents=True, exist_ok=True)
-    environment = os.environ.copy()
+    if isolated:
+        # Only the unprivileged child creates files in the task's writable tree.
+        environment = {"LANG": "C.UTF-8", "PATH": "/usr/local/bin:/usr/bin:/bin"}
+    else:
+        for directory in (job_scratch / "bin", runner_temp, results_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+        environment = os.environ.copy()
     environment.update({key: str(value) for key, value in job_spec["task_environment"].items()})
     environment.update(
         CI_LOCAL="true",
@@ -84,10 +92,16 @@ def build_job_environment(job_spec):
         environment.pop("CI_PYTEST_EVENT_FILE", None)
         environment.pop("CI_PYTEST_EVENTS", None)
     else:
-        path = (job_result_dir / event_file).resolve()
-        if not path.is_relative_to(job_result_dir.resolve()) or path == job_result_dir.resolve():
-            raise ValueError("pytest event path is outside the job result directory")
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path = job_result_dir / event_file
+        if isolated:
+            relative = Path(event_file)
+            if relative.is_absolute() or not relative.parts or ".." in relative.parts:
+                raise ValueError("pytest event path is outside the job result directory")
+        else:
+            path = path.resolve()
+            if not path.is_relative_to(job_result_dir.resolve()) or path == job_result_dir.resolve():
+                raise ValueError("pytest event path is outside the job result directory")
+            path.parent.mkdir(parents=True, exist_ok=True)
         environment.update(CI_PYTEST_EVENTS="1", CI_PYTEST_EVENT_FILE=str(path))
     return environment
 
@@ -104,18 +118,54 @@ def monotonic_deadline(epoch, local_deadline=None):
     return deadline
 
 
-def monitor_compute_process(process, scope_name, console_log, cancelled, deadline, forced_timeout=None):
-    started = False
+def _pytest_report(request, progress, offset, started):
+    """Sample only a task-owned regular file under the designated output directory."""
+    output = Path(request["output"])
+    parts = Path(request["env"]["CI_PYTEST_EVENT_FILE"]).relative_to(output).parts
+    try:
+        with ExitStack() as stack:
+            flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+            directory = os.open(output, flags)
+            stack.callback(os.close, directory)
+            for name in parts[:-1]:
+                directory = os.open(name, flags, dir_fd=directory)
+                stack.callback(os.close, directory)
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == request["identity"]["uid"]:
+                # Keep the checked inode pinned while the shared parser reads it.
+                offset = read_job_pytest_events(Path(f"/proc/self/fd/{fd}"), offset, progress)
+    except OSError:
+        # Events are optional and can disappear while the command is running.
+        pass
+    send_job_progress_to_parent(progress.summary(time.monotonic() - started))
+    return offset
+
+
+def monitor_compute_process(process, scope_name, console_log, cancelled, deadline, forced_timeout=None, *,
+                            isolated_request=None):
+    isolated = {"isolated": True} if isolated_request else {}
+    events = isolated_request and isolated_request["ci"] and isolated_request["env"].get("CI_PYTEST_EVENT_FILE")
+    progress = PytestProgress() if events else None
+    started = None
+    offset = 0
     with selectors.DefaultSelector() as selector:
         selector.register(process.stdout, selectors.EVENT_READ)
         selector.register(process.stderr, selectors.EVENT_READ)
         while selector.get_map() or process.poll() is None:
-            expired = time.monotonic() >= deadline or (forced_timeout and forced_timeout.is_set())
+            now = time.monotonic()
+            expired = (deadline is not None and now >= deadline) or (forced_timeout and forced_timeout.is_set())
             if expired or cancelled.is_set():
-                stop_job_test_process(process, scope_name, strict=True)
+                stop_job_test_process(process, scope_name, strict=True, **isolated)
+                if progress is not None and started is not None:
+                    _pytest_report(isolated_request, progress, offset, started)
                 if expired:
                     raise ComputeTimedOut
                 raise ComputeCancelled
+            if progress is not None and started is not None and now >= next_report:
+                offset = _pytest_report(isolated_request, progress, offset, started)
+                next_report = now + PROGRESS_INTERVAL
             for key, _ in selector.select(0.05):
                 data = os.read(key.fd, 65536)
                 if not data:
@@ -123,13 +173,19 @@ def monitor_compute_process(process, scope_name, console_log, cancelled, deadlin
                 elif key.fileobj is process.stderr:
                     console_log.buffer.write(data)
                     console_log.buffer.flush()
-                elif data.strip() == b"started" and not started:
-                    started = True
-                    print(json.dumps({"type": "started"}), flush=True)
+                elif data.strip() == b"started" and started is None:
+                    started = time.monotonic()
+                    if progress is None:
+                        print(json.dumps({"type": "started"}), flush=True)
+                    else:
+                        next_report = started + PROGRESS_INTERVAL
+                        send_job_progress_to_parent(progress.summary(0.0))
                 elif data.strip() == b"timeout":
                     raise ComputeTimedOut
-    if not started:
+    if started is None:
         raise RuntimeError(f"compute command did not start (launcher exit {process.returncode})")
+    if progress is not None:
+        _pytest_report(isolated_request, progress, offset, started)
     return normalize_exit_code(process.returncode)
 
 
@@ -172,27 +228,35 @@ def _Executor_SharedDirect(spec, cancelled, forced_timeout, deadline, log):
 
 def _Executor_UserUID(spec, cancelled, forced_timeout, deadline, log):
     unit = job_scope_name(spec["slurm_job_id"], os.getpid(), True)
+    isolated = spec.get("gpu_isolation", False)
+    ci = isolated and spec.get("source") != "compute"
     request = {
-        "operation": "run", "unit": unit, "identity": spec["identity"],
+        "operation": "gpu_run" if isolated else "run", "unit": unit, "identity": spec["identity"],
         "source": spec["repository_source_dir"], "output": str(Path(spec["job_result_dir"]) / "output"),
-        "env": spec["task_environment"], "command": spec["task_command"], "python": spec["python_path"],
+        "env": build_job_environment(spec) if ci else spec["task_environment"], "command": spec["task_command"],
+        "python": spec["shared_venv_python"] if ci else spec["python_path"],
         "resources": spec["local_job_resources"], "inputs": spec["task_inputs"], "deadline": deadline,
     }
+    if isolated:
+        request.update(gpu_isolation=True, ci=ci)
     if cancelled.is_set():
         raise ComputeCancelled
-    if time.monotonic() >= deadline or (forced_timeout and forced_timeout.is_set()):
+    if (deadline is not None and time.monotonic() >= deadline) or (forced_timeout and forced_timeout.is_set()):
         raise ComputeTimedOut
+    launcher_options = {"isolated": True} if isolated else {}
+    process_options = {"env": {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, "cwd": "/"} if isolated else {}
     with tempfile.TemporaryFile() as payload:
         payload.write(json.dumps(request).encode())
         payload.seek(0)
-        with subprocess.Popen(Launcher_Command(), stdin=payload, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, start_new_session=True) as process:
+        with subprocess.Popen(Launcher_Command(**launcher_options), stdin=payload, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, start_new_session=True, **process_options) as process:
             try:
-                return monitor_compute_process(process, unit, log, cancelled, deadline, forced_timeout)
+                return monitor_compute_process(process, unit, log, cancelled, deadline, forced_timeout,
+                                               isolated_request=request if isolated else None)
             finally:
                 if process.poll() is None:
-                    stop_job_test_process(process, unit, strict=True)
-                confirm_scope_stopped(unit)
+                    stop_job_test_process(process, unit, strict=True, **launcher_options)
+                confirm_scope_stopped(unit, **launcher_options)
 
 
 def job_scope_name(slurm_job_id, worker_pid, compute=False):
@@ -224,12 +288,12 @@ def start_job_test_process(job_spec, command, environment, console_log):
     )
 
 
-def stop_job_test_process(process, scope_name, *, exclusive=False, strict=False):
+def stop_job_test_process(process, scope_name, *, exclusive=False, strict=False, isolated=False):
     # The real test descendants run inside this user scope, not just in the
     # worker's process. Stop both the scope and the launching process group.
     bounded = exclusive or strict
     if scope_name.endswith(".service"):
-        confirm_scope_stopped(scope_name)
+        confirm_scope_stopped(scope_name, isolated=isolated)
         if process.poll() is None:
             try:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -270,7 +334,7 @@ def stop_job_test_process(process, scope_name, *, exclusive=False, strict=False)
             process.wait()
 
 
-def confirm_scope_stopped(scope_name):
+def confirm_scope_stopped(scope_name, *, isolated=False):
     """Stop an exclusive unit, including background descendants, and verify it is dead.
 
     An already exited/garbage-collected unit is fine, but an inaccessible user
@@ -278,7 +342,8 @@ def confirm_scope_stopped(scope_name):
     """
     if scope_name.endswith(".service"):
         try:
-            Launcher_Request({"operation": "stop", "unit": scope_name})
+            options = {"isolated": True} if isolated else {}
+            Launcher_Request({"operation": "stop", "unit": scope_name}, **options)
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             raise ScopeCleanupError(f"could not stop {scope_name}") from error
         return
@@ -355,8 +420,9 @@ def monitor_job_test_process(process, scope_name, event_file, cancelled, deadlin
 def run_job_worker(job_spec, cancelled, forced_timeout=None):
     compute = job_spec.get("source") == "compute"
     exclusive = job_spec.get("exclusive", False)
-    epoch = job_spec.get("deadline_epoch") if compute or exclusive else None
-    if compute:
+    isolated = job_spec.get("gpu_isolation", False)
+    epoch = job_spec.get("deadline_epoch") if compute or exclusive or isolated else None
+    if compute or (isolated and (exclusive or epoch is not None)):
         deadline = monotonic_deadline(epoch, job_spec.get("deadline_monotonic"))
     else:
         deadline = epoch
@@ -367,8 +433,10 @@ def run_job_worker(job_spec, cancelled, forced_timeout=None):
     with ExitStack() as stack:
         console_log = stack.enter_context((result_dir / "console.log").open("a", encoding="utf-8"))
         try:
-            if compute:
+            if compute or isolated:
                 if job_spec.get("compute_mode") == "shared_direct":
+                    if isolated:
+                        raise ValueError("GPU isolation requires a controlled service")
                     return _Executor_SharedDirect(job_spec, cancelled, forced_timeout, deadline, console_log)
                 return _Executor_UserUID(job_spec, cancelled, forced_timeout, deadline, console_log)
             write_job_test_inputs(result_dir, job_spec["task_inputs"])
@@ -395,8 +463,11 @@ def run_job_worker(job_spec, cancelled, forced_timeout=None):
                 finally:
                     if exclusive:
                         confirm_scope_stopped(scope_name)
-        except (ComputeCancelled, ComputeTimedOut):
-            raise
+        except (ComputeCancelled, ComputeTimedOut) as error:
+            if compute:
+                raise
+            # The CI protocol represents cancellation and expiry by exit code alone.
+            return 143 if isinstance(error, ComputeCancelled) else 124
         except Exception as error:
             print(f"Job worker: {error}", file=console_log, flush=True)
             raise
@@ -418,7 +489,7 @@ def main():
         if sys.argv[1:] == ["--shared-scope"]:
             print("shared-ready", flush=True)
         spec = read_job_spec_from_parent()
-        if spec.get("source") == "compute":
+        if spec.get("source") == "compute" or spec.get("gpu_isolation"):
             print(json.dumps({"type": "worker_ready"}), flush=True)
         exit_code = run_job_worker(spec, cancelled, forced_timeout)
     except ComputeCancelled:

@@ -41,6 +41,11 @@ class Deployment_ConfigValidationTest(unittest.TestCase):
         self._assert_core_rejected(r"submitter.toml.*poll_interval")
         self.assertFalse(self.runtime.exists())
 
+    def test_controller_rejects_unknown_compute_mode(self):
+        config = self.bundle / "submitter.toml"
+        config.write_text(config.read_text().replace('"user_uid"', '"auto"'))
+        self._assert_core_rejected(r"submitter.toml.*compute_mode")
+
     def test_invalid_inventory_precedes_installation(self):
         config = self.bundle / "SLURM/inventory.toml"
         original = config.read_text()
@@ -151,6 +156,7 @@ class Deployment_ConfigValidationTest(unittest.TestCase):
     def test_invalid_node_precedes_installation(self):
         original = (REPO / "templates/executor.toml.example").read_text()
         for contents, message in (
+            (original.replace('"user_uid"', '"shared_slurm"'), "compute_mode"),
             (original.replace("0 = 0", "0 = -1", 1), "nonnegative resource indexes"),
             (original.replace("[slurm_cpu_to_os_cpu]", "[other_cpu]"), "slurm_cpu_to_os_cpu"),
             (original.replace("service_log_retention_days = 30", "service_log_retention_days = 0"),
@@ -178,6 +184,7 @@ class Deployment_ConfigValidationTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         runtime = self.runtime / "executor/executor.toml"
         settings = tomllib.loads(runtime.read_text())
+        self.assertEqual(settings["compute_mode"], "user_uid")
         self.assertEqual(settings["service_log_retention_days"], 15)
         self.assertIs(settings["gpu_occupancy_monitor"], False)
         self.assertEqual(settings["slurm_cpu_to_os_cpu"], {"0": [0, 1]})

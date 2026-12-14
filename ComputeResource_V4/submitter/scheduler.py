@@ -133,6 +133,8 @@ def Controller_ParseConfig(settings: dict, native_config_path: Path,
     if not isinstance(executors, dict) or any(not isinstance(entry, dict) for entry in executors.values()):
         raise ValueError("executors must be a table of node settings")
     for name, entry in executors.items():
+        if entry.get("compute_mode", "user_uid") not in ("user_uid", "shared_direct"):
+            raise ValueError(f"invalid compute_mode for executor {name}")
         if any(key in entry and not isinstance(entry[key], str) for key in ("ssh_target", "executor_root")):
             raise ValueError(f"invalid SSH settings for executor {name}")
     return ControllerConfig(
@@ -986,6 +988,7 @@ class Scheduler:
         self.executor_channels_by_name: dict[str, asyncio.StreamWriter] = {}
         self.compute_users = {}
         self.identity_executors = set()
+        self.shared_direct_executors = set()
         self.connecting_executor_names: set[str] = set()
         self.background_tasks: set[asyncio.Task] = set()
         self.device_filter_lock = asyncio.Lock()
@@ -2488,8 +2491,13 @@ class Scheduler:
                 return
             raise RuntimeError(f"executor {node} has no connected SSH channel")
         task = job.task
-        if workflow.source == "compute" and (not workflow.execution_identity or node not in self.identity_executors):
-            raise ValueError("executor cannot launch a verified user identity")
+        if workflow.source == "compute":
+            mode = self.config.executors.get(node, {}).get("compute_mode", "user_uid")
+            if mode == "shared_direct":
+                if node not in self.shared_direct_executors:
+                    raise ValueError("executor cannot launch shared_direct tasks")
+            elif not workflow.execution_identity or node not in self.identity_executors:
+                raise ValueError("executor cannot launch a verified user identity")
         if job.allocated_at is None:
             self.record_allocation_observed(workflow, job)
         job.dispatched_to_executor = True
@@ -2507,7 +2515,9 @@ class Scheduler:
             "allocation": {key: allocation[key] for key in ("cpu_ids", "gpu_ids", "memory")},
         }
         if workflow.source == "compute":
-            message.update(source="compute", python_path=workflow.context.python_path, identity=workflow.execution_identity)
+            message.update(source="compute", python_path=workflow.context.python_path, compute_mode=mode)
+            if mode == "user_uid":
+                message["identity"] = workflow.execution_identity
             if job.task["resources"].get("_compute_deadline"):
                 message.update(deadline_epoch=allocation["deadline_epoch"], deadline_required=True)
         elif "pytest_event_file" in task:
@@ -2537,13 +2547,15 @@ class Scheduler:
             )
             ready = await asyncio.wait_for(read_message(process.stdout), timeout=30)
             identity_capable = ready.pop("compute_identity_v1", False) if isinstance(ready, dict) else False
+            shared_capable = ready.pop("compute_shared_direct_v1", False) if isinstance(ready, dict) else False
             if ready != {"type": "ready", "executor_name": executor_name, "compute_deadline_v3": True}:
                 raise ValueError("Executor is missing the Stage 3 deadline protocol; deploy matching versions")
-            if identity_capable is True:
-                self.identity_executors.add(executor_name)
+            if type(identity_capable) is not bool or type(shared_capable) is not bool or (identity_capable and shared_capable):
+                raise ValueError("invalid executor compute capabilities")
             self.connecting_executor_names.discard(executor_name)
             print(f"executor {executor_name}: connected", file=sys.stderr)
-            await self.accept_executor_channel(executor_name, process.stdout, process.stdin)
+            await self.accept_executor_channel(executor_name, process.stdout, process.stdin,
+                                               identity_capable=identity_capable, shared_capable=shared_capable)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, TimeoutError) as exc:
             self.log_service("warning", f"executor connection failed: {executor_name}")
             print(f"executor {executor_name}: {exc}", file=sys.stderr)
@@ -2557,6 +2569,7 @@ class Scheduler:
 
     async def accept_executor_channel(
         self, executor_name: str, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+        *, identity_capable=False, shared_capable=False,
     ) -> None:
         path_component(executor_name)
         if executor_name not in self.config.executor_names:
@@ -2564,6 +2577,10 @@ class Scheduler:
         if executor_name in self.executor_channels_by_name:
             raise ValueError(f"executor already connected: {executor_name}")
         self.executor_channels_by_name[executor_name] = writer
+        if identity_capable:
+            self.identity_executors.add(executor_name)
+        if shared_capable:
+            self.shared_direct_executors.add(executor_name)
         self.log_service("info", f"executor connected: {executor_name}")
         try:
             while message := await read_message(reader):
@@ -2579,6 +2596,7 @@ class Scheduler:
             return
         self.executor_channels_by_name.pop(executor_name, None)
         self.identity_executors.discard(executor_name)
+        self.shared_direct_executors.discard(executor_name)
         self.log_service("warning", f"executor disconnected: {executor_name}")
         for (node, _), barrier in tuple(self.console_barriers.items()):
             if node == executor_name and not barrier.done():

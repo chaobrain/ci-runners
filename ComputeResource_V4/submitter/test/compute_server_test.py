@@ -101,6 +101,7 @@ async def wait_for(predicate):
 
 class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
     node_names = ("node-a",)
+    shared_nodes = ()
     real_scopes = False
 
     async def asyncSetUp(self):
@@ -143,6 +144,9 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
         self.node = self.root / "node"
         node_configs = {}
         for name in self.node_names:
+            mode = "shared_direct" if name in self.shared_nodes else "user_uid"
+            if name in self.shared_nodes:
+                self.settings.executors[name]["compute_mode"] = mode
             identity = self.settings.ssh_root / name / "id_ed25519"
             identity.parent.mkdir(parents=True)
             identity.touch()
@@ -150,7 +154,7 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
             node.mkdir()
             node_configs[name] = node / "executor.toml"
             node_configs[name].write_text(
-                f'executor_name="{name}"\nexecutor_root_dir={json.dumps(str(node))}\n'
+                f'executor_name="{name}"\nexecutor_root_dir={json.dumps(str(node))}\ncompute_mode="{mode}"\n'
                 f'base_python_path={json.dumps(sys.executable)}\n[slurm_cpu_to_os_cpu]\n'
                 f'"0"={min(os.sched_getaffinity(0))}\n[slurm_gpu_to_cuda_device]\n'
             )
@@ -159,7 +163,8 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
         if not self.real_scopes:
             # Exercise the real post-switch bootstrap without changing any host account.
             sudo = bin_dir / "sudo"
-            sudo.write_text('#!/bin/sh\nshift\nexec "$@"\n')
+            sudo.write_text('#!/bin/sh\nif [ -n "$SHARED_TEST" ]; then touch "$SHARED_TEST"; exit 1; fi\n'
+                            'shift\nexec "$@"\n')
             sudo.chmod(0o700)
             helper = bin_dir / "compute-launcher"
             executor = Path(__file__).resolve().parents[2] / "executor/local"
@@ -176,7 +181,8 @@ elif request["operation"] != "stop":
 """)
             helper.chmod(0o700)
             launcher = bin_dir / "systemd-run"
-            launcher.write_text('#!/bin/sh\nwhile [ "$1" != taskset ]; do shift; done\nexec "$@"\n')
+            launcher.write_text('#!/bin/sh\n[ -n "$SHARED_TEST" ] && exit 1\n'
+                                'while [ "$1" != taskset ]; do shift; done\nexec "$@"\n')
             launcher.chmod(0o755)
             systemctl = bin_dir / "systemctl"
             systemctl.write_text('#!/bin/sh\nif [ "$2" = show ]; then echo "LoadState=not-found\\nActiveState=inactive\\nSubState=dead"; fi\n')
@@ -186,7 +192,8 @@ elif request["operation"] != "stop":
         def local_ssh(settings, name, command, *args):
             self.transfers.append((command, *args))
             program = Path(__file__).resolve().parents[2] / "executor/local/executor.py"
-            return ["env", f"PATH={bin_dir}:{os.environ['PATH']}", sys.executable, str(program),
+            shared_env = [f"SHARED_TEST={self.root / 'sudo-called'}"] if name in self.shared_nodes else []
+            return ["env", f"PATH={bin_dir}:{os.environ['PATH']}", *shared_env, sys.executable, str(program),
                     "--config", str(node_configs[name]), command, *args]
 
         self.enterContext(patch("scheduler.executor_ssh_command", side_effect=local_ssh))

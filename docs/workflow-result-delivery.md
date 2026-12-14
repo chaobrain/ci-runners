@@ -4,7 +4,7 @@
 
 普通算例在 Core 完成归集后，交付对象是现有的整个 `<core_root>/result/<workflow_id>/` 目录。SSH 回传和直接写入都使用这份已完成的目录，保留其中的相对路径和文件内容。
 
-私有池以提交者身份执行，机构池用共享账号运行和收包。Core 统一由服务账号写入、打包和发起最终 SSH。 [用户身份执行方案](workflow-user-execution.md)
+私有池可混用个人身份节点与公共账号直连节点，整个 Workflow 仍按私有池规则交付。机构池用共享账号运行和收包。Core 统一由服务账号写入、打包和发起最终 SSH。 [用户身份执行方案](workflow-user-execution.md)
 
 ```text
 <core_root>/result/<workflow_id>/

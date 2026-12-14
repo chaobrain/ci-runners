@@ -25,7 +25,8 @@ from pathlib import Path
 from time import monotonic, time
 
 from gpu_occupancy import GPU_STATUS_INTERVAL, check_gpu_occupancy
-from job_worker import ScopeCleanupError, confirm_scope_stopped, job_scope_name, monotonic_deadline
+from job_worker import ScopeCleanupError, confirm_scope_stopped, job_scope_name, monotonic_deadline, write_job_test_inputs
+from shared_direct import SharedDirect_Start, SharedDirect_Stop
 from compute_launcher import Identity_Verify, Launcher_Request
 from service_logs import ServiceLogStore
 
@@ -45,6 +46,7 @@ class ExecutorConfig:
     gpu_occupancy_monitor: bool = True
     service_log_retention_days: int = 30
     service_log_max_records: int = 100000
+    compute_mode: str = "user_uid"
 
 
 @dataclass(frozen=True)
@@ -124,6 +126,9 @@ class JobState:
     python_path: str | None = None
     worker_ready: bool = False
     identity: dict | None = None
+    shared_output: Path | None = None
+    worker_start: int | None = None
+    worker_scope: str | None = None
     stopped_by_request: bool = False
     stream_console: bool = False
     pytest_event_file: str | None = "results/pytest-events.jsonl"
@@ -137,6 +142,10 @@ class JobState:
     def __post_init__(self):
         if self.python_path is not None:
             self.local_deadline = monotonic_deadline(self.deadline_epoch)
+
+    @property
+    def shared_direct(self):
+        return self.shared_output is not None
 
     def startup_exit_code(self):
         if self.cancel_requested:
@@ -236,6 +245,9 @@ def Executor_ParseConfig(settings):
             mapping[index] = value
         return mapping
 
+    mode = settings.get("compute_mode", "user_uid")
+    if mode not in ("user_uid", "shared_direct"):
+        raise ValueError("invalid compute_mode")
     gpu_occupancy_monitor = settings.get("gpu_occupancy_monitor", True)
     if not isinstance(gpu_occupancy_monitor, bool):
         raise ValueError("gpu_occupancy_monitor must be a boolean")
@@ -245,6 +257,7 @@ def Executor_ParseConfig(settings):
         raise ValueError("invalid service log retention configuration")
     return ExecutorConfig(
         executor_name=settings["executor_name"],
+        compute_mode=mode,
         executor_root_dir=Path(settings["executor_root_dir"]).expanduser().absolute(),
         base_python_path=Path(settings["base_python_path"]).expanduser().absolute(),
         slurm_cpu_to_os_cpu=_executor_mapping("slurm_cpu_to_os_cpu"),
@@ -356,7 +369,29 @@ def read_task_outcome(paths, workflow_id, task_id, job_id):
     return report
 
 
+def _worker_confirmStopped(job):
+    pid = job.job_worker_process.pid
+    if job.shared_direct:
+        SharedDirect_Stop(pid, job.worker_start)
+        if job.worker_scope:
+            confirm_scope_stopped(job.worker_scope)
+    else:
+        confirm_scope_stopped(job_scope_name(job.slurm_job_id, pid, job.python_path is not None))
+
+
 def _output_prepare(job):
+    if job.shared_direct:
+        output = job.shared_output
+        for parent in (output.parent.parent, output.parent):
+            parent.mkdir(mode=0o711, exist_ok=True)
+            if parent.is_symlink():
+                raise ValueError("invalid shared output parent")
+            parent.chmod(0o711)
+        output.mkdir(mode=0o700)
+        (job.job_result_dir / ".compute").write_text("shared_direct")
+        write_job_test_inputs(output, job.task_inputs)
+        output.chmod(0o777)
+        return
     uid = Identity_Verify(job.identity).pw_uid
     source, job_dir = job.repository_source_dir, job.job_result_dir
     (job_dir / ".compute").write_text(str(uid))
@@ -370,9 +405,11 @@ def _output_prepare(job):
                     str(output)], check=True)
 
 
-def _output_archive(archive, job_dir):
+def _output_archive(archive, job_dir, shared_output):
     """Never follow a link or race a renamed directory while reading as the service."""
-    uid = (job_dir / ".compute").read_text()
+    owner = (job_dir / ".compute").read_text()
+    shared = owner == "shared_direct"
+    output = shared_output if shared else job_dir / "output"
 
     def _output_add(directory, prefix):
         for name in sorted(os.listdir(directory)):
@@ -383,7 +420,7 @@ def _output_archive(archive, job_dir):
             fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
             try:
                 info = os.fstat(fd)
-                if str(info.st_uid) != uid:
+                if not shared and str(info.st_uid) != owner:
                     raise PermissionError("unexpected compute output owner")
                 member = tarfile.TarInfo(f"{prefix}/{name}")
                 if stat.S_ISDIR(info.st_mode):
@@ -402,8 +439,8 @@ def _output_archive(archive, job_dir):
         raise ValueError("task output permission handoff failed")
     archive.add(job_dir, arcname=job_dir.name, recursive=False)
     archive.add(job_dir / "console.log", arcname=f"{job_dir.name}/console.log")
-    if (job_dir / "output").is_dir():
-        fd = os.open(job_dir / "output", os.O_DIRECTORY | os.O_NOFOLLOW)
+    if shared or output.is_dir():
+        fd = os.open(output, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             _output_add(fd, job_dir.name)
         finally:
@@ -434,7 +471,7 @@ def send_device_workflow_report(config, workflow_id, output_stream, completed_ta
     with tarfile.open(fileobj=output_stream, mode="w|") as archive:
         for job_dir in directories:
             if (job_dir / ".compute").is_file():
-                _output_archive(archive, job_dir)
+                _output_archive(archive, job_dir, paths.ci_task_root / "outputs" / workflow_id / job_dir.name)
             else:
                 archive.add(job_dir, arcname=job_dir.name, filter=report_files)
 
@@ -570,8 +607,14 @@ class Executor:
                 type(deadline_epoch) not in (int, float) or not 0 < deadline_epoch < float("inf")):
             raise ValueError("Task requires a finite positive deadline_epoch")
         identity = assigned_job.get("identity") if python_path is not None else None
-        if python_path is not None and not isinstance(identity, dict):
-            raise ValueError("missing execution identity")
+        shared = python_path is not None and self.config.compute_mode == "shared_direct"
+        if python_path is not None:
+            if assigned_job.get("compute_mode", "user_uid") != self.config.compute_mode:
+                raise ValueError("task compute_mode does not match executor")
+            if shared and "identity" in assigned_job:
+                raise ValueError("shared_direct must not receive a personal identity")
+            if not shared and not isinstance(identity, dict):
+                raise ValueError("missing execution identity")
         if exclusive:
             if self.exclusive_workflow_id is not None or workflow is not None:
                 raise ValueError(f"Conflicting exclusive task for {workflow_id}")
@@ -596,6 +639,7 @@ class Executor:
             task_inputs=assigned_job.get("task_inputs", {}),
             slurm_allocation=assigned_job["allocation"],
             identity=identity,
+            shared_output=self.paths.ci_task_root / "outputs" / workflow_id / str(slurm_job_id) if shared else None,
             exclusive=exclusive, deadline_epoch=deadline_epoch, python_path=python_path,
             stream_console=assigned_job.get("stream_console") is True,
             pytest_event_file=assigned_job.get("pytest_event_file", "results/pytest-events.jsonl"),
@@ -707,11 +751,16 @@ class Executor:
             "job_result_dir": str(job.job_result_dir),
             "task_command": job.task_command,
             "task_environment": job.task_environment,
-            "task_inputs": job.task_inputs,
             "local_job_resources": job.local_job_resources,
         }
+        if not job.shared_direct:
+            spec["task_inputs"] = job.task_inputs
         if job.python_path is not None:
-            spec.update(source="compute", python_path=job.python_path, identity=job.identity)
+            spec.update(source="compute", python_path=job.python_path, compute_mode=self.config.compute_mode)
+            if job.shared_direct:
+                spec["output"] = str(job.shared_output)
+            else:
+                spec["identity"] = job.identity
             spec.update(deadline_epoch=job.deadline_epoch, deadline_monotonic=job.local_deadline,
                         deadline_required=True)
         else:
@@ -754,8 +803,7 @@ class Executor:
                 if job.job_worker_process is not None:
                     await self.stop_job_worker(job)
                     if (job.exclusive or job.python_path is not None) and job.execution_exit_code is None:
-                        await asyncio.to_thread(confirm_scope_stopped, job_scope_name(
-                            job.slurm_job_id, job.job_worker_process.pid, job.python_path is not None))
+                        await asyncio.to_thread(_worker_confirmStopped, job)
                         # The worker could have started a launcher before an
                         # IPC failure. Without its completion event the
                         # controller must keep ownership closed.
@@ -767,9 +815,6 @@ class Executor:
                     if job.cancel_requested and job.python_path is None:
                         await self.record_job_completion(job, 143)
                     else:
-                        if job.python_path is not None and job.job_worker_process is not None:
-                            await asyncio.to_thread(confirm_scope_stopped, job_scope_name(
-                                job.slurm_job_id, job.job_worker_process.pid, True))
                         await self.record_job_completion(job, 1, "infrastructure")
             finally:
                 self.pending_job_queue.task_done()
@@ -781,12 +826,16 @@ class Executor:
         await process.stdin.wait_closed()
 
     async def launch_job_worker(self, job, job_spec):
-        if job.python_path is not None:
-            (job.job_result_dir / ".handoff-pending").touch()
-        job.job_worker_process = await asyncio.create_subprocess_exec(
-            str(self.config.base_python_path), str(self.paths.job_worker_program_path),
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=MESSAGE_LIMIT,
-        )
+        command = [str(self.config.base_python_path), str(self.paths.job_worker_program_path)]
+        if job.shared_direct:
+            job.job_worker_process, job.worker_start, job.worker_scope = await SharedDirect_Start(
+                command, job.slurm_job_id, job.local_job_resources["memory_limit"], MESSAGE_LIMIT)
+            job_spec["worker_scope"] = job.worker_scope
+        else:
+            if job.python_path is not None:
+                (job.job_result_dir / ".handoff-pending").touch()
+            job.job_worker_process = await asyncio.create_subprocess_exec(
+                *command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=MESSAGE_LIMIT)
         await self.send_job_spec_to_worker(job.job_worker_process, job_spec)
         job.worker_monitor = asyncio.create_task(self.receive_job_worker_messages(job))
         if job.cancel_requested or job.timeout_requested:
@@ -861,24 +910,24 @@ class Executor:
         if job.exclusive or job.python_path is not None:
             # Verify separately from the worker. A signal, worker crash or
             # launcher exit must not give the controller a false done ACK.
-            await asyncio.to_thread(confirm_scope_stopped, job_scope_name(job.slurm_job_id, process.pid,
-                                                                          job.python_path is not None))
-            if exit_code is None:
+            await asyncio.to_thread(_worker_confirmStopped, job)
+            if exit_code is None and not job.shared_direct:
                 # A worker could die while systemd-run was still creating
                 # its unit. An absent scope alone does not rule that out.
                 raise ScopeCleanupError("Worker exited without a completion event")
         if exit_code is None:
             # If a worker died without reporting completion, its actual test
             # scope may still exist. Release the Slurm job only after stopping it.
-            scope_name = f"ci-job-{job.slurm_job_id}-{process.pid}.scope"
-            await asyncio.to_thread(subprocess.run, ["systemctl", "--user", "stop", scope_name],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            if not job.shared_direct:  # The direct session has already been checked above.
+                scope_name = f"ci-job-{job.slurm_job_id}-{process.pid}.scope"
+                await asyncio.to_thread(subprocess.run, ["systemctl", "--user", "stop", scope_name],
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
             exit_code = (128 - returncode if returncode < 0 else returncode) or 1
             failure_kind = "infrastructure"
         if job.cancel_requested and job.python_path is None:
             exit_code = 143
             failure_kind = None
-        if job.python_path is not None:
+        if job.python_path is not None and not job.shared_direct:
             unit = job_scope_name(job.slurm_job_id, process.pid, True)
             try:
                 await asyncio.to_thread(Launcher_Request, {
@@ -972,10 +1021,12 @@ class Executor:
             else:
                 # Snapshot live allocations before probing off the event loop.
                 active_scopes = {
-                    job_scope_name(job.slurm_job_id, job.job_worker_process.pid, job.python_path is not None):
+                    (job.worker_scope if job.shared_direct else
+                     job_scope_name(job.slurm_job_id, job.job_worker_process.pid, job.python_path is not None)):
                         frozenset(job.slurm_allocation["gpu_ids"])
                     for job in self.executor_jobs_by_slurm_id.values()
                     if job.execution_exit_code is None and job.job_worker_process is not None
+                    and (not job.shared_direct or job.worker_scope)
                 }
                 try:
                     states = await asyncio.to_thread(check_gpu_occupancy, mapping, active_scopes)
@@ -1074,6 +1125,8 @@ class Executor:
             directories.append(self.paths.workflow_environment(workflow_id).venv_dir.parent)
         else:
             directories.append(self.paths.ci_task_root / "outcomes" / workflow_id)
+            if self.config.compute_mode == "shared_direct":
+                directories.append(self.paths.ci_task_root / "outputs" / workflow_id)
         for path in directories:
             try:
                 shutil.rmtree(path)
@@ -1096,11 +1149,17 @@ class Executor:
         self.paths.controller_pip_lock_path.touch(exist_ok=True)
         await self.open_controller_channel()
         ready = {"type": "ready", "executor_name": self.config.executor_name, "compute_deadline_v3": True}
-        try:
-            if (await asyncio.to_thread(Launcher_Request, {"operation": "probe"}, 5)).strip() == b"compute_identity_v1":
-                ready["compute_identity_v1"] = True
-        except (RuntimeError, OSError, subprocess.SubprocessError):
-            self.log_service("WARNING", "User execution unavailable on this node")
+        if self.config.compute_mode == "shared_direct":
+            if os.access("/usr/bin/taskset", os.X_OK):
+                ready["compute_shared_direct_v1"] = True
+            else:
+                self.log_service("WARNING", "shared_direct requires taskset")
+        else:
+            try:
+                if (await asyncio.to_thread(Launcher_Request, {"operation": "probe"}, 5)).strip() == b"compute_identity_v1":
+                    ready["compute_identity_v1"] = True
+            except (RuntimeError, OSError, subprocess.SubprocessError):
+                self.log_service("WARNING", "User execution unavailable on this node")
         await self.send_to_submitter(ready)
         self.log_service("INFO", "Executor control channel ready")
         self.fatal_failure = asyncio.get_running_loop().create_future()

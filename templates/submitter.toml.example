@@ -16,5 +16,7 @@ service_log_retention_days = 30
 service_log_max_records = 100000
 
 [executors.node-a]
+# Must match the node's executor.toml. Shared logins require explicit opt-in on both ends.
+compute_mode = "user_uid" # user_uid or shared_direct
 ssh_target = "user@node-a.example.invalid"
 executor_root = "/path/to/ci_runner"

@@ -10,7 +10,8 @@ import sys
 import tomllib
 from pathlib import Path
 
-EXECUTOR_PROGRAMS = ("executor.py", "job_worker.py", "compute_launcher.py", "ci_pytest_progress.py", "gpu_occupancy.py", "service_logs.py")
+EXECUTOR_PROGRAMS = ("executor.py", "job_worker.py", "compute_launcher.py", "shared_direct.py",
+                     "ci_pytest_progress.py", "gpu_occupancy.py", "service_logs.py")
 
 
 def read_node_template(bundle_path, node_name):
@@ -82,6 +83,7 @@ def build_executor_settings(args, node_settings, previous_settings, executor_roo
     # private SSH key configuration of its own.
     return {
         "executor_name": args.node,
+        "compute_mode": node_settings.get("compute_mode", previous_settings.get("compute_mode", "user_uid")),
         "executor_root_dir": str(executor_root),
         "base_python_path": str(choose_python_path(args.python, previous_settings, node_settings)),
         "gpu_occupancy_monitor": choose_gpu_occupancy_monitor({**node_settings, **previous_settings}),

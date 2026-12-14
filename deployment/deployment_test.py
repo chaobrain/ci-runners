@@ -134,16 +134,18 @@ class DeploymentTest(unittest.TestCase):
     def test_executor_accepts_new_node_name_and_preserves_runtime_state(self):
         node = "new-device"
         settings = (self.config / "nodes/node-a.toml").read_text().replace('"node-a"', f'"{node}"')
-        (self.config / f"nodes/{node}.toml").write_text(settings)
+        (self.config / f"nodes/{node}.toml").write_text(settings.replace('"user_uid"', '"shared_direct"'))
         root = self.root / "executor with spaces"
         self.run_deploy("executor", "--node", node, "--root", root, "--python", sys.executable,
                         "--config-dir", self.config)
         target = root / "executor"
         config = tomllib.loads((target / "executor.toml").read_text())
         self.assertEqual(config["executor_name"], node)
+        self.assertEqual(config["compute_mode"], "shared_direct")
         self.assertEqual(config["executor_root_dir"], str(root))
         self.assertEqual(config["slurm_cpu_to_os_cpu"], {"0": 0, "1": 1})
-        for name in ("executor.py", "job_worker.py", "ci_pytest_progress.py", "gpu_occupancy.py"):
+        for name in ("executor.py", "job_worker.py", "compute_launcher.py", "shared_direct.py",
+                     "ci_pytest_progress.py", "gpu_occupancy.py"):
             self.assertEqual((target / name).read_bytes(), (REPO / "ComputeResource_V4/executor/local" / name).read_bytes())
         controller_lock = root / "pip.lock"
         controller_lock_inode = controller_lock.stat().st_ino
@@ -159,6 +161,7 @@ class DeploymentTest(unittest.TestCase):
         self.run_deploy("executor", "--node", node, "--root", root, "--python", sys.executable,
                         "--config-dir", self.config)
         self.assertEqual((target / "pip.env").read_text(), "# local settings\n")
+        self.assertEqual(tomllib.loads((target / "executor.toml").read_text())["compute_mode"], "shared_direct")
         self.assertTrue((root / "ci_task/state").is_file())
         self.assertEqual(controller_lock.stat().st_ino, controller_lock_inode)
         self.assertEqual(controller_lock.read_text(), "preserve control lock\n")

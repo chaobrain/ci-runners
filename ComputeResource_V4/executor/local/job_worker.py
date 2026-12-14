@@ -3,6 +3,7 @@
 
 import json
 import os
+import pwd
 import selectors
 import signal
 import subprocess
@@ -13,8 +14,9 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from compute_launcher import Launcher_Command, Launcher_Request
+from compute_launcher import Compute_Command, Launcher_Command, Launcher_Request
 from ci_pytest_progress import PytestProgress, read_job_pytest_events
+from shared_direct import SharedDirect_MemoryLimited
 
 
 PROGRESS_INTERVAL = 5
@@ -131,7 +133,44 @@ def monitor_compute_process(process, scope_name, console_log, cancelled, deadlin
     return normalize_exit_code(process.returncode)
 
 
-def _compute_run(spec, cancelled, forced_timeout, deadline, log):
+def _Executor_SharedDirect(spec, cancelled, forced_timeout, deadline, log):
+    """Run user code as the login account, in a group separate from the worker."""
+    resources = spec["local_job_resources"]
+    command, env = Compute_Command(spec["python_path"], spec["task_command"], spec["task_environment"],
+                                   resources, spec["output"], pwd.getpwuid(os.geteuid()))
+    env.update(CI_WORKFLOW_ID=spec["workflow_id"], CI_SLURM_JOB_ID=str(spec["slurm_job_id"]))
+    if not SharedDirect_MemoryLimited(spec.get("worker_scope"), resources["memory_limit"]):
+        print("提示：本节点无法实施内存上限，申请的内存仅计入调度。", file=log, flush=True)
+    if cancelled.is_set():
+        raise ComputeCancelled
+    if time.monotonic() >= deadline or (forced_timeout and forced_timeout.is_set()):
+        raise ComputeTimedOut
+    cpus = ",".join(map(str, resources["os_cpu_ids"]))
+    with subprocess.Popen(["/usr/bin/taskset", "-c", cpus, *command], process_group=0,
+                          cwd=spec["repository_source_dir"], env=env, stdin=subprocess.DEVNULL,
+                          stdout=log, stderr=subprocess.STDOUT) as task:
+        try:
+            print(json.dumps({"type": "started"}), flush=True)
+            while task.poll() is None:
+                if time.monotonic() >= deadline or (forced_timeout and forced_timeout.is_set()):
+                    raise ComputeTimedOut
+                if cancelled.wait(0.05):
+                    raise ComputeCancelled
+            return normalize_exit_code(task.returncode)
+        finally:
+            # An unreaped child pins the PGID. The executor also checks the entire
+            # worker session after exit, including a command that left children.
+            if task.poll() is None:
+                try:
+                    os.killpg(task.pid, signal.SIGTERM)
+                    task.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    os.killpg(task.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
+def _Executor_UserUID(spec, cancelled, forced_timeout, deadline, log):
     unit = job_scope_name(spec["slurm_job_id"], os.getpid(), True)
     request = {
         "operation": "run", "unit": unit, "identity": spec["identity"],
@@ -329,7 +368,9 @@ def run_job_worker(job_spec, cancelled, forced_timeout=None):
         console_log = stack.enter_context((result_dir / "console.log").open("a", encoding="utf-8"))
         try:
             if compute:
-                return _compute_run(job_spec, cancelled, forced_timeout, deadline, console_log)
+                if job_spec.get("compute_mode") == "shared_direct":
+                    return _Executor_SharedDirect(job_spec, cancelled, forced_timeout, deadline, console_log)
+                return _Executor_UserUID(job_spec, cancelled, forced_timeout, deadline, console_log)
             write_job_test_inputs(result_dir, job_spec["task_inputs"])
             environment = build_job_environment(job_spec)
             scope_name = job_scope_name(job_spec["slurm_job_id"], os.getpid())
@@ -374,6 +415,8 @@ def main():
     failure_kind = None
     stopped = False
     try:
+        if sys.argv[1:] == ["--shared-scope"]:
+            print("shared-ready", flush=True)
         spec = read_job_spec_from_parent()
         if spec.get("source") == "compute":
             print(json.dumps({"type": "worker_ready"}), flush=True)

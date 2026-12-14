@@ -88,9 +88,8 @@ def Launcher_Child(request):
         print("timeout", flush=True)
         return 124
     os.chdir(request["source"])
-    python = Path(request["python"])
-    if not python.is_file() or not os.access(python, os.X_OK):
-        raise PermissionError(f"compute interpreter is not executable: {python}")
+    command, env = Compute_Command(request["python"], request["command"], request["env"],
+                                   request["resources"], output, account)
     for name, value in request["inputs"].items():
         target = (output / name).resolve()
         if not target.is_relative_to(output.resolve()) or target == output.resolve():
@@ -98,16 +97,6 @@ def Launcher_Child(request):
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("x", encoding="utf-8") as stream:
             stream.write(json.dumps(value, ensure_ascii=False) + "\n")
-    env = {"LANG": "C.UTF-8", **request["env"]}
-    env.update(HOME=account.pw_dir, LOGNAME=account.pw_name, USER=account.pw_name,
-               PATH=str(python.parent) + os.pathsep + env.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-               CI_JOB_RESULT_DIR=str(output), CUDA_DEVICE_ORDER="PCI_BUS_ID",
-               CUDA_VISIBLE_DEVICES=",".join(map(str, request["resources"]["cuda_device_ids"])))
-    if (python.parent.parent / "pyvenv.cfg").is_file():
-        env["VIRTUAL_ENV"] = str(python.parent.parent)
-    command = list(request["command"])
-    if command[0] in ("python", "python3"):
-        command[0] = str(python)
     if time.monotonic() >= request["deadline"]:
         print("timeout", flush=True)
         return 124
@@ -116,6 +105,24 @@ def Launcher_Child(request):
         print("started", flush=True)
         code = task.wait()
     return code if code >= 0 else 128 - code
+
+
+def Compute_Command(interpreter, argv, environment, resources, output, account):
+    """Construct the unprivileged task environment without inheriting service credentials."""
+    python = Path(interpreter)
+    if not python.is_file() or not os.access(python, os.X_OK):
+        raise PermissionError(f"compute interpreter is not executable: {python}")
+    env = {"LANG": "C.UTF-8", **environment}
+    env.update(HOME=account.pw_dir, LOGNAME=account.pw_name, USER=account.pw_name,
+               PATH=str(python.parent) + os.pathsep + env.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+               CI_JOB_RESULT_DIR=str(output), CUDA_DEVICE_ORDER="PCI_BUS_ID",
+               CUDA_VISIBLE_DEVICES=",".join(map(str, resources["cuda_device_ids"])))
+    if (python.parent.parent / "pyvenv.cfg").is_file():
+        env["VIRTUAL_ENV"] = str(python.parent.parent)
+    command = list(argv)
+    if command[0] in ("python", "python3"):
+        command[0] = str(python)
+    return command, env
 
 
 def _unit_stop(unit):

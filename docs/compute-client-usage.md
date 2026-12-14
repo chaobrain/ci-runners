@@ -132,7 +132,9 @@ result = CS.Compute_Submit(plan, on_event=CS.Compute_Display())
 raise SystemExit(0 if result.get("success") is True else 1)
 ```
 
-程序自行写入计算节点可见的 NFS 目录时，使用进程的实际权限，写入失败由程序处理。私有池的进程使用已登记的个人 UID、主组和附加组。机构池使用共享账号。需要随报告取回的文件应写入 `os.environ["CI_JOB_RESULT_DIR"]`。该任务目录是临时目录，顶层 `console.log` 留给服务日志，`scratch/` 不参与归集。
+私有池 `pool="local"` 按实际分配节点选择个人 UID 或公共账号直连。机构池使用公共账号。两个公共账号执行器均没有个人身份隔离。客户端不传执行模式或 UID。程序按节点实际挂载和进程权限访问 NFS，访问失败由程序处理。
+
+需要随报告取回的文件应写入 `os.environ["CI_JOB_RESULT_DIR"]`。该任务目录是临时目录，顶层 `console.log` 留给服务日志，`scratch/` 不参与归集。
 
 Core 完成 `<core_root>/result/<workflow_id>/` 归集并写完 `scheduler.jsonl` 后，再交付整个目录。SDK 关键字参数和计划内的 `workflow_context.result_dir`、`workflow_context.result_mode` 使用同一规则。参数优先。
 

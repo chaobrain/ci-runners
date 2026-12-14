@@ -305,6 +305,7 @@ def _slurm_queue_reason(reason):
 # Executor entry points
 
 def Executor_RunTask(manifest):
+    """Executor_SharedSlurm runs the command under the institution's batch allocation."""
     task = _executor_read_json(manifest)
     job_id = os.environ["SLURM_JOB_ID"]
     result_dir = Path(task.get("output_dir", task["result_dir"]))

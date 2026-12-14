@@ -1,5 +1,6 @@
 # Copy to config/nodes/<node-name>.toml and fill the actual device mapping.
 executor_name = "node-a"
+compute_mode = "user_uid" # user_uid or shared_direct, as on the controller
 executor_root_dir = "/path/to/ci_runner"
 base_python_path = "/path/to/python3.13"
 

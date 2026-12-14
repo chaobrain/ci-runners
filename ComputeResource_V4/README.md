@@ -1,6 +1,6 @@
 # BrainCell CI External Slurm
 
-私有集群：CI Runner 只运行在提交器设备；External Slurm 只分配资源；每台设备有一个普通用户执行器。机构集群：选择独立算力池后，由机构账号下的原生 Slurm 执行器通过 `sbatch` 启动任务。提交器与两种执行器之间均使用 SSH 打包传输，不要求跨集群共享文件系统。
+CI Runner 只运行在提交器设备。普通算例有[三类执行器](../docs/workflow-user-execution.md)。私有池用 External Slurm 分配资源，节点按配置切换到个人 UID 或用公共账号直接启动 Python。机构池用公共账号向机构 Slurm 投递。提交器通过 SSH 传输源码与报告，无需跨集群共享文件系统。
 
 完整设计见 [External Slurm CI 集群方案](../docs/ci-runners_v3.md)。提交器、执行器、worker、仓库 CI 转接及 [用户态 Slurm 部署](../SLURM/README.md) 已采用新架构。实际集群将部署到后续的新用户和环境。
 

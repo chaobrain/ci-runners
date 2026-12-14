@@ -4,6 +4,10 @@
 
 ## 普通算例的身份与报告交付
 
+私有池在 `submitter.toml` 的 `[executors.<节点名>]` 内设置 `compute_mode`。用户身份节点使用默认值 `"user_uid"`。公共账号直连节点在此处和对应的节点配置中都填 `"shared_direct"`，继续使用私有池分区。机构池沿用 `slurm.toml`。
+
+升级前等在途任务完成。重新部署 Core 会保留已有的运行配置值，需核对运行目录中的 `runner/submitter/submitter.toml`。两端模式不匹配时，Core 在发送源码前拒绝派发普通算例。
+
 权限服务须支持 `query_execution_permission`，已有用户需补齐 `identity`。在 `compute_submitter.toml` 的每用户配置中区分本地路径与接收端路径。例如
 
 ```toml

@@ -1,11 +1,14 @@
 """Isolated tests for ordinary compute deadlines and service log collection."""
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timezone, timedelta
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -15,6 +18,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import executor
 import job_worker
 import compute_launcher
+import shared_direct
 from service_logs import ServiceLogStore
 
 
@@ -107,6 +111,86 @@ class OrdinaryDeadlineTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(executor, "monotonic", return_value=job.local_deadline + 1), \
                     patch.object(executor, "time", return_value=job.deadline_epoch - 3600):
                 self.assertEqual(job.startup_exit_code(), 124)
+
+
+class SharedDirect_ExecutorTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.device = executor.Executor(replace(config(self.root), compute_mode="shared_direct",
+                                               slurm_cpu_to_os_cpu={0: min(os.sched_getaffinity(0))}))
+        self.device.send_to_submitter = AsyncMock()
+        self.message = assignment(1, deadline=time.time() + 30)
+        del self.message["identity"]
+        self.message["compute_mode"] = "shared_direct"
+
+    def test_mode_cannot_be_selected_by_a_task(self):
+        with self.assertRaisesRegex(ValueError, "compute_mode"):
+            self.device.accept_assigned_job(assignment(1, deadline=time.time() + 30))
+        with self.assertRaisesRegex(ValueError, "identity"):
+            self.device.accept_assigned_job(dict(self.message, identity={}))
+        with self.assertRaisesRegex(ValueError, "compute_mode"):
+            executor.Executor(config(self.root)).accept_assigned_job(self.message)
+        self.assertFalse(self.device.executor_jobs_by_slurm_id)
+
+    async def test_receipt_report_during_disconnect(self):
+        self.device.accept_assigned_job(self.message)
+        job = self.device.executor_jobs_by_slurm_id[1]
+        control = self.device.create_job_result_dir(job)
+        (control / "console.log").write_text("ready")
+        executor._output_prepare(job)
+        self.assertEqual(control.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(job.shared_output.stat().st_mode & 0o777, 0o777)
+        self.assertNotIn(control, job.shared_output.parents)
+        (job.shared_output / "answer").write_text("ok")
+        await self.device.record_job_completion(job, 0)
+        stream = io.BytesIO()
+        executor.send_device_workflow_report(self.device.config, "wf", stream, [("task-1", 1)])
+        stream.seek(0)
+        with tarfile.open(fileobj=stream) as report:
+            self.assertEqual(report.getnames(), ["1", "1/console.log", "1/answer"])
+            self.assertEqual(report.extractfile("1/answer").read(), b"ok")
+        (job.shared_output / "link").symlink_to(control / "console.log")
+        with self.assertRaises(OSError):
+            executor.send_device_workflow_report(self.device.config, "wf", io.BytesIO(), [("task-1", 1)])
+        self.assertTrue(job.shared_output.is_dir())
+
+    async def test_crashed_worker_stops_child_before_receipt(self):
+        marker = self.root / "pid"
+        self.message["command"] = ["python", "-c",
+            'import os, pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)',
+            str(marker)]
+        self.device.accept_assigned_job(self.message)
+        job = self.device.executor_jobs_by_slurm_id[1]
+        self.device.create_job_result_dir(job)
+        job.repository_source_dir = self.root
+        job.local_job_resources = executor.resolve_local_job_resources(job.slurm_allocation, self.device.config)
+        executor._output_prepare(job)
+        spec = self.device.build_job_spec(job, self.device.paths.workflow_environment("wf"))
+        with patch.dict(os.environ, PATH=str(self.root)):
+            await self.device.launch_job_worker(job, spec)
+        try:
+            async with asyncio.timeout(5):
+                while not marker.is_file() or not marker.read_text():
+                    await asyncio.sleep(.01)
+            job.job_worker_process.kill()
+            await asyncio.wait_for(job.worker_monitor, 5)
+            stat = Path("/proc") / marker.read_text() / "stat"
+            self.assertTrue(not stat.exists() or stat.read_text().rsplit(") ", 1)[1].startswith("Z"))
+            outcome = executor.read_task_outcome(self.device.paths, "wf", "task-1", 1)
+            self.assertEqual(outcome["failure_kind"], "infrastructure")
+        finally:
+            await self.device.stop_job_worker(job)
+
+    def test_group_reuse_does_not_signal_another_job(self):
+        with patch("shared_direct.os.listdir", return_value=["201"]), \
+                patch("shared_direct.os.getsid", return_value=100), \
+                patch("shared_direct._session_stat", side_effect=[("S", 201, 100, 33), ("S", 201, 200, 35),
+                                                                   ("S", 201, 200, 35)]), \
+                patch("shared_direct.os.killpg") as kill:
+            shared_direct.SharedDirect_Stop(100, 10)
+            kill.assert_not_called()
 
 
 class Launcher_IdentityTests(unittest.TestCase):

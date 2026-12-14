@@ -21,7 +21,7 @@ SLURM/             # 用户态 Slurm 构建及配置
 runner/            # GitHub 控制 Runner 管理
 deployment/       # 唯一部署入口及安装实现
 templates/        # 通用配置模板
-examples/workspace/ # 用户工作区模板，包含矩阵算例、输入和测试
+examples/workspace/ # 用户工作区模板，包含 A–E 算例、输入生成脚本和测试
 docs/             # V3 架构文档
 src/ComputeResource/ # 用户端 Python SDK
 config/           # 本地实际配置（Git 忽略）
@@ -49,7 +49,7 @@ raise SystemExit(0 if result.get("success") is True else 1)
 
 `success` 表示计算结果，`delivery.status` 表示交付结果。SDK 仅在交付成功时返回 `result_dir`。程序写入 `CI_JOB_RESULT_DIR` 的产物随报告交付，直接向其他 NFS 目录写入由程序自行处理。参见[提交与结果说明](docs/compute-client-usage.md)。
 
-配置可通过 `config=` 或 `COMPUTE_SUBMITTER_CONFIG` 指定，默认读取 `~/.config/compute/compute_submitter.toml`。个人 Token 由客户端从 `~/.netrc` 读取。完整的可运行示例见 [submit_sdk.py](examples/workspace/submit_sdk.py)。
+配置可通过 `config=` 或 `COMPUTE_SUBMITTER_CONFIG` 指定，默认读取 `~/.config/compute/compute_submitter.toml`。个人 Token 由客户端从 `~/.netrc` 读取。[工作区示例](examples/workspace/README.md)通过 SDK 提交[私有池算例 A–D](examples/workspace/submit.py)和[机构 Slurm 算例 E](examples/workspace/submit_slurm.py)。
 
 查看队列和取消任务的操作见 [客户端使用指南](docs/compute-client-usage.md)。
 

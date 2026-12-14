@@ -14,11 +14,26 @@ import core
 
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "ComputeResource_V4/submitter/test"))
 from permission_test_support import TLSFixture
+from SLURM.gpu_topology import resolve_groups
 
 
 class Deployment_ConfigValidationTest(unittest.TestCase):
+    def test_topology_preserves_devices_sharing_one_model(self):
+        groups = [
+            {"gpu_indices": [i], "numa_node": i, "slurm_cores": cores,
+             "gres_type": "fixture", "interconnect": "pcie"}
+            for i, cores in enumerate(("0-3", "4-7"))
+        ]
+        topology = {i: {"numa_node": i} for i in range(2)}
+        devices = resolve_groups(groups, {0: 1, 1: 0}, topology)["devices"]
+        self.assertEqual([(d["gpu_index"], d["minor"], d["slurm_cores"]) for d in devices],
+                         [(1, 0, "4-7"), (0, 1, "0-3")])
+        with self.assertRaisesRegex(ValueError, "被重复分组"):
+            resolve_groups(groups + groups[:1], {0: 1, 1: 0}, topology)
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

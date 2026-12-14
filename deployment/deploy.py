@@ -252,10 +252,14 @@ def export_layout(root: Path) -> None:
             # Publish the example once. Future exports never write into user projects.
             sample = REPO / "examples/workspace"
             seed = staging / "workspace"
-            copy_files(sample, seed, ("README.md", "submit.py", "submit_sdk.py"))
-            copy_files(sample / "cluster_job", seed / "cluster_job", ("run.py",))
-            copy_files(sample / "cluster_job/data", seed / "cluster_job/data", ("matrix_input.json",))
-            copy_files(sample / "tests", seed / "tests", ("test_demo.py",))
+            # Leave locally generated data, client configuration and receipts out of the seed.
+            copy_files(sample, seed, (
+                "README.md", "submit.py", "submit_slurm.py", "query_queue.py", "cancel_task.py",
+                "workspace_submit.py", "generate_inputs.py", "task_support.py",
+                "submit_gpu_task_a.sh", "query_info_queue.sh", "cancel_task.sh",
+                "GPU_task_A/run.py", "GPU_task_B/run.py", "CPU_task_C/run.py", "GPU_task_D/run.py",
+                "CPU_task_E_Slurm/run.py", "tests/test_demo.py",
+            ))
             try:
                 seed.rename(workspace)
             except OSError as error:

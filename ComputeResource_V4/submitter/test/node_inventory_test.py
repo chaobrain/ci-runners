@@ -34,6 +34,14 @@ nodes = ["a", "b"]
 
 
 class NodeInventoryTest(unittest.TestCase):
+    def test_node_aggregates_same_model_across_groups(self):
+        node = tomllib.loads(BASE)["nodes"]["a"]
+        node["gpu_groups"].extend([
+            {"gres_type": "other", "device_minors": [1]},
+            {"gres_type": "fixture", "device_minors": [2, 3, 4]},
+        ])
+        self.assertIn("Gres=gpu:fixture:4,gpu:other:1", node_arguments("a", node))
+
     def test_caps_respect_base_cpu_core_and_memory(self):
         raw = tomllib.loads(BASE)["nodes"]["a"]
         self.assertEqual(capacity_config(raw)["cpu_limit"], 6)

@@ -2,7 +2,7 @@
 
 ## 配置客户端
 
-CLI 使用交付目录 `user/local_server/compute_submitter.py`，开发仓库中的入口为 `ComputeResource_V4/compute_client/compute_client.py`。Python SDK 可以在仓库根目录安装。
+CLI 使用交付目录 `user/local_server/compute_submitter.py`，开发仓库中的入口为 `ComputeResource_V4/compute_client/compute_client.py`。在仓库根目录安装或更新本地 Python SDK，即可使用下文的格式化接口。
 
 ```bash
 python3 -m pip install .
@@ -41,7 +41,7 @@ python3 "$compute_client" --config "$compute_config" query-workflow
 
 私有池按用户限制同时使用的 GPU 总数和各型号数量。单个任务超限会被拒绝。若只是其他任务占满额度，新任务仍取得 Slurm Job ID，Core 会在额度释放后自动放行。已放行的任务等待空闲设备时也会预占额度。查看 `queue_reason` 可了解排队原因。
 
-队列列表用分割线区分任务。通过同一用户环境的工作区 `submit.py` 发起的提交会显示完整入口路径和调用时间。记录保存在本机的 `$XDG_STATE_HOME/ComputeResource/submissions`，缺省使用 `~/.local/state/ComputeResource/submissions`。缺少本机记录时，入口显示 `未记录`，并显示能从 Workflow ID 取得的控制器受理时间。
+`CS.Queue_Display()` 从工作区 `submit.py` 已有的本机记录读取入口路径和调用时间。记录目录为 `$XDG_STATE_HOME/ComputeResource/submissions`，缺省使用 `~/.local/state/ComputeResource/submissions`。缺少记录时，入口显示 `未记录`，并尝试从 `workflow_id` 提取控制器受理时间。
 
 | CLI 命令 | 用途 |
 | --- | --- |
@@ -68,13 +68,16 @@ python3 "$compute_control" --config "$compute_config" device-status
 | `cancel-task WORKFLOW_ID TASK_ID` | `CS.cancel_task(workflow_id, task_id)` | 取消一个指定任务 |
 | `cancel-workflow WORKFLOW_ID` | `CS.cancel_workflow(workflow_id)` | 取消指定工作流中所有尚未结束的任务，包括运行中的任务 |
 
-Python API 返回字典，支持用 `config=` 指定个人配置。设备查询省略 `pool` 时使用默认算例池。
+上表的 Python API 返回字典，支持用 `config=` 指定个人配置。设备查询省略 `pool` 时使用默认算例池。
+
+需要在终端查看结果时，可直接调用[格式化接口](compute-quickstart.md#6-python-api-列表)。它们默认向标准输出打印中文摘要，也可用 `stream=` 指定输出流。返回值和异常与原接口一致。
 
 ```python
 import ComputeResource as CS
 
-queue = CS.user_queue()
-status = CS.user_device_status()
+queue = CS.Queue_Display()
+status = CS.Device_Display()
+records = CS.History_Display(days=7)
 ```
 
 `user_queue()` 返回 `user_pending_count`、`task_limit`、`task_remaining` 和 `task_list`。列表中的每个条目包含工作流和任务 ID。读取不到完整排队快照时，`user_pending_count` 为 `None`。
@@ -88,7 +91,9 @@ import ComputeResource as CS
 print(json.dumps(CS.history(days=7), ensure_ascii=False, indent=2))
 ```
 
-按需从队列找到工作流 ID 和任务 ID，再运行对应的取消命令。工作流取消保留历史记录，返回的 `task_results` 列出逐任务回执。个别任务的取消请求可能失败，可逐条查看原因。`accepted` 表示各项取消请求均已受理或相应任务已结束，`CANCELLING` 表示仍在处理，`CANCELLED` 表示已取消。单任务取消直接返回该任务的回执。
+**以下两个接口都会实际发起取消，运行中的任务也会受影响。** `CS.Task_CancelAndDisplay(workflow_id, task_id)` 取消单个任务并显示回执。`CS.Workflow_CancelAndDisplay(workflow_id)` 取消该工作流中所有未结束的任务并逐项显示回执。
+
+工作流取消保留历史记录，返回的 `task_results` 列出逐任务回执。个别任务的取消请求可能失败，可逐条查看原因。`accepted` 表示各项取消请求均已受理或相应任务已结束，`CANCELLING` 表示仍在处理，`CANCELLED` 表示已取消。单任务取消直接返回该任务的回执。
 
 ## 提交任务
 
@@ -110,6 +115,13 @@ CLI 和 SDK 使用相同的计划结构。`source.root` 是本地待打包目录
   }]
 }
 ```
+
+在私有池运行 GPU 任务时，将上例中 `resources` 的值替换为下表中的一项。用 `gpus` 指定卡数即可。Core 根据权限和任务需求选择分区与 GPU 型号，Slurm 在同一节点上分配所需的卡。
+
+| 任务 | `resources` |
+| --- | --- |
+| 单卡 | `{"cpus": 2, "gpus": 1, "memory": "2G", "minutes": 10}` |
+| 三卡 | `{"cpus": 6, "gpus": 3, "memory": "8G", "minutes": 10}` |
 
 ### CLI
 
@@ -165,7 +177,7 @@ python3 "$compute_client" --config "$compute_config" cancel "$workflow_id" "$tas
 python3 "$compute_client" --config "$compute_config" query "$workflow_id" "$task_id"
 ```
 
-`cancel` 只作用于指定任务。`CANCELLING` 表示控制器仍在处理，可继续查询，`CANCELLED` 表示取消已完成。工作区提供 `cancel_task.py` 时，也可用 `python3 cancel_task.py "$workflow_id" "$task_id"` 取消一个排队任务。
+`cancel` 只作用于指定任务。`CANCELLING` 表示控制器仍在处理，可继续查询，`CANCELLED` 表示取消已完成。工作区的 `python3 cancel_task.py "$workflow_id" "$task_id"` 会先查询本人的队列，仅对查询时仍在排队的任务发起取消。
 
 如果希望继续查看输出，在新终端运行 `python3 "$compute_client" --config "$compute_config" attach "$workflow_id"`，客户端会接收连接后新增的日志。
 

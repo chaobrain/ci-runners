@@ -4,6 +4,7 @@ __pycache__/
 .pytest_cache/
 .venv/
 /dist/
+/examples/workspace/*/local_data.npz
 
 # Locally supplied upstream distributions; used when building deploy bundles.
 /vendor/

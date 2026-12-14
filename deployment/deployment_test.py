@@ -308,10 +308,17 @@ class DeploymentTest(unittest.TestCase):
                          (controller / "submission_protocol.py").read_bytes())
         self.assertEqual((local / "compute_submitter.py").read_bytes(),
                          (REPO / "ComputeResource_V4/compute_client/compute_client.py").read_bytes())
-        self.assertTrue((workspace / "cluster_job/data/matrix_input.json").is_file())
-        self.assertTrue((workspace / "submit_sdk.py").is_file())
+        scripts = {"submit_gpu_task_a.sh", "query_info_queue.sh", "cancel_task.sh"}
+        self.assertEqual({p.relative_to(workspace).as_posix() for p in workspace.rglob("*") if p.is_file()}, {
+            "README.md", "submit.py", "submit_slurm.py", "query_queue.py", "cancel_task.py",
+            "workspace_submit.py", "generate_inputs.py", "task_support.py", "tests/test_demo.py",
+            "GPU_task_A/run.py", "GPU_task_B/run.py", "CPU_task_C/run.py", "GPU_task_D/run.py",
+            "CPU_task_E_Slurm/run.py", *scripts,
+        })
+        for script in scripts:
+            self.assertTrue((workspace / script).stat().st_mode & 0o100, script)
         (workspace / "submit.py").write_text("# customized\n")
-        (workspace / "cluster_job/run.py").unlink()
+        (workspace / "CPU_task_E_Slurm/run.py").unlink()
         (local / "compute_submitter.toml").write_text('socket_path = "/example/user.sock"\n')
         (local / "local_server.py").write_text("# obsolete relay\n")
         shutil.copy2(self.config / "submitter.toml", controller)
@@ -322,7 +329,7 @@ class DeploymentTest(unittest.TestCase):
         self.assertFalse((controller / "compute_submitter.py").exists())
         self.assertFalse((local / "local_server.py").exists())
         self.assertEqual((workspace / "submit.py").read_text(), "# customized\n")
-        self.assertFalse((workspace / "cluster_job/run.py").exists())
+        self.assertFalse((workspace / "CPU_task_E_Slurm/run.py").exists())
         self.assertEqual((local / "compute_submitter.toml").read_text(), 'socket_path = "/example/user.sock"\n')
         for source, args in [(controller, ["--root", str(self.root / "core"), "--layout-only"]),
                              (node, ["--root", str(self.root / "node"), "--node", "node-a"])]:

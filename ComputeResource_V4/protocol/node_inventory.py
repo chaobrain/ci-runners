@@ -1,6 +1,7 @@
 """Shared inventory capacity validation and atomic updates."""
 from __future__ import annotations
 
+from collections import Counter
 import copy
 import os
 from pathlib import Path
@@ -83,10 +84,11 @@ def node_arguments(name: str, node: dict, *, features=None) -> list[str]:
         args.append(f"CpuSpecList={cap['cpu_spec_list']}")
     if cap["mem_spec_limit_mb"]:
         args.append(f"MemSpecLimit={cap['mem_spec_limit_mb']}")
-    groups = node.get("gpu_groups", [])
-    if groups:
-        args.append("Gres=" + ",".join(f"gpu:{group['gres_type']}:{len(group['device_minors'])}"
-                                      for group in groups))
+    counts = Counter()
+    for group in node.get("gpu_groups", []):
+        counts[group["gres_type"]] += len(group["device_minors"])
+    if counts:
+        args.append("Gres=" + ",".join(f"gpu:{model}:{count}" for model, count in counts.items()))
     return args
 
 

@@ -4,7 +4,7 @@
 
 ## 本地配置和依赖
 
-要分发独立目录，可先执行 `python3 deployment/deploy.py layout --root <交付目录>`。它从本仓库导出 `server/controller/`、`server/executor/`、`user/local_server/`，并在首次导出时初始化 `user/workspace/` 矩阵示例。各端的安装、配置与启动说明附在对应目录。
+要分发独立目录，可先执行 `python3 deployment/deploy.py layout --root <交付目录>`。它从本仓库导出 `server/controller/`、`server/executor/`、`user/local_server/`，并在首次导出时用 [A–E 算例模板](../examples/workspace/README.md)初始化 `user/workspace/`。模板通过 Python SDK 提交，`user/local_server/` 提供独立 CLI。各端的安装、配置与启动说明附在对应目录。
 
 在开发源码目录中，实际配置统一放在 `config/`。各组件只读取其负责的配置；`.example` 文件是示例，不会被自动启用。控制器和执行器的安装配置在安装前检查，Runner 的 Shell 配置仅检查语法、不执行其中的命令，代理配置使用其自身的 TOML 校验规则。
 

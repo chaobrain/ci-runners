@@ -1,58 +1,45 @@
-"""把 cluster_job 目录中的矩阵算例提交给算例专用 CLI。"""
+"""通过 ComputeResource 提交私有池的 JAX 算例。"""
 
 import argparse
-import json
-import os
-from pathlib import Path
-import sys
-import tempfile
+
+from workspace_submit import Workspace_Arguments, Workspace_Run, Workspace_Submit
 
 
-DEMO_DIR = Path(__file__).resolve().parent
-RUNNER_CLI = DEMO_DIR.parent / "local_server/compute_submitter.py"
+def _local_submit(folder, python_path, cpus, gpus, memory, *, matrix=True, node=None, partition=None, **options):
+    resources = {"minutes": 10, "cpus": cpus, "gpus": gpus, "memory": memory}
+    if node:
+        resources["node"] = node
+    if partition:
+        resources["partition"] = partition
+    return Workspace_Submit(folder, "run.py", pool="local", python_path=python_path,
+                            resources=resources, matrix=matrix, **options)
 
 
-def Task_Plan(python_path, scales):
-    return {
-        "workflow_context": {
-            "source": {"root": str(DEMO_DIR / "cluster_job")},
-            "environment": {"python_path": str(python_path)},
-        },
-        "task_list": [
-            {
-                "command": ["python", "run.py"],
-                "resources": {"cpus": 1, "gpus": 0, "memory": "512M", "minutes": 5},
-                "task_inputs": {"parameters.json": {"scale": scale}},
-            }
-            for scale in scales
-        ],
-    }
+def TaskA_Submit(python_path, **options):
+    return _local_submit("GPU_task_A", python_path, 2, 1, "2G", **options)
 
 
-def main():
+def TaskB_Submit(python_path, **options):
+    return _local_submit("GPU_task_B", python_path, 6, 3, "8G", **options)
+
+
+def TaskC_Submit(python_path, **options):
+    return _local_submit("CPU_task_C", python_path, 10, 0, "16G", **options)
+
+
+def TaskD_Submit(python_path, **options):
+    return _local_submit("GPU_task_D", python_path, 2, 1, "2G", matrix=False, **options)
+
+
+def Main_Submit():
+    tasks = {"A": TaskA_Submit, "B": TaskB_Submit, "C": TaskC_Submit, "D": TaskD_Submit}
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--python-path", required=True, help="计算节点上 Python 解释器的绝对路径")
-    parser.add_argument("--scales", type=int, nargs="+", default=[1, 2], help="每个倍率提交一个 Task，默认 1 和 2")
-    parser.add_argument("--print-json", action="store_true", help="打印请求后退出")
-    args = parser.parse_args()
-    if not Path(args.python_path).is_absolute():
-        parser.error("--python-path 必须是计算节点上的绝对路径")
-
-    plan = Task_Plan(args.python_path, args.scales)
-    if args.print_json:
-        print(json.dumps(plan, indent=2, ensure_ascii=False))
-        return
-
-    cli = Path(os.environ.get("COMPUTE_SUBMITTER_PATH", RUNNER_CLI))
-    if not cli.is_file():
-        parser.error(f"找不到算例 CLI {cli}，请设置 COMPUTE_SUBMITTER_PATH")
-    # CLI 接管当前进程，终端信号、JSONL 输出和退出码直接来自实际提交器。
-    with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as request:
-        json.dump(plan, request)
-        request.seek(0)
-        os.dup2(request.fileno(), 0)
-        os.execv(sys.executable, [sys.executable, str(cli), "submit", "--output-format", "jsonl"])
+    parser.add_argument("task", choices=tasks, help="A 单卡矩阵，B 三卡稀疏矩阵，C CPU 矩阵，D 单卡日志")
+    parser.add_argument("--node", help="指定私有池节点，默认由调度器选择")
+    parser.add_argument("--partition", help="指定私有池分区")
+    args = Workspace_Arguments(parser)
+    return Workspace_Run(tasks[args.task], args, node=args.node, partition=args.partition)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(Main_Submit())

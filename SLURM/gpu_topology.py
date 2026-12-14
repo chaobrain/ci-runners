@@ -77,16 +77,14 @@ def resolve_groups(groups: list[dict], minors: dict[int, int], topology: dict[in
         raise ValueError("GPU 设备清单与拓扑矩阵的 GPU 序号不一致")
     devices = []
     assigned = set()
-    gres_types = set()
     pci_links = {"PIX", "PXB", "PHB", "NODE", "SYS"}
     for group in groups:
         gres_type = group["gres_type"]
         members = group["gpu_indices"]
         numa_node = group["numa_node"]
         interconnect = group["interconnect"]
-        if not gres_type or gres_type in gres_types or not members:
-            raise ValueError(f"空 GPU 子组或重复 GRES 类型：{gres_type}")
-        gres_types.add(gres_type)
+        if not gres_type or not members:
+            raise ValueError(f"空 GPU 子组或缺少 GRES 类型：{gres_type}")
         if interconnect not in ("nvlink", "pcie"):
             raise ValueError(f"未知 GPU 互联类型：{interconnect}")
         for index in members:

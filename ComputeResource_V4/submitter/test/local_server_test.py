@@ -212,24 +212,30 @@ class TCPClientTest(LocalComputeCase):
         self.assertEqual(client.returncode, expected, error)
         return output
 
-    async def test_workspace_submits_binary_archive_and_queries_each_matrix(self):
+    async def test_workspace_submits_binary_archive_and_queries_each_cpu_task(self):
         self.slurm.nodes_by_job[102] = "node-b"
         self.slurm.auto_allocate = True
-        workspace = self.user / "workspace"
-        (workspace / "cluster_job/data/extra.bin").write_bytes(bytes(range(256)) * 1500)
-        client = await self.process(workspace / "submit.py", "--python-path", sys.executable)
+        source = self.user / "workspace/CPU_task_E_Slurm"
+        (source / "extra.bin").write_bytes(bytes(range(256)) * 1500)
+        plan = self.plan(2, source={"root": str(source)})
+        for index, task in enumerate(plan["task_list"]):
+            task["task_inputs"] = {"parameters.json": {"index": index}}
+        program = [sys.executable, "-E", str(self.local / "compute_submitter.py"), "submit"]
+        client = await self.start_cli(plan, program=program)
         output, error = await asyncio.wait_for(client.communicate(), 15)
         self.assertEqual(client.returncode, 0, error)
         events = [json.loads(line) for line in output.splitlines()]
         ack, final = events[0], events[-1]
         self.assertEqual(ack["task_ids"], ["task-0", "task-1"])
         self.assertTrue(final["success"])
-        matrices = []
+        inputs = []
         for name, result in zip(("node-a", "node-b"), final["job_results"], strict=True):
             query = json.loads(await self.cli("query", ack["workflow_id"], result["task_id"]))
             self.assertEqual((query["executor_name"], query["state"]), (name, "PASSED"))
-            matrices.append(json.loads((Path(query["result_dir"]) / "matrix_result.json").read_bytes())["result"])
-        self.assertEqual(matrices, [[[58, 64], [139, 154]], [[116, 128], [278, 308]]])
+            directory = Path(query["result_dir"])
+            self.assertIn("333383335000", (directory / "console.log").read_text())
+            inputs.append(json.loads((directory / "parameters.json").read_text()))
+        self.assertEqual(inputs, [{"index": 0}, {"index": 1}])
         workflow = json.loads(await self.cli("query-workflow", ack["workflow_id"]))["workflows"][0]
         self.assertEqual([task["state"] for task in workflow["task_list"]], ["PASSED", "PASSED"])
         self.assertEqual(json.loads(await self.cli("query-workflow"))["workflows"], [])

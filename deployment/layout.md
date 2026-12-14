@@ -6,7 +6,7 @@ server/
 └── executor/          计算节点安装文件、Executor 和 Job Worker
 user/
 ├── local_server/      可单独复制的用户算例 CLI 和 TLS/TCP 配置模板（沿用旧目录名）
-└── workspace/         用户维护的项目，含提交脚本、算例源码、输入和测试
+└── workspace/         用户维护的项目，含 A–E 算例、提交脚本、输入生成脚本和测试
 ```
 
 ## 服务器
@@ -15,7 +15,9 @@ user/
 
 ## 用户
 
-从 `user/workspace/submit.py` 提交矩阵算例时，CLI 将 `cluster_job/` 打包，通过 TLS/TCP 直接发送给固定地址的算例控制器（默认 8766 端口）。NFS 共享输入和业务输出仍可直接访问。CI Runner 使用 `ci_client.py`，通过本机 `submitter.sock` 连接控制器的 `ci/server.py`。[用户客户端配置](user/local_server/README.md) · [工作区示例](user/workspace/README.md)
+在 `user/workspace/` 下，用 `submit.py` 提交私有池算例 A–D，用 `submit_slurm.py` 提交机构 Slurm 算例 E。两个脚本都通过 ComputeResource Python SDK 打包并提交作业，也可单独使用 `user/local_server/compute_submitter.py` 命令行客户端。两种客户端都通过 TLS/TCP 直连算例控制器（默认 8766 端口）。NFS 共享输入和业务输出仍可直接访问。
+
+CI Runner 使用 `ci_client.py`，通过本机 `submitter.sock` 连接控制器的 `ci/server.py`。[用户客户端配置](user/local_server/README.md) · [工作区示例](user/workspace/README.md)
 
 ## 从开发源码重新导出
 

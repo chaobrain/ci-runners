@@ -143,11 +143,11 @@ CLI 的 stdin JSON 外层只包含 `ci_task_list` 和 `ci_workflow_context` 两�
 
 ### CI 与算例的两个专用提交器
 
-使用按角色导出的目录时，CI Runner 直接连接控制器的本机 CI Socket。算例用户的 `workspace/submit.py` 调用 `user/local_server/compute_submitter.py`（沿用旧交付目录名），通过 TLS/TCP 直接连接控制器固定地址和端口（默认 8766），不再需要本地转发进程。用户凭据保存在个人文件中；任务状态由控制器持有，身份和算力授权由独立权限服务管理。
+使用按角色导出的目录时，CI Runner 直接连接控制器的本机 CI Socket。[工作区模板](../examples/workspace/README.md)中的 `submit.py`（私有池 A–D）和 `submit_slurm.py`（机构池 E）调用 ComputeResource Python SDK。用户也可独立运行 `user/local_server/compute_submitter.py`。两种客户端均通过 TLS/TCP 直连控制器固定地址和端口（默认 8766），无需本地转发进程。用户凭据保存在个人文件中。控制器保存任务状态，独立权限服务管理身份和算力授权。
 
 | 提交约定 | CI 提交器 | 算例提交器 |
 |---|---|---|
-| 调用程序 | `CI_SUBMITTER_PATH` → `ci_client.py` | `COMPUTE_SUBMITTER_PATH` → 用户交付目录中的 `compute_submitter.py` |
+| 调用程序 | `CI_SUBMITTER_PATH` → `ci_client.py` | SDK 的 `Compute_Submit` 或独立 CLI `compute_submitter.py` |
 | 服务端 | `ci/server.py` 中的 `CIServer.handle_connection()` | `compute/server.py` 中的 `ComputeServer.handle_connection()` |
 | 控制机配置及监听 | `submitter.toml`、受信 CI 使用的 `submitter.sock` | `compute_submitter.toml`、独立 TLS/TCP 监听 |
 | 服务端验证 | `ci_task_list`、`ci_workflow_context`、分片 ID、checkout 和可选报告。CI 免填解释器路径。 | `task_list`、`workflow_context`、凭据、包描述及结果目录。`workflow_context.environment.python_path` 必须是绝对路径，实际节点检查文件可执行。 |

@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 
 from deploy import REPO, prepare_core, prepare_executor
 
-sys.path.insert(0, str(REPO / "ci_runner_v3/submitter/test"))
+sys.path.insert(0, str(REPO / "ComputeResource_V4/submitter/test"))
 from permission_test_support import PermissionFixture, TLSFixture, compute_policy
 
 
@@ -144,7 +144,7 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(config["executor_root_dir"], str(root))
         self.assertEqual(config["slurm_cpu_to_os_cpu"], {"0": 0, "1": 1})
         for name in ("executor.py", "job_worker.py", "ci_pytest_progress.py", "gpu_occupancy.py"):
-            self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/executor/local" / name).read_bytes())
+            self.assertEqual((target / name).read_bytes(), (REPO / "ComputeResource_V4/executor/local" / name).read_bytes())
         controller_lock = root / "pip.lock"
         controller_lock_inode = controller_lock.stat().st_ino
         controller_lock.write_text("preserve control lock\n")
@@ -264,7 +264,7 @@ class DeploymentTest(unittest.TestCase):
         self.assertFalse(root.exists())
 
     def assert_installed_entries(self, target):
-        source = REPO / "ci_runner_v3/submitter"
+        source = REPO / "ComputeResource_V4/submitter"
         for name in ("scheduler.py", "controller.py", "permission_client.py"):
             self.assertEqual((target / name).read_bytes(), (source / name).read_bytes())
         for role in ("ci", "compute"):
@@ -275,12 +275,12 @@ class DeploymentTest(unittest.TestCase):
                     "workflow_report.py", "ci_workflow_report.py", "compute_admission.py"):
             self.assertFalse((target / old).exists(), old)
         self.assertEqual((target / "allocation_ledger.py").read_bytes(),
-                         (REPO / "ci_runner_v3/persistent_logs/allocation_ledger.py").read_bytes())
-        self.assertEqual((target / "service_logs.py").read_bytes(), (REPO / "ci_runner_v3/executor/local/service_logs.py").read_bytes())
+                         (REPO / "ComputeResource_V4/persistent_logs/allocation_ledger.py").read_bytes())
+        self.assertEqual((target / "service_logs.py").read_bytes(), (REPO / "ComputeResource_V4/executor/local/service_logs.py").read_bytes())
         for name in ("submission_protocol.py", "compute_queries.py", "node_admin.py", "node_inventory.py"):
-            self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/protocol" / name).read_bytes())
+            self.assertEqual((target / name).read_bytes(), (REPO / "ComputeResource_V4/protocol" / name).read_bytes())
         self.assertEqual((target / "compute_client.py").read_bytes(),
-                         (REPO / "ci_runner_v3/compute_client/compute_client.py").read_bytes())
+                         (REPO / "ComputeResource_V4/compute_client/compute_client.py").read_bytes())
         result = subprocess.run([sys.executable, "-E", str(target / "ci_client.py"), "--help"],
                                 cwd=self.root, check=True, capture_output=True, text=True)
         self.assertIn("{status,submit}", result.stdout)
@@ -300,11 +300,11 @@ class DeploymentTest(unittest.TestCase):
         workspace = layout / "user/workspace"
         self.assertEqual({p.name for p in local.glob("*.py")}, {"compute_submitter.py", "submission_protocol.py"})
         self.assertEqual((controller / "SLURM/node_inventory.py").read_bytes(),
-                         (REPO / "ci_runner_v3/protocol/node_inventory.py").read_bytes())
+                         (REPO / "ComputeResource_V4/protocol/node_inventory.py").read_bytes())
         self.assertEqual((local / "submission_protocol.py").read_bytes(),
                          (controller / "submission_protocol.py").read_bytes())
         self.assertEqual((local / "compute_submitter.py").read_bytes(),
-                         (REPO / "ci_runner_v3/compute_client/compute_client.py").read_bytes())
+                         (REPO / "ComputeResource_V4/compute_client/compute_client.py").read_bytes())
         self.assertTrue((workspace / "cluster_job/data/matrix_input.json").is_file())
         self.assertTrue((workspace / "submit_sdk.py").is_file())
         (workspace / "submit.py").write_text("# customized\n")
@@ -362,9 +362,9 @@ class DeploymentTest(unittest.TestCase):
         self.assertFalse((root / "slurm").exists())
         self.assert_installed_entries(target)
         for name in ("ci_client.py", "test_map_store.py", "ci_slurm_output.py"):
-            self.assertEqual((target / name).read_bytes(), (REPO / "ci_runner_v3/ci_client" / name).read_bytes())
+            self.assertEqual((target / name).read_bytes(), (REPO / "ComputeResource_V4/ci_client" / name).read_bytes())
         self.assertEqual((target / "ci_pytest_progress.py").read_bytes(),
-                         (REPO / "ci_runner_v3/executor/local/ci_pytest_progress.py").read_bytes())
+                         (REPO / "ComputeResource_V4/executor/local/ci_pytest_progress.py").read_bytes())
         self.assertFalse((target / "gpu_occupancy.py").exists())
 
     def test_map_only_rejects_unmigrated_compute_config_before_replacing_programs(self):
@@ -515,7 +515,7 @@ class DeploymentTest(unittest.TestCase):
                     else:
                         self.assertEqual(messages[0]["type"], "submitted")
                         self.assertEqual((registration["source"], registration["task_ids"]), ("ci", ["ci-shard"]))
-                self.assertEqual(permissions.requests, [{"type": "query_compute_permission", "token": token}])
+                self.assertEqual(permissions.requests, [{"type": "query_execution_permission", "token": token}])
             finally:
                 daemon.terminate()
                 daemon.wait(timeout=5)

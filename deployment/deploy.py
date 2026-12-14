@@ -15,11 +15,11 @@ import tempfile
 import tomllib
 
 REPO = Path(__file__).resolve().parents[1]
-SUBMITTER = REPO / "ci_runner_v3/submitter"
-EXECUTOR = REPO / "ci_runner_v3/executor/local"
-NATIVE_EXECUTOR = REPO / "ci_runner_v3/executor/slurm"
-COMPUTE_CLIENT = REPO / "ci_runner_v3/compute_client"
-PROTOCOL = REPO / "ci_runner_v3/protocol"
+SUBMITTER = REPO / "ComputeResource_V4/submitter"
+EXECUTOR = REPO / "ComputeResource_V4/executor/local"
+NATIVE_EXECUTOR = REPO / "ComputeResource_V4/executor/slurm"
+COMPUTE_CLIENT = REPO / "ComputeResource_V4/compute_client"
+PROTOCOL = REPO / "ComputeResource_V4/protocol"
 RUNNER_VERSION = "2.338.2"
 SLURM_VERSION = "26.11.0"
 
@@ -84,7 +84,7 @@ def _config_prepare_runner(config: Path, target: Path, staging: Path) -> list[tu
 
 def copy_controller_programs(bundle: Path) -> None:
     for role, names in CONTROLLER_PROGRAMS.items():
-        copy_files(REPO / "ci_runner_v3" / role, bundle, names)
+        copy_files(REPO / "ComputeResource_V4" / role, bundle, names)
     shutil.copy2(REPO / "deployment/core.py", bundle / "deploy.py")
 
 
@@ -100,7 +100,8 @@ def copy_controller_tools(bundle: Path) -> None:
     ))
     shutil.copy2(REPO / "templates/runner.conf.example", bundle / "runner/runner.conf.example")
     shutil.copy2(REPO / "templates/proxy.toml.example", bundle / "runner/proxy.toml.example")
-    copy_files(REPO / "docs", bundle / "docs", ("ci-runners_v3.md", "ci-consumer-migration.md", "design.md"))
+    copy_files(REPO / "docs", bundle / "docs", ("ci-runners_v3.md", "ci-consumer-migration.md", "design.md",
+                                               "workflow-user-execution.md", "workflow-result-delivery.md"))
 
 
 def prepare_core(bundle: Path, config: Path, vendor: Path, map_only: bool, *, runtime_root: Path | None = None) -> None:
@@ -139,7 +140,7 @@ def prepare_core(bundle: Path, config: Path, vendor: Path, map_only: bool, *, ru
 
 
 def copy_executor_programs(bundle: Path) -> None:
-    copy_files(EXECUTOR, bundle, ("executor.py", "job_worker.py", "ci_pytest_progress.py", "gpu_occupancy.py", "service_logs.py"))
+    copy_files(EXECUTOR, bundle, ("executor.py", "job_worker.py", "compute_launcher.py", "ci_pytest_progress.py", "gpu_occupancy.py", "service_logs.py"))
     shutil.copy2(REPO / "deployment/executor.py", bundle / "deploy.py")
     shutil.copy2(REPO / "deployment/executor.md", bundle / "README.md")
 

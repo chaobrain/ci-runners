@@ -10,7 +10,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-EXECUTOR_PROGRAMS = ("executor.py", "job_worker.py", "ci_pytest_progress.py", "gpu_occupancy.py", "service_logs.py")
+EXECUTOR_PROGRAMS = ("executor.py", "job_worker.py", "compute_launcher.py", "ci_pytest_progress.py", "gpu_occupancy.py", "service_logs.py")
 
 
 def read_node_template(bundle_path, node_name):

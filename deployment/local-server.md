@@ -10,7 +10,7 @@ cp compute_submitter.toml.example "$HOME/.config/compute/compute_submitter.toml"
 export COMPUTE_SUBMITTER_CONFIG="$HOME/.config/compute/compute_submitter.toml"
 ```
 
-若直接从开发仓库的 `ci_runner_v3/compute_client/` 运行，则默认读取仓库根目录的 `config/local_server.toml`（模板为 `templates/local_server.toml.example`），也可以显式指定上述个人配置。开发配置与独立交付中的个人配置相互独立，均不自动读取 `.example`。
+若直接从开发仓库的 `ComputeResource_V4/compute_client/` 运行，则默认读取仓库根目录的 `config/local_server.toml`（模板为 `templates/local_server.toml.example`），也可以显式指定上述个人配置。开发配置与独立交付中的个人配置相互独立，均不自动读取 `.example`。
 
 在控制器安装目录中直接调用 `runner/submitter/compute_client.py`（包括被测仓库通过该程序查询算例池）时，须设置 `COMPUTE_SUBMITTER_CONFIG` 或传入 `--config`，指向独立的用户端 TLS 配置。同目录的 `compute_submitter.toml` 是服务端监听配置，不能用作客户端配置。CI 客户端的本机 Unix Socket 和配置保持不变。
 

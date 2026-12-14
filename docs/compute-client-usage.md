@@ -2,7 +2,7 @@
 
 ## 配置客户端
 
-CLI 使用交付目录 `user/local_server/compute_submitter.py`，开发仓库中的入口为 `ci_runner_v3/compute_client/compute_client.py`。Python SDK 可以在仓库根目录安装。
+CLI 使用交付目录 `user/local_server/compute_submitter.py`，开发仓库中的入口为 `ComputeResource_V4/compute_client/compute_client.py`。Python SDK 可以在仓库根目录安装。
 
 ```bash
 python3 -m pip install .
@@ -54,7 +54,7 @@ python3 "$compute_client" --config "$compute_config" query-workflow
 在仓库根目录运行控制程序，继续使用个人配置和 `~/.netrc`。
 
 ```bash
-compute_control=ci_runner_v3/ci_client/compute_control.py
+compute_control=ComputeResource_V4/ci_client/compute_control.py
 python3 "$compute_control" --config "$compute_config" queue
 python3 "$compute_control" --config "$compute_config" device-status
 ```
@@ -132,7 +132,20 @@ result = CS.Compute_Submit(plan, on_event=CS.Compute_Display())
 raise SystemExit(0 if result.get("success") is True else 1)
 ```
 
-程序自行写入计算节点可见的 NFS 数据目录。SDK 的 `result_dir=` 或计划的 `workflow_context.result_dir` 用来指定控制器报告归集目录，父目录须获准并已存在，目标目录须尚不存在。SDK 默认回执隐藏内部归集路径。
+程序自行写入计算节点可见的 NFS 目录时，使用进程的实际权限，写入失败由程序处理。私有池的进程使用已登记的个人 UID、主组和附加组。机构池使用共享账号。需要随报告取回的文件应写入 `os.environ["CI_JOB_RESULT_DIR"]`。该任务目录是临时目录，顶层 `console.log` 留给服务日志，`scratch/` 不参与归集。
+
+Core 完成 `<core_root>/result/<workflow_id>/` 归集并写完 `scheduler.jsonl` 后，再交付整个目录。SDK 关键字参数和计划内的 `workflow_context.result_dir`、`workflow_context.result_mode` 使用同一规则。参数优先。
+
+| 资源池 | 参数 | 报告位置 |
+| --- | --- | --- |
+| 私有池 | 省略两个参数 | 保存在 Core |
+| 私有池 | `result_dir="/shared/results/run-1"` | 默认 direct，直接写到该用户 `result_roots` 允许的目标 |
+| 私有池 | `result_mode="ssh", result_dir="/receiver/results/run-1"` | SSH 到该用户预设接收端，目标须位于 `ssh_result_root` 内 |
+| 机构池 | 省略两个参数或仅传 `result_mode="ssh"` | 强制 SSH 到 `<ssh_result_root>/<workflow_id>/`，提交时拒绝自选目录及 direct |
+
+目标父目录须已存在，最终目录不会覆盖同名文件或目录。机构池缺少 SSH 接收端、根目录或密钥配置时拒绝提交。CS 不能指定接收主机、账号、密钥或执行 UID。
+
+回执中 `success` 表示计算是否成功。`delivery.status` 为 `skipped`、`delivered`、`failed` 或 `unconfirmed`。只有 `delivered` 会在 SDK 终止回执中显示 `result_dir`。计算失败或取消也会交付已完成的报告。交付失败仍保留 Core 原件，历史查询可查看独立的交付状态。报告中的 `job_index.json` 原样保留 Core 绝对路径，用户可按节点名和 Job ID 在交付目录中查找产物。
 
 ## Ctrl+C 后如何终止一个任务
 
@@ -153,4 +166,4 @@ python3 "$compute_client" --config "$compute_config" query "$workflow_id" "$task
 
 如果希望继续查看输出，在新终端运行 `python3 "$compute_client" --config "$compute_config" attach "$workflow_id"`，客户端会接收连接后新增的日志。
 
-完整命令和字段见 [Compute 协议说明](../ci_runner_v3/protocol/README.md)。
+完整命令和字段见 [Compute 协议说明](../ComputeResource_V4/protocol/README.md)。

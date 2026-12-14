@@ -14,7 +14,7 @@ import core
 
 
 REPO = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO / "ci_runner_v3/submitter/test"))
+sys.path.insert(0, str(REPO / "ComputeResource_V4/submitter/test"))
 from permission_test_support import TLSFixture
 
 
@@ -141,7 +141,7 @@ class Deployment_ConfigValidationTest(unittest.TestCase):
         nodes.mkdir(exist_ok=True)
         (nodes / "node-a.toml").write_text(config_text)
         shutil.copy2(REPO / "deployment/executor.py", self.bundle / "deploy.py")
-        for path in (REPO / "ci_runner_v3/executor/local").glob("*.py"):
+        for path in (REPO / "ComputeResource_V4/executor/local").glob("*.py"):
             shutil.copy2(path, self.bundle / path.name)
         env = {key: value for key, value in os.environ.items() if key != "CI_GPU_OCCUPANCY_MONITOR"}
         return subprocess.run([sys.executable, "-B", str(self.bundle / "deploy.py"), "--node", "node-a",

@@ -29,7 +29,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Submitter and test-map unit tests
-        working-directory: ci_runner_v3/submitter
+        working-directory: ComputeResource_V4/submitter
         run: python -m unittest discover -s test -p '*_test.py' -v
 
   executor:
@@ -48,10 +48,10 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Executor and job worker unit tests
-        working-directory: ci_runner_v3/executor/local
+        working-directory: ComputeResource_V4/executor/local
         run: python -m unittest discover -s test -p '*_test.py' -v
       - name: Native Slurm executor example unit tests
-        working-directory: ci_runner_v3/executor/slurm
+        working-directory: ComputeResource_V4/executor/slurm
         run: python -m unittest discover -s test -p '*_test.py' -v
 
   unit:

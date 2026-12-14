@@ -2,6 +2,23 @@
 
 此文件也随控制器安装到 `<core_root>/source/README.md`。实际安装由 `deployment/deploy.py core` 完成。
 
+## 普通算例的身份与报告交付
+
+权限服务须支持 `query_execution_permission`，已有用户需补齐 `identity`。在 `compute_submitter.toml` 的每用户配置中区分本地路径与接收端路径。例如
+
+```toml
+[users.example]
+result_roots = ["/shared/results/example"]
+ssh_target = "receiver.example.invalid"
+ssh_result_root = "/receiver/results/example"
+```
+
+- 私有池直接交付由 Core 服务账号写入。父目录须可访问、可写且已存在，用户须能到达该目录。目标文件系统须支持 POSIX ACL 和不覆盖已有目录的 `renameat2(RENAME_NOREPLACE)`。发布前用 `setfacl` 授予提交者读文件及遍历目录的权限。禁止以 `dataset`、`datasets`、`experiments` 路径段或 Core 自身目录为直接交付位置。
+- SSH 仅使用管理员设置的单一接收端。配置 `ssh_target` 和 `ssh_result_root` 时须成对填写。管理员在 Core 放置每位用户的 `<core_root>/ssh/delivery/<user_id>/id_ed25519` 并为服务账号配置可信主机指纹。密钥只供该服务账号读取。接收账号须可写预设根目录，接收端须有 Linux、`/proc`、支持上述重命名的文件系统和 `python3`。Core 经 SSH 传入接收程序和完整 tar，无需另启常驻进程。
+- 机构池按 `<ssh_result_root>/<workflow_id>/` 交付。缺少接收端、根目录或私钥配置时拒绝提交。连通性和远端权限在交付时核实。交付状态保存在 `<core_root>/persistent/deliveries/<workflow_id>.json`。Core 保留原件，状态文件不加入报告。
+
+## 安装
+
 使用导出的 `server/controller/` 时，在本目录从 `submitter.toml.example`、`SLURM/inventory.toml.example` 生成并填写 `submitter.toml` 和 `SLURM/inventory.toml`。启用算例时另从 `compute_submitter.toml.example` 准备 `compute_submitter.toml`。构建 Slurm 时将对应版本的源码归档放入 `SLURM/`，启用 GitHub Runner 时将官方 Runner 模板放在本目录的 `runner-template-2.338.2/`。随后执行
 
 ```bash

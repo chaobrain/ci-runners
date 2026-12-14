@@ -126,5 +126,8 @@ class Compute_Display:
             self._display_line(f"[报告归集] {node} · {state}")
         for error in event.get("errors", []):
             self._display_line(f"[错误] {error}")
+        delivery = event.get("delivery") or {}
+        if delivery.get("status") in {"failed", "unconfirmed"}:
+            self._display_line(f"[结果交付] {delivery.get('error', '未确认')}")
         if result_dir := event.get("result_dir"):
             self._display_line(f"[报告输出目录] {result_dir}")

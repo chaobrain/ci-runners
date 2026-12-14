@@ -22,3 +22,7 @@ permission_server_timeout = 5
 # GPU-enabled users require an individual account with Slurm GrpTRES limits.
 # account = "example"
 # result_roots = ["/path/to/authorized/results"]
+# One SSH receiver per user. Required for institutional submissions.
+# ssh_target = "receiver.example.invalid"
+# ssh_result_root = "/path/to/receiver/results"
+# The private key stays at <core_root>/ssh/delivery/<user>/id_ed25519.

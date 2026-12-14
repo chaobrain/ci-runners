@@ -1,6 +1,6 @@
 # External Slurm CI 集群方案
 
-本文件是 `ci_runner_v3` 的 External Slurm 架构。提交器、执行器、独立 Job worker、仓库 CI 转接及[非 root Slurm 部署](../SLURM/README.md)已采用新方案。实际集群通过本地配置部署，不沿用旧的 workspace、NFS 和 Slurmd 执行方式。所有现有测试内容、CI 类型、选测规则及覆盖面均保留；GitHub Hosted 保留，后续单独规划。V3 的历史测试映射由控制器统一持久化；仓库保留映射生成及影响分析规则。
+本文件是 `ComputeResource_V4` 的 External Slurm 架构。提交器、执行器、独立 Job worker、仓库 CI 转接及[非 root Slurm 部署](../SLURM/README.md)已采用新方案。实际集群通过本地配置部署，不沿用旧的 workspace、NFS 和 Slurmd 执行方式。所有现有测试内容、CI 类型、选测规则及覆盖面均保留；GitHub Hosted 保留，后续单独规划。V3 的历史测试映射由控制器统一持久化；仓库保留映射生成及影响分析规则。
 
 ## 1. 总体结构
 
@@ -27,9 +27,9 @@ Slurm 控制服务运行在提交器设备上，计算设备以 `State=EXTERNAL`
 
 ### 机构原生 Slurm 算力池
 
-上述 External Slurm 路径保持不变。可在独立的 `slurm.toml` 中配置机构算力池。Compute 的 `workflow_context.pool` 或 CI 的 `ci_workflow_context.pool` 选择一个池，缺省仍为 `local`。机构执行器位于 `ci_runner_v3/executor/slurm/`，按机构用户账号部署。它在机构共享文件系统准备工作目录，以普通 `sbatch` 提交任务，并查询终态、回传日志和打包结果。中心对机构任务独立入队和维护分区 CPU、内存及 GPU 总额度，已提交的排队、运行任务均占用额度。
+上述 External Slurm 路径保持不变。可在独立的 `slurm.toml` 中配置机构算力池。Compute 的 `workflow_context.pool` 或 CI 的 `ci_workflow_context.pool` 选择一个池，缺省仍为 `local`。机构执行器位于 `ComputeResource_V4/executor/slurm/`，按机构用户账号部署。它在机构共享文件系统准备工作目录，以普通 `sbatch` 提交任务，并查询终态、回传日志和打包结果。中心对机构任务独立入队和维护分区 CPU、内存及 GPU 总额度，已提交的排队、运行任务均占用额度。
 
-机构 Compute 在 Workflow 准入时检查一次正余额，CI 仅允许 CPU 且不查询余额。两个来源的机构任务均在 Slurm 终态后上报真实资源及耗时；控制器不估算或扣减费用。权限和管理协议见 [协议说明](../ci_runner_v3/protocol/README.md)，安装参数见 [部署说明](../deployment/README.md)。
+机构 Compute 在 Workflow 准入时检查一次正余额，CI 仅允许 CPU 且不查询余额。两个来源的机构任务均在 Slurm 终态后上报真实资源及耗时；控制器不估算或扣减费用。权限和管理协议见 [协议说明](../ComputeResource_V4/protocol/README.md)，安装参数见 [部署说明](../deployment/README.md)。
 
 ## 2. CI 提交与调度
 
@@ -174,7 +174,7 @@ TLS 是独立的跨设备通信安全机制，不属于用户 Token 权限认证
 
 控制机从 `compute_submitter.toml.example` 创建 `runner/submitter/compute_submitter.toml`。`controller.py` 自动读取与 `submitter.toml` 同目录的算例配置，也可用 `--compute-config <文件>` 指定。填写固定本机 IP `listen_host`、`listen_port`（默认 8766）、TLS 证书和私钥绝对路径 `tls_cert_file`、`tls_key_file`；私钥不分发给客户端。用户从交付目录的 `user/local_server/compute_submitter.toml.example` 创建个人配置，填写 `controller_host`、`controller_port`、`tls_ca_file`（相对配置目录或绝对路径），用 `COMPUTE_SUBMITTER_CONFIG` 指定该文件。客户端验证控制器证书和固定地址，不支持明文 TCP。迁移旧版本时必须手动移除算例侧旧 Socket 路径设置。CI 仍监听权限为 `0600` 的本机 Unix Socket。
 
-提交者按上节配置个人 `~/.netrc`，并将凭据文件放在上传范围之外。管理员将 Token 摘要存入**独立权限服务**的私有 JSON 权限表。本地联调使用同级 `permission_server` 目录的 `server.py`，按照该目录的说明准备测试权限表并启动服务。控制器默认向 `http://127.0.0.1:8765/compute/permission` 发送 `{"type":"query_compute_permission","token":"..."}`；可用 `permission_server_url`、`permission_server_timeout` 调整地址和超时（秒）。每次提交或控制请求都远程认证，服务不可用时拒绝，不使用本地凭据回退。
+提交者按上节配置个人 `~/.netrc`，并将凭据文件放在上传范围之外。管理员通过**独立权限服务**注册用户。已有用户须在权限表中补齐 `identity`。本地联调使用同级 `permission_server` 目录的 `server.py`。控制器默认向 `http://127.0.0.1:8765/compute/permission` 发起请求。提交使用 `query_execution_permission`，常规算力授权查询仍使用 `query_compute_permission`。可用 `permission_server_url`、`permission_server_timeout` 调整地址和超时（秒）。每次提交或控制请求都远程认证，服务不可用时拒绝请求。
 
 控制器按权限服务返回的用户身份校验提交。旧的 `default_waiting_limit` 和 `users.<提交者>.waiting_limit` 已停用。权限服务的 `task_limit` 限制同一提交者跨池的 Slurm PENDING 数。GPU 用户在 `users.<提交者>.account` 配置独立 Slurm Account。各池的 Slurm 使用 Account 上的 `GrpTRES` 限制实际分配的 GPU 总数和各 GPU 类型。机构池在 `compute_accounts` 中配置对应映射。`result_roots` 指定提交者可使用的结果父目录。部署保留现有配置文件。[排队与 GPU 配额设计](design.md)
 
@@ -199,7 +199,7 @@ JSON
 - **准入**　CLI 先发送任务、包大小和 SHA-256。控制器向权限服务认证个人 Token，校验资源授权及 Slurm 实际规格，跨 Workflow 原子检查用户未完成 Task 总量和独立等待上限。整批登记落盘后返回 `accepted`、`workflow_id`、按输入顺序发放的 `task_ids` 及 `report_dir`，任何一项不符则整批拒绝。Slurm 在获准候选节点内选择资源；设备暂时繁忙不拒绝合规请求。Task 获得资源后释放等待名额，确认任务终止并完成必要资源清理才释放总 Task 名额。CI 不经过普通算例权限和 Task 配额检查。
 - **上传与断连**　CLI 收到准入回执后上传包体；完整接收并核对长度和摘要后返回 `source_received` 和 `workflow_id`。包未收全或摘要错误时不发送成功回执。接收或解包失败时，整批 Task 记为失败，归还名额，Slurm Job 数为零。收到 `source_received` 后断开终端不影响执行。
 - **执行与结果**　节点检查指定解释器的可执行权限。命令首项为 `python` 或 `python3` 时使用所填路径，其他命令按参数执行，解释器所在目录排在 `PATH` 首位。Worker 在实际启动命令后报告 `RUNNING`，静默程序也会报告。标准输出与标准错误合并到 `<report_dir>/<节点>/<job_id>/console.log`。程序可向 `CI_JOB_RESULT_DIR` 写入产物。CLI 输出状态和最终结果，进程退出码 0 表示整批成功。
-- **结果目录**　默认使用 `<core_root>/result/<workflow_id>/`。自选 `workflow_context.result_dir` 时，父目录须已存在且位于授权范围内，最终目录由本次登记独占创建。`job_index.json` 按提交顺序记录各 Task 的状态、退出码及结果位置。登记和状态日志始终位于 `<core_root>/result/<workflow_id>/scheduler.jsonl`。
+- **结果目录**　统一在 `<core_root>/result/<workflow_id>/` 归集。`job_index.json` 按提交顺序记录各 Task 的状态、退出码及结果位置。在 `scheduler.jsonl` 写入并同步 `finished` 后，私有池按可选的 `result_dir` 和 `result_mode` 直接写入或 SSH 回传整个目录。机构池强制 SSH 到预设根目录下的 `<workflow_id>/`。目标不会被覆盖。详见[结果交付](workflow-result-delivery.md)和[执行身份](workflow-user-execution.md)。
 
 ### 算例的查询、取消与实时终端
 
@@ -413,7 +413,7 @@ pytest 子进程 ── 每 5 秒 ──> 执行器父进程
 
 `job_worker.py` 子进程通过自身 stdout 管道以逐行 JSON 向父进程汇报 pytest 运行事件和结果，实际测试命令的 stdout/stderr 写入 Job 日志文件，不混入控制消息。父进程每 5 秒将各任务进度汇总后经原有 SSH 连接发送给提交器；提交器转发给 CI Runner。
 
-GitHub 展示由 Runner 的 `ci_runner_v3/ci_client/ci_slurm_output.py` 统一渲染。准备和资源申请使用可折叠分组。框架区即时显示排队、资源分配、开始、失败与结束，仅在状态或测试计数有变化时刷新总进度，每分钟最多一次。展开总进度下的运行分片，可查看节点、已运行时间和 pytest 计数。提交器保留面向仓库的逐行 JSON 协议，包含节点、资源、任务状态、实际退出码和耗时。内部源码传输接口须与执行器版本匹配。
+GitHub 展示由 Runner 的 `ComputeResource_V4/ci_client/ci_slurm_output.py` 统一渲染。准备和资源申请使用可折叠分组。框架区即时显示排队、资源分配、开始、失败与结束，仅在状态或测试计数有变化时刷新总进度，每分钟最多一次。展开总进度下的运行分片，可查看节点、已运行时间和 pytest 计数。提交器保留面向仓库的逐行 JSON 协议，包含节点、资源、任务状态、实际退出码和耗时。内部源码传输接口须与执行器版本匹配。
 
 执行器每 5 秒传回每个 Task 新增的 console 字节，Worker 退出时先送出尾部，再发送 `done`。Actions 将收到的完整行按「分片名 #作业 ID」放入可折叠的程序输出区。报告回传后，从各分片已显示的位置补齐剩余内容，包括末尾没有换行的输出。失败用例立即显示，最终通过 Actions 错误注释定位。`GITHUB_STEP_SUMMARY` 汇总逐任务结果、测试计数、已有的排队和运行耗时以及报告状态，失败分片排在前面。
 
@@ -476,7 +476,7 @@ CI 客户端与算力客户端各有独立源码目录。控制机的两个服�
 
 ```text
 ci-runners/
-├── ci_runner_v3/
+├── ComputeResource_V4/
 │   ├── ci_client/
 │   │   ├── ci_client.py
 │   │   ├── ci_slurm_output.py

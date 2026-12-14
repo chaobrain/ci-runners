@@ -16,7 +16,7 @@ from pathlib import Path
 import tomllib
 
 if not Path(__file__).with_name("test_map_store.py").is_file():
-    runner_source = Path(__file__).resolve().parents[1] / "ci_runner_v3"
+    runner_source = Path(__file__).resolve().parents[1] / "ComputeResource_V4"
     sys.path[:0] = [str(runner_source / role) for role in ("ci_client", "protocol", "submitter")]
 from test_map_store import atomic_write
 from permission_client import read_local_compute_config
@@ -28,7 +28,7 @@ BUNDLE = Path(__file__).resolve().parent
 # Source role -> relative paths in the controller bundle and its runtime directory.
 CONTROLLER_PROGRAMS = {
     "protocol": ("submission_protocol.py", "node_inventory.py", "node_admin.py", "compute_queries.py",
-                 "archive_transfer.py", "slurm_gpu_quota.py"),
+                 "archive_transfer.py", "result_receiver.py", "slurm_gpu_quota.py"),
     "persistent_logs": ("allocation_ledger.py",),
     "executor/local": ("ci_pytest_progress.py", "service_logs.py"),
     "ci_client": ("test_map_store.py", "ci_slurm_output.py", "ci_client.py"),
@@ -37,7 +37,7 @@ CONTROLLER_PROGRAMS = {
         "permission_client.py", "scheduler.py", "slurm_config.py", "native_scheduler.py",
         *(f"{role}/{module}.py" for role in ("ci", "compute")
           for module in ("__init__", "report", "admission", "submitter", "server")),
-        "controller.py",
+        "compute/delivery.py", "controller.py",
     ),
 }
 

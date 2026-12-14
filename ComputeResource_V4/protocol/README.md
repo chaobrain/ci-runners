@@ -117,7 +117,10 @@ CI socket 仅支持 `submit`、同一提交连接中的 `cancel` 和 `status`，
 
 ### `submit_compute` — 提交普通计算任务
 
-权限：有效个人 Token、`compute_enabled=true`、允许所选计算池。私有池还需可用授权节点及个人 GPU 配额；机构池只在 Workflow 准入时检查余额，资源受分区平台额度限制。整个任务批次需满足用户任务数量及时长限制，暂时无额度的任务可先获准登记再等待。
+提交需要有效个人 Token、`compute_enabled=true` 和所选计算池的授权。任务须满足时长限制，整批投递前检查本人跨池排队数。
+
+- 私有池要求有可用的授权节点。单任务 GPU 需求超过个人总量或分型号上限时拒绝提交。若仅剩余额度不足，任务仍获取 Slurm Job ID 并计入排队数。CS Core 在额度足够时自动放行。
+- 机构池在 Workflow 准入时检查余额，资源受平台分区额度限制。普通 GPU 算例由机构 SlurmDBD 按用户专属 Slurm Account 执行限额。
 
 TCP 请求的 JSON 头：
 
@@ -157,7 +160,8 @@ TCP 请求的 JSON 头：
 | `workflow_context.package.sha256` | string | tar 文件的实际 SHA-256，64 位小写十六进制字符串。 |
 | `workflow_context.environment.python_path` | string | 计算节点上可执行的 Python 解释器绝对路径；命令首项为 `python` 或 `python3` 时替换为该路径。 |
 | `workflow_context.pool` | string（可选） | 所选算力池，缺省 local。 |
-| `workflow_context.result_dir` | string（可选） | 控制端授权结果根目录下尚不存在的绝对路径，父目录必须已存在；省略则使用默认 workflow 结果目录。 |
+| `workflow_context.result_dir` | string（可选） | 两池均由 Core 归集报告。省略时只保留在 Core。指定时须为获准根目录下尚不存在的绝对路径，父目录须已存在。 |
+| `workflow_context.result_mode` | string（可选） | 须与 `result_dir` 一起使用。默认 `direct` 由 Core 直接写入，`ssh` 由 Core 回传至预设接收端。 |
 | `task_list` | array | 非空任务列表；普通算例的 Task ID 由服务端按顺序生成 `task-0`、`task-1` 等。 |
 | `task_list[].command` | string[] | 非空的程序及参数数组。 |
 | `task_list[].resources` | object | 任务资源请求（见下表）。 |
@@ -194,7 +198,7 @@ TCP 请求的 JSON 头：
   "accepted": true,
   "workflow_id": "20261210-080000-compute-11111111111111111111111111111111",
   "task_ids": ["task-0"],
-  "report_dir": "/example/results/run-001"
+  "report_dir": "/example/core/result/20261210-080000-compute-11111111111111111111111111111111"
 }
 ```
 
@@ -318,7 +322,8 @@ CLI 的本地输入与上述 TCP 请求不同：CLI 从 stdin 读取 `{"workflow
   "type": "result",
   "workflow_id": "20261210-080000-compute-11111111111111111111111111111111",
   "success": true,
-  "report_dir": "/example/results/run-001",
+  "report_dir": "/example/core/result/20261210-080000-compute-11111111111111111111111111111111",
+  "delivery": {"mode": "direct", "status": "delivered", "path": "/example/results/run-001"},
   "job_count": 1,
   "errors": [],
   "issues": [],
@@ -342,7 +347,7 @@ CLI 的本地输入与上述 TCP 请求不同：CLI 从 stdin 读取 `{"workflow
       "deadline_epoch": 1796890210,
       "hard_deadline_epoch": 1796890330,
       "gpu_committed": {},
-      "result_dir": "/example/results/run-001/demo-node/101"
+      "result_dir": "/example/core/result/20261210-080000-compute-11111111111111111111111111111111/demo-node/101"
     }
   ],
   "report_states": {"demo-node": "COLLECTED"},
@@ -351,7 +356,8 @@ CLI 的本地输入与上述 TCP 请求不同：CLI 从 stdin 读取 `{"workflow
 }
 ```
 
-- `success` 为整个 workflow 的最终判定；任务失败、取消或报告处理错误等均可能使其为 false。
+- `success` 表示计算结果。任务失败、取消或报告处理错误等均可能使其为 false。
+- 普通算例的 `report_dir` 和 `job_results[].result_dir` 指向 Core 内部目录。`delivery.status` 单独表示[交付结果](../../docs/workflow-result-delivery.md)，仅 `delivered` 带目标路径 `delivery.path`。SDK 隐藏内部目录，仅在交付成功时返回顶层 `result_dir`。
 - `job_count` 为实际获得 Slurm Job ID 的数量，不一定等于任务总数。Compute 的 `job_results` 包含所有任务（包括未提交 Job 的任务），并写入控制端 `job_index.json`；采用通用报告协议的 CI 则会为其中的记录增加 `group`。
 - `errors` 为错误字符串数组；`issues` 是含 `kind`、`message` 以及视问题类型而异的 `task_id`、`state`、`executor` 等附加字段的对象数组。某个任务的 `error`、`exit_code`、`result_dir` 均可能为 null。
 - 未提交的 Compute 任务只有基础结果字段。例如源码校验失败时，服务端会返回 `success: false` 的最终结果，以下为其示例：
@@ -361,7 +367,8 @@ CLI 的本地输入与上述 TCP 请求不同：CLI 从 stdin 读取 `{"workflow
   "type": "result",
   "workflow_id": "20261210-080000-compute-11111111111111111111111111111111",
   "success": false,
-  "report_dir": "/example/results/run-001",
+  "report_dir": "/example/core/result/20261210-080000-compute-11111111111111111111111111111111",
+  "delivery": {"mode": "direct", "status": "delivered", "path": "/example/results/run-001"},
   "job_count": 0,
   "errors": ["source package SHA-256 mismatch"],
   "issues": [
@@ -515,9 +522,9 @@ Compute 的事件消费者过慢导致实时输出队列溢出时，可能以如
   "gpu_committed": {},
   "result_dir": null,
   "workflow_id": "20261210-080000-compute-00000000000000000000000000000001",
-  "queue_reason": "AssocGrpGRES",
+  "queue_reason": "JobHeldUser",
   "queued": true,
-  "wait_reason": "AssocGrpGRES",
+  "wait_reason": "JobHeldUser",
   "waiting": true,
   "submitter_waiting": 1,
   "queue_position": 2
@@ -538,8 +545,8 @@ Compute 的事件消费者过慢导致实时输出队列溢出时，可能以如
 | `exit_code`, `error`, `result_dir` | 退出码、错误描述、任务结果目录；未确定或不存在时为 `null`。 |
 | `allocation_started_at`, `allocation_ended_at`, `allocation_end_observed_at`, `worker_started_at` | Slurm 分配开始、结束、观察确认结束、执行器启动时间（ISO 8601 时间字符串或 `null`）；其中 `allocation_end_observed_at` 为实时任务字段，历史查询不包含该字段。 |
 | `deadline_epoch`, `hard_deadline_epoch` | 任务期限与硬期限（Unix 秒时间戳）；未知为 `null`。 |
-| `queued`, `queue_reason` | 是否观测到该任务在 Slurm `PENDING`，以及 Slurm 报告的原因代码，例如 `AssocGrpGRES` 或 `Resources`。未知为 `null`。 |
-| `gpu_committed` | 已观测到任务占用的 GPU 数量，按型号索引。排队任务为 `{}`。旧历史记录可能包含按原规则统计的投递承诺。 |
+| `queued`, `queue_reason` | 是否观测到该任务在 Slurm `PENDING`，以及 Slurm 报告的原因代码，例如 `JobHeldUser` 或 `Resources`。未知为 `null`。 |
+| `gpu_committed` | 私有池任务按型号预占的 GPU 额度。等待额度或额度已释放时为 `{}`。已放行但仍在排队等待资源的任务也有预占。 |
 | `waiting`, `wait_reason`, `submitter_waiting` | 兼容字段，分别对应 `queued`、`queue_reason` 和本人跨池的 `user_pending_count`。 |
 | `queue_position` | Slurm Pending 队列中的位置（从 1 开始，按优先级降序和 Job ID 排序）。队列信息不足时为 `null`。位置仅反映队列快照。 |
 
@@ -593,9 +600,9 @@ Compute 的事件消费者过慢导致实时输出队列溢出时，可能以如
           "gpu_committed": {},
           "result_dir": null,
           "workflow_id": "20261210-080000-compute-00000000000000000000000000000001",
-          "queue_reason": "AssocGrpGRES",
+          "queue_reason": "JobHeldUser",
           "queued": true,
-          "wait_reason": "AssocGrpGRES",
+          "wait_reason": "JobHeldUser",
           "waiting": true,
           "submitter_waiting": 1,
           "queue_position": 2
@@ -640,7 +647,7 @@ Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队�
   "task_limit": 8,
   "task_remaining": 7,
   "task_list": [
-    {"task_id": "task-0", "job_id": 101, "state": "QUEUED", "queued": true, "queue_reason": "AssocGrpGRES", "queue_position": 2}
+    {"task_id": "task-0", "job_id": 101, "state": "QUEUED", "queued": true, "queue_reason": "JobHeldUser", "queue_position": 2}
   ]
 }
 ```
@@ -735,7 +742,9 @@ Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队�
 - `compute_enabled`、`allowed_pools`、`allowed_gpu_models`、`allowed_nodes`、`gpu_limit`、`gpu_model_limits`、`task_limit`、`max_task_minutes` 是本次认证返回的有效权限。
 - `task_remaining = max(0, task_limit - user_pending_count)`。`running_workflows` 每项为 `{"workflow_id":"…","task_count":1,"task_ids":["task-0"]}`，仅含已开始执行或收到进度、尚未结束且状态非未知的任务。
 - `cpu_used`、`memory_used_mib`、`gpu_used`、`gpu_model_used` 统计实际分配且尚不能确认释放的资源；`gpu_remaining`、`gpu_model_remaining` 按本次认证限额和实际用量计算；无法确认的统计以 `null` 表示，不以请求量或 0 代替。
-- `gpu_committed`、`gpu_model_committed` 使用 Slurm 已分配数量。`gpu_dispatch_remaining` 和 `gpu_model_dispatch_remaining` 表示可分配余量。私有池的 `effective_gpu_limit`、`effective_gpu_model_limits`、`gpu_policy_observed_at` 记录最近一次提交时观测的限额。排队任务未分配 GPU 时占用量为零，分配无法确认时为 `null`。
+- 私有池的 `gpu_committed`、`gpu_model_committed` 表示 CS Core 为本人预占的 GPU 总量和各型号数量。独占任务有多个候选节点时，预占总量和各型号数量分别取最大值，实际分配后按选中节点调整。
+- `effective_gpu_limit`、`effective_gpu_model_limits` 和 `gpu_policy_observed_at` 记录私有池最近一次认证提交的额度和时间。`gpu_dispatch_remaining` 和 `gpu_model_dispatch_remaining` 是扣除预占后的可用额度。尚无提交记录时，这些字段为 `null`。
+- 机构池的 `gpu_committed`、`gpu_model_committed` 使用实际分配量，`gpu_dispatch_remaining` 和 `gpu_model_dispatch_remaining` 使用本次认证额度扣除实际用量后的余量。
 - `nodes` 中 CPU 和内存分别以 CPU 数量、MiB 统计，`unallocated` 是总量减已分配量（不小于 0）。
   `gpu` 包括型号数量、已分配/Drain/未分配且未 Drain 的索引、自动 Drain 索引、各卡状态以及执行器观测新鲜度。
   每卡 `state` 为 `busy`、`failed`、`drained`、`free` 或 `unknown`；`free_indices` 不保证执行器已确认空闲。
@@ -770,7 +779,8 @@ Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队�
       "workflow_id": "20261210-055950-compute-00000000000000000000000000000002",
       "success": true,
       "finished_at": "2026-12-10T07:00:05+00:00",
-      "report_dir": "/example/results",
+      "report_dir": "/example/core/result/20261210-055950-compute-00000000000000000000000000000002",
+      "delivery": {"status": "skipped"},
       "task_list": [
         {
           "task_id": "task-0",
@@ -790,7 +800,7 @@ Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队�
           "deadline_epoch": null,
           "hard_deadline_epoch": null,
           "gpu_committed": {},
-          "result_dir": "/example/results/demo-node/100",
+          "result_dir": "/example/core/result/20261210-055950-compute-00000000000000000000000000000002/demo-node/100",
           "wait_reason": null
         }
       ]

@@ -36,7 +36,6 @@ except ModuleNotFoundError:
 from submission_protocol import ControllerPaths, JSON_LINE_LIMIT, encode_message, path_component, read_message, send_message
 from compute.delivery import Delivery_Finish, Delivery_State, Delivery_StatePath
 from slurm_config import Pool_Config, Pool_Load
-from slurm_gpu_quota import Quota_AssociationArgs, Quota_ConfigArgs, Quota_VerifyAssociation, Quota_VerifyConfig
 
 ACTIVE_SLURM_STATES = {"PENDING", "CONFIGURING", "RUNNING"}
 GENERAL_FEATURE = "ci_general"
@@ -365,6 +364,8 @@ def slurm_resource_args(config: ControllerConfig, resources: dict) -> list[str]:
         "--nodes=1", "--ntasks=1", f"--cpus-per-task={cpus}", f"--mem={memory}",
         f"--time={allocation_walltime_minutes(resources)}", f"--partition={partition}",
     ]
+    if resources.get("_gpu_hold"):
+        args.append("--hold")
     if exclusive:
         args.append("--exclusive")
     node = resources.get("node")
@@ -508,14 +509,6 @@ class Slurm:
         if not re.fullmatch(r"[1-9]\d*", job_id):
             raise SubmissionUnknown(f"sbatch returned no valid job ID: {output.strip()}")
         return int(job_id)
-
-    async def verify_gpu_quota(self, account: str, quota: dict) -> None:
-        try:
-            cluster = Quota_VerifyConfig(await self.run(*Quota_ConfigArgs()), models=quota["models"])
-            result = await self.run(*Quota_AssociationArgs(account, cluster))
-            Quota_VerifyAssociation(result, account, quota["total"], quota["models"])
-        except (OSError, RuntimeError, TimeoutError, ValueError) as error:
-            raise ValueError("Slurm GPU quota is unavailable or does not match this user's permission") from error
 
     async def find_external_job(self, workflow_id: str, task_id: str) -> int | None:
         output = await self.run("squeue", "--noheader", "--states=all", "--format=%i|%k")
@@ -894,7 +887,7 @@ class SlurmJob:
             "worker_started_at": self.worker_started_at,
             "deadline_epoch": allocation.get("deadline_epoch"),
             "hard_deadline_epoch": allocation.get("hard_deadline_epoch"),
-            "gpu_committed": {} if self.allocation_released else dict(self.gpu_committed),
+            "gpu_committed": dict(self.gpu_committed),
         }
 
 
@@ -1026,6 +1019,14 @@ class Scheduler:
         self.legacy_unverified_tasks = {}
         for record in self.iter_compute_records():
             workflow_id = record["workflow_id"]
+            # A crash can separate the durable task_released event and the
+            # ledger write. Only an explicit cleanup acknowledgement suffices.
+            released = set(record["confirmed_releases"])
+            for row in record["task_list"]:
+                task_id = row["task_id"]
+                if task_id in released and task_key(workflow_id, task_id) in self.allocation_ledger.reservations:
+                    self.allocation_ledger.release(workflow_id, task_id)
+                    row["gpu_committed"] = {}
             if not record["finished"]:
                 self.recovered_workflows[workflow_id] = record
             else:
@@ -1041,14 +1042,46 @@ class Scheduler:
         """Publish the newest authenticated numeric policy; no credential is persisted."""
         self.allocation_ledger.update_policy(path_component(user), gpu_limit, gpu_model_limits)
 
+    def _gpu_reserve(self, workflow: Workflow, task: dict) -> bool:
+        """Check and persist together, without yielding to another submission or poll."""
+        ledger = self.allocation_ledger
+        key = task_key(workflow.workflow_id, task["task_id"])
+        resources = task["resources"]
+        # Exclusive jobs take all GPUs on ONE candidate. The largest total
+        # and each model's maximum may come from different nodes.
+        total, models = 0, Counter()
+        for candidate in resources.get("_allowed_gpu_models_by_node", {}).values():
+            counts = Counter()
+            for model, count in candidate.items():
+                counts[model.casefold()] += count
+            total = max(total, sum(counts.values()))
+            models |= counts
+        if total < resources.get("gpus", 0):
+            raise ValueError("missing authorized GPU model counts")
+        if not total:
+            return True
+        user = workflow.submitter
+        policy = ledger.policies.get(user)
+        if policy is None:
+            raise ValueError("missing GPU quota policy")
+        used, by_model = ledger.gpu_usage(user)
+        if key in ledger.reservations:
+            # A fresh JobHeldUser observation confirms that an earlier
+            # release did not take effect. Recheck even a reduced policy.
+            reserved, previous = ledger.gpu_commitment(key)
+            used -= reserved
+            by_model.subtract(previous)
+        if used + total > policy["gpu_limit"] or any(
+                by_model[model] + count > policy["gpu_model_limits"].get(model, 0)
+                for model, count in models.items()):
+            ledger.release(*key)
+            return False
+        ledger.reserve(*key, user, dict(models), total=total)
+        return True
+
     def gpu_quota_status(self, user: str) -> dict:
         policy = self.allocation_ledger.policies.get(user)
-        allocated = Counter()
-        for fact in self.allocation_ledger.allocations.values():
-            if (fact["user"] == user and fact["source"] == "compute"
-                    and fact.get("pool", "local") == "local" and not fact.get("release_confirmed")):
-                allocated.update(model.casefold() for model in (fact.get("gpu_models") or {}).values())
-        total = sum(allocated.values())
+        total, allocated = self.allocation_ledger.gpu_usage(user)
         return {
             "gpu_committed": total,
             "gpu_model_committed": dict(allocated),
@@ -1268,6 +1301,7 @@ class Scheduler:
             return None
         except (ValueError, UnicodeError) as exc:
             raise RuntimeError(f"cannot read compute registration: {workflow_id}") from exc
+        confirmed_releases = list(released)
         if final is not None:
             # Final records pre-dating quota release markers remain valid
             # history. The index adds details; the journal is the fallback.
@@ -1318,8 +1352,7 @@ class Scheduler:
                     row["allocation"] = {"cpus": len(allocation_fact["cpu_ids"]),
                                          "gpus": len(allocation_fact.get("gpu_ids") or []),
                                          "memory_mib": allocation_fact.get("memory_mib")}
-            row["gpu_committed"] = ({} if allocation_fact.get("release_confirmed") else
-                                    dict(Counter((allocation_fact.get("gpu_models") or {}).values())))
+            row["gpu_committed"] = self.allocation_ledger.gpu_commitment(task_key(workflow_id, task_id))[1]
             node = row.get("executor_name")
             job_id = row.get("job_id")
             if isinstance(node, str) and node and type(job_id) is int:
@@ -1348,6 +1381,7 @@ class Scheduler:
             "delivery": Delivery_State(self.config.core_root, registration),
             "success": final["success"] if final else None, "finished": final is not None,
             "task_list": list(rows.values()),
+            "confirmed_releases": confirmed_releases,
             "unreleased_task_ids": [task_id for task_id in task_ids if task_id not in released],
             "legacy_unverified_task_ids": legacy_unreleased,
         }
@@ -1375,7 +1409,7 @@ class Scheduler:
                 tasks = [dict(task, resources={**task["resources"], "_compute_deadline": True})
                          for task in tasks]
         prefix = path_component(context.id_prefix)
-        if delivery and delivery["path"] and any(
+        if delivery and any(
             other.workflow_phase != "FINISHED" and other.delivery and
             other.delivery["mode"] == delivery["mode"] and other.delivery["path"] == delivery["path"] and
             (delivery["mode"] == "direct" or other.submitter == submitter)
@@ -1417,10 +1451,8 @@ class Scheduler:
                         task["task_id"]: {key: task["resources"][key] for key in ("cpus", "memory", "gpus", "minutes", "exclusive")
                                           if key in task["resources"]}
                         for task in tasks}
-            if delivery and delivery["path"] is None:
-                workflow.delivery = {**delivery, "path": str(Path(delivery["root"]) / workflow_id)}
             if source == "compute":
-                registration["delivery"] = workflow.delivery
+                registration["delivery"] = delivery
             self.append_event(workflow, "registered", **registration)
             self.sync_directory(registration_dir)
             self.sync_directory(result_root)
@@ -1454,13 +1486,15 @@ class Scheduler:
         if record is None or record.quota_released or workflow.journal_failed:
             return
         try:
-            self.allocation_ledger.release(workflow.workflow_id, task_id)
             self.append_event(workflow, "task_released", task_id=task_id)
+            self.allocation_ledger.release(workflow.workflow_id, task_id)
         except OSError as exc:
             workflow.journal_failed = True
             workflow.add_error("infrastructure", f"cannot record task cleanup: {exc}")
             return  # Keep the Task quota reserved if durable confirmation failed.
         record.quota_released = True
+        if workflow.context.pool == "local" and record.job_id in self.slurm_jobs_by_id:
+            self.slurm_jobs_by_id[record.job_id].gpu_committed.clear()
 
     def release_job_quota(self, workflow: Workflow, job: SlurmJob) -> None:
         if (job.finished and job.allocation_released and job.conclusion in TERMINAL_TASK_STATES
@@ -1551,6 +1585,8 @@ class Scheduler:
                 status["result_dir"] = None
         if workflow.context.pool != "local":
             status["pool"] = workflow.context.pool
+        else:
+            status["gpu_committed"] = self.allocation_ledger.gpu_commitment(task_key(workflow.workflow_id, task_id))[1]
         status.setdefault("gpu_committed", {})
         return {**status, "workflow_id": workflow.workflow_id}
 
@@ -1929,12 +1965,6 @@ class Scheduler:
                 continue
             resources = task["resources"]
             try:
-                if record is not None and (resources.get("gpus")
-                                           or any(resources.get("_allowed_gpu_models_by_node", {}).values())):
-                    if "_gpu_quota" not in resources or "account" not in resources:
-                        raise ValueError("Slurm GPU quota is unavailable for this task")
-                if quota := resources.get("_gpu_quota"):
-                    await self.slurm.verify_gpu_quota(resources["account"], quota)
                 # CI retains its existing pause during a node inventory change.
                 while workflow.source == "ci" and self.node_admin.reconfiguring and not workflow.cancelled:
                     await asyncio.sleep(self.config.poll_interval)
@@ -1944,6 +1974,8 @@ class Scheduler:
                             self.finish_unsubmitted_task(workflow, task_id, "CANCELLED", tolerate_journal_failure=True)
                         continue
                     if record is not None:
+                        if not self._gpu_reserve(workflow, task):
+                            resources["_gpu_hold"] = True
                         record.state = "SUBMITTING"
                     self.allocation_ledger.note_allocation(
                         workflow.workflow_id, task_id, job_id=None, source=workflow.source,
@@ -1972,6 +2004,8 @@ class Scheduler:
         if record is not None:
             record.job_id, record.state = job_id, "SUBMITTED"
             job.cancel_requested = record.cancel_requested
+            job.gpu_committed = self.allocation_ledger.gpu_commitment(
+                task_key(workflow.workflow_id, task["task_id"]))[1]
         self.slurm_jobs_by_id[job_id] = job
         workflow.slurm_job_ids.append(job_id)
         try:
@@ -2295,6 +2329,26 @@ class Scheduler:
             self.cancel_compute_deadline(job)
         return True
 
+    async def _gpu_unhold(self, workflow: Workflow, job: SlurmJob, reason: str | None) -> None:
+        resources = job.task["resources"]
+        if reason != "JobHeldUser":
+            # Never release an administrator's hold or a different job.
+            # A lost reply can leave our job already eligible.
+            if reason and job.gpu_committed:
+                resources.pop("_gpu_hold", None)
+            return
+        try:
+            admitted = self._gpu_reserve(workflow, job.task)
+            key = task_key(workflow.workflow_id, job.task["task_id"])
+            job.gpu_committed = self.allocation_ledger.gpu_commitment(key)[1]
+            if admitted:
+                await self.slurm.run("scontrol", "release", str(job.slurm_job_id))
+                resources.pop("_gpu_hold", None)
+        except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+            # The job might already be runnable. Retain the reservation
+            # until a fresh Slurm observation confirms its state.
+            self.log_service("warning", f"Cannot lift GPU hold for Job {job.slurm_job_id}: {exc}")
+
     async def poll_slurm_allocations(self) -> None:
         await self.reconcile_submissions()
         await self.verify_legacy_allocations()
@@ -2369,7 +2423,15 @@ class Scheduler:
                             job.state_unknown = True
                             await self.record_task_state(workflow, job, "UNKNOWN")
             return
-        for job_id in pending:
+        held_reasons = {}
+        if any(states.get(j) == "PENDING" and self.slurm_jobs_by_id[j].task["resources"].get("_gpu_hold")
+               for j in pending):
+            try:
+                held_reasons = {(row["job_id"], row["workflow_id"], row["task_id"]): row["reason"]
+                                for row in await self._compute_local_pending()}
+            except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+                self.log_service("warning", f"Cannot check Slurm GPU holds: {exc}")
+        for job_id in sorted(pending):
             job = self.slurm_jobs_by_id[job_id]
             # A done message can arrive while squeue is running. Its scancel
             # is expected to remove the allocation, not cancel the workflow.
@@ -2380,7 +2442,7 @@ class Scheduler:
             if workflow.source == "compute" and state in ACTIVE_SLURM_STATES and job.state_unknown:
                 job.state_unknown = False
                 await self.record_task_state(workflow, job, job.snapshot()["state"])
-            if job.release_pending:
+            if job.finished and job.release_pending:
                 if state is None or state in TERMINAL_SLURM_STATES:
                     await self.confirm_allocation_released(workflow, job)
                 else:
@@ -2439,9 +2501,18 @@ class Scheduler:
                 await self.record_task_state(workflow, job, job.conclusion)
                 await workflow.adapter.infrastructure_failure(workflow, f"Slurm Job {job_id} ended: {state or 'not in queue'}")
                 continue
-            if state != "RUNNING" or job.dispatched_to_executor or workflow.cancelled or workflow.journal_failed:
+            if job.dispatched_to_executor or workflow.cancelled or workflow.journal_failed:
+                continue
+            resources = job.task["resources"]
+            if state == "PENDING" and resources.get("_gpu_hold"):
+                reason = held_reasons.get((job_id, workflow.workflow_id, job.task["task_id"]))
+                await self._gpu_unhold(workflow, job, reason)
+                continue
+            if state != "RUNNING":
                 continue
             try:
+                if resources.get("_gpu_hold") and not job.gpu_committed:
+                    raise ValueError("held job started without a Core GPU reservation")
                 if job.slurm_allocation is None:
                     job.slurm_allocation = await self.slurm.read_slurm_job_allocation(
                         job_id, job.task["resources"],

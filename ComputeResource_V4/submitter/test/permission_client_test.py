@@ -72,6 +72,19 @@ class PermissionClientTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "invalid_token"):
             await self.client.query_compute("test-token")
 
+    async def test_execution_identity_requires_only_login_uid_and_primary_gid(self):
+        identity = {"linux_user": "fixture-user", "uid": 12001, "gid": 13001}
+        self.reply = response(identity=identity)
+        permission = await self.client.query_compute("test-token", execution=True)
+        self.assertEqual(permission.identity, identity)
+        for invalid in (None, {"linux_user": "fixture-user", "uid": 12001},
+                        {**identity, "groups": []}, {**identity, "linux_user": "../invalid"},
+                        {**identity, "uid": True}, {**identity, "gid": 0}):
+            with self.subTest(identity=invalid):
+                self.reply = response(identity=invalid)
+                with self.assertRaisesRegex(ValueError, "invalid execution identity"):
+                    await self.client.query_compute("test-token", execution=True)
+
     async def test_invalid_returns_fail_closed(self):
         malformed = [
             {"authenticated": True, "user": "fixture-user"},

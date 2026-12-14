@@ -97,9 +97,7 @@ class ComputeAdmission:
         if pool != "local" and (permission.balance is None or permission.balance <= 0):
             raise ValueError("institutional pool balance must be positive")
         user = self.users.get(permission.user, ComputeUser(permission.user, (), None))
-        delivery = Delivery_Plan(context, user, self.scheduler.config.core_root)
-        limits = {model.casefold(): count for model, count in permission.gpu_model_limits.items()}
-        allowed_models = {model.casefold() for model in permission.allowed_gpu_models}
+        delivery = Delivery_Plan(context, user, self.scheduler.config.core_root, permission.identity)
         if pool == "local":
             tasks = validate_compute_tasks(request["task_list"], self.scheduler, user)
             validate_task_minutes(tasks, permission)
@@ -109,23 +107,21 @@ class ComputeAdmission:
                 # Ordinary users must not receive private operator diagnostics.
                 raise ValueError("Slurm resource status unavailable") from None
             tasks = constrain_tasks(tasks, self.scheduler.config, permission, snapshot)
-            pool_models = {model.casefold() for node in snapshot["nodes"] for model in node["gpu"]["models"]}
-            limits = {model: count for model, count in limits.items() if model in pool_models}
         else:
             if pool not in self.scheduler.config.native_pools:
                 raise ValueError("institutional pool unavailable")
             tasks = request["task_list"]
             validate_submit_tasks(tasks)
             validate_task_minutes(tasks, permission)
+            # Only institutional pools enforce GPU concurrency through Slurm accounting.
+            limits = {model.casefold(): count for model, count in permission.gpu_model_limits.items()}
+            allowed_models = {model.casefold() for model in permission.allowed_gpu_models}
             gpu_models = {model: min(count, permission.gpu_limit) for model, count in limits.items()
                           if model in allowed_models}
             tasks = Pool_ConstrainTasks(self.scheduler.config.native_pools[pool], tasks, "compute", gpu_models=gpu_models)
-        for task in tasks:
-            resources = task["resources"]
-            if resources["gpus"] or any(resources.get("_allowed_gpu_models_by_node", {}).values()):
-                if pool == "local" and user.account is None:
-                    raise ValueError("GPU quota requires a configured Slurm Account for this user")
-                resources["_gpu_quota"] = {"total": permission.gpu_limit, "models": limits}
+            for task in tasks:
+                if task["resources"]["gpus"]:
+                    task["resources"]["_gpu_quota"] = {"total": permission.gpu_limit, "models": limits}
         prefix = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-compute")
         workflow_context = WorkflowContext(prefix, "", python_path=context["environment"]["python_path"], pool=pool)
         return ComputePlan(workflow_context, tasks, user, permission.task_limit, delivery, permission.identity, context["package"])

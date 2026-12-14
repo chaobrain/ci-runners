@@ -31,18 +31,29 @@ python3 deploy.py --prefix /path/to/slurm run
 
 ## 普通算例的 GPU 并发额度
 
-在私有 Slurm 的运行前缀下创建 `etc/accounting.toml`。统一安装时，运行前缀是控制器根目录下的 `slurm/`。该文件由部署者维护。
+**私有池由 CS Core 管理个人 GPU 额度，无需 SlurmDBD 或个人 Slurm Account。** 权限服务提供 `gpu_limit` 和 `gpu_model_limits`，Core 按同一用户最近一次认证提交的额度，在私有池各节点和工作流之间合并计算。CI 不占用个人额度。
+
+- 单个任务申请超过总量或对应型号上限时，Core 拒绝提交。独占任务按整机核算。若有多个候选节点，Core 分别按总卡数的最大值和各型号卡数的最大值预占，Slurm 选定节点后按实际分配调整。
+- 任务本身合规但用户剩余额度不足时，Core 用 `sbatch --external --hold` 提交。任务保留 Job ID，计入 `task_limit` 的排队数，等待额度期间不预占 GPU 额度。`queue_reason` 保留 Slurm 报告的原因，例如 `JobHeldUser`。
+- 额度足够时，Core 预占相应额度，自动用 `scontrol release` 放行被挂起的任务。已放行的任务等待物理资源时仍占额度。Core 确认任务退出和资源释放后归还额度。不要手工放行等待额度的作业。
+- Core 重启时会从账本恢复额度。若任务日志已有明确的清理完成记录，Core 会补记额度释放。状态仍为 `UNKNOWN` 的旧任务保留已有预占，需人工核实。Core 不会重新投递或自动接管重启前的挂起作业。
+
+**部署与迁移**　升级前让私有池旧 GPU 作业结束，保留 `persistent/allocation_ledger.jsonl`。升级后用同一用户提交两个合计超过额度的任务，确认后者取得 Job ID，在前者释放额度后自动获得调度资格。
+
+私有池管理员可按需在 `compute_submitter.toml` 的 `[users.<用户名>]` 指定 `account`，Core 将其作为 `--account` 传给 Slurm。已配置的 Slurm 限制仍会生效。
+
+### 可选的私有 Slurm 记账
+
+如需连接已有 SlurmDBD，在私有 Slurm 运行前缀下配置 `etc/accounting.toml`。统一安装时，前缀是控制器根目录下的 `slurm/`。
 
 ```toml
 host = "accounting.example.invalid"
 port = 6819
 ```
 
-启动脚本用这份配置接入已有的 SlurmDBD，启用 `AccountingStorageEnforce=limits`，并从 inventory 生成 GPU 总量和各 GRES 型号的 `AccountingStorageTRES`。SlurmDBD 需使用兼容的 Slurm 版本、支持 MariaDB 的构建，以及和私有控制器匹配的 `auth/slurm` 密钥。现有普通用户构建脚本提供连接 SlurmDBD 的客户端组件，数据库服务由部署者另外提供。未配置 Accounting 时，CI 仍可启动，普通 GPU 算例的额度检查会报告缺少 Accounting。
+配置记账后，启动脚本启用 `AccountingStorageEnforce=limits`，并从 inventory 生成 GPU 总量和各 GRES 型号的 `AccountingStorageTRES`。SlurmDBD 版本和 `auth/slurm` 密钥须与私有控制器兼容。注册 inventory 中的 `cluster_name`，保留提交账号的有效关联和 CI 默认账户。
 
-在 SlurmDBD 注册 inventory 中的 `cluster_name`，并给 CI 提交账号保留其默认 Slurm Account。为每位普通算例用户创建独立 Slurm Account，将运行提交器的 Unix 账号加入这些 Account，并在 `compute_submitter.toml` 的 `[users.<用户名>]` 下填写对应 `account`。在各 Account 的关联上设置 `GrpTRES`，例如 `gres/gpu=2,gres/gpu:example-gpu=2`。总量和分型号限额需与权限服务一致，型号使用实际 GRES 名称。提交器账号需要能够用 `sacctmgr show association` 读取该 Account 的关联。权限服务额度调整时，同步更新 Slurm 的 Accounting 限额。
-
-升级前先暂停普通算例投递，处理仍使用旧 Account 的排队和运行作业，再启用新的 Account 归属，以便所有在运行的普通 GPU 作业都纳入正确的用户额度。升级后，从同一 Slurm 实例检查 `scontrol show config` 的记账与限额配置、Account 的 `GrpTRES`，以及 `squeue` 中 GPU 超出并发额度的作业是否仍持有 Job ID 并等待分配。
+[机构池](../ComputeResource_V4/executor/slurm/README.md)仍要求机构 SlurmDBD 和用户专属 Account。机构执行器按权限服务的总量和型号额度校验 `GrpTRES`。
 
 ## 专用独占分区
 

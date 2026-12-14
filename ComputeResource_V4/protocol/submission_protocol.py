@@ -118,10 +118,7 @@ def validate_submit_context(context):
         path_component(context["pool"])
     if "result_mode" in context and context["result_mode"] not in ("direct", "ssh"):
         raise ValueError("result_mode must be direct or ssh")
-    if context.get("pool", "local") != "local":
-        if "result_dir" in context or context.get("result_mode", "ssh") != "ssh":
-            raise ValueError("institutional results require SSH and do not accept result_dir")
-    elif "result_mode" in context and "result_dir" not in context:
+    if "result_mode" in context and "result_dir" not in context:
         raise ValueError("result_mode requires result_dir")
     if "result_dir" in context and (not isinstance(context["result_dir"], str)
                                     or not context["result_dir"].startswith("/") or "\0" in context["result_dir"]):

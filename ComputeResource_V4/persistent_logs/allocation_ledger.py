@@ -29,6 +29,7 @@ class AllocationLedger:
         self.reservations: dict[tuple[str, str], dict] = {}
         self.released_reservations: set[tuple[str, str]] = set()
         self.allocations: dict[tuple[str, str], dict] = {}
+        self._gpu_keys: set[tuple[str, str]] = set()
         if path.exists():
             with path.open(encoding="utf-8") as stream:
                 for line in stream:
@@ -52,6 +53,15 @@ class AllocationLedger:
             self.allocations[key] = {**self.allocations.get(key, {}), **event["record"]}
         else:
             raise ValueError("unknown allocation ledger event")
+        # Also account for allocations from versions without Core reservations.
+        # A reservation outlives Slurm when the worker has not confirmed exit.
+        fact = self.allocations.get(key, {})
+        if key in self.reservations or (
+                fact.get("source") == "compute" and fact.get("pool", "local") == "local"
+                and fact.get("gpu_models") and not fact.get("release_confirmed")):
+            self._gpu_keys.add(key)
+        else:
+            self._gpu_keys.discard(key)
 
     def _append(self, event: dict) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -83,25 +93,41 @@ class AllocationLedger:
         policy = {"gpu_limit": gpu_limit, "gpu_model_limits": normalized, "observed_at": utc_now()}
         self._append({"kind": "gpu_policy", "user": user, "policy": policy})
 
-    def committed(self, user: str) -> Counter:
-        total = Counter()
-        for record in self.reservations.values():
-            if record["user"] == user:
-                total.update(record["models"])
-        return total
+    def gpu_commitment(self, key: tuple[str, str]) -> tuple[int, dict]:
+        if key not in self._gpu_keys:
+            return 0, {}
+        fact = self.allocations.get(key, {})
+        if fact.get("gpu_ids") == [] or fact.get("gpu_models"):
+            models = Counter(model.casefold() for model in (fact.get("gpu_models") or {}).values())
+            return sum(models.values()), dict(models)
+        reserved = self.reservations[key]
+        return reserved.get("total", sum(reserved["models"].values())), dict(reserved["models"])
 
-    def reserve(self, workflow_id: str, task_id: str, user: str, models: dict[str, int]) -> None:
+    def gpu_usage(self, user: str) -> tuple[int, Counter]:
+        total, models = 0, Counter()
+        for key in self._gpu_keys:
+            if (self.reservations.get(key) or self.allocations[key])["user"] == user:
+                count, typed = self.gpu_commitment(key)
+                total += count
+                models.update(typed)
+        return total, models
+
+    def reserve(self, workflow_id: str, task_id: str, user: str, models: dict[str, int],
+                *, total: int | None = None) -> None:
         key = task_key(workflow_id, task_id)
         models = {str(model).casefold(): count for model, count in models.items() if count}
+        if total is None:
+            total = sum(models.values())
         previous = self.reservations.get(key)
         if not models:
             return
         if previous:
-            if previous["models"] != models or previous["user"] != user:
+            if (previous["models"] != models or previous["user"] != user
+                    or previous.get("total", sum(previous["models"].values())) != total):
                 raise ValueError("GPU commitment changed after reservation")
             return
         self._append({"kind": "gpu_reserved", "workflow_id": workflow_id, "task_id": task_id,
-                      "reservation": {"user": user, "models": models, "reserved_at": utc_now()}})
+                      "reservation": {"user": user, "total": total, "models": models, "reserved_at": utc_now()}})
 
     def release(self, workflow_id: str, task_id: str) -> None:
         if task_key(workflow_id, task_id) in self.reservations:

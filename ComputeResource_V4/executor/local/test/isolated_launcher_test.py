@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from contextlib import redirect_stdout
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -18,8 +19,9 @@ import gpu_occupancy
 
 _FIRST = "GPU-aaaaaaaa-1111-2222-3333-000000000001"
 _SECOND = "GPU-bbbbbbbb-1111-2222-3333-000000000002"
-_PERSON = dict(linux_user="fixture", uid=22101, gid=22101, groups=[])
+_PERSON = dict(linux_user="fixture", uid=22101, gid=22101)
 _CI = dict(linux_user="fixture-ci", uid=22102, gid=22102, groups=[])
+_TASKS = {**_CI, "scope": "tasks"}
 
 
 def _fixture_request(*, ci=False, operation="gpu_run"):
@@ -58,11 +60,12 @@ class GPU_LauncherTests(unittest.TestCase):
         self.policy.read_bytes.return_value = json.dumps(_CI).encode()
         self.accounts = self.enterContext(patch.object(launcher, "_ACCOUNTS"))
         self.accounts.lstat.return_value = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0)
-        self.accounts.read_bytes.return_value = json.dumps({"fixture": _PERSON}).encode()
+        self.accounts.read_bytes.return_value = json.dumps({"fixture": {"uid": 22101, "gid": 22101}}).encode()
         self.run = self.enterContext(patch.object(subprocess, "run", return_value=Mock(returncode=0, stdout=b"")))
 
     def test_gpuDeviceSelection(self):
-        for ci in (False, True):
+        for ci, policy in product((False, True), (_CI, _TASKS)):
+            self.policy.read_bytes.return_value = json.dumps(policy).encode()
             request = _fixture_request(ci=ci)
             self.assertEqual(launcher.Launcher_System(request), 0)
             args = self.run.call_args.args[0]
@@ -74,9 +77,28 @@ class GPU_LauncherTests(unittest.TestCase):
             self.assertEqual(json.loads(self.run.call_args.kwargs["input"])["denied_devices"], ["/dev/nvidia0"])
             self.assertEqual(any(a.startswith("RuntimeMaxSec=") for a in args), not ci)
 
+    def test_personalRegistryRequiresExactAccount(self):
+        invalid = ({"uid": 22103, "gid": 22101}, {"uid": 22101, "gid": 22103},
+                   {"uid": 22101, "gid": 22101, "groups": []})
+        for policy, record in product((_CI, _TASKS), invalid):
+            self.policy.read_bytes.return_value = json.dumps(policy).encode()
+            self.accounts.read_bytes.return_value = json.dumps({"fixture": record}).encode()
+            with self.subTest(policy=policy, record=record), self.assertRaises(PermissionError):
+                launcher.Launcher_System(_fixture_request())
+        self.run.assert_not_called()
+
+    def test_ciStillChecksGroups(self):
+        with patch.object(os, "getgrouplist", return_value=[22103]), self.assertRaises(ValueError):
+            launcher.Launcher_System(_fixture_request(ci=True))
+        with patch.object(os, "geteuid", return_value=_CI["uid"]), patch.object(os, "getegid", return_value=_CI["gid"]), \
+                patch.object(os, "getgroups", return_value=[22103]), self.assertRaises(PermissionError):
+            launcher.Launcher_Child(_fixture_request(ci=True))
+        self.run.assert_not_called()
+
     def test_cpuAndHandoff(self):
-        for operation in ("gpu_run", "gpu_grant"):
-            request = _fixture_request(operation=operation)
+        for ci, policy, operation in product((False, True), (_CI, _TASKS), ("gpu_run", "gpu_grant")):
+            self.policy.read_bytes.return_value = json.dumps(policy).encode()
+            request = _fixture_request(ci=ci, operation=operation)
             if operation == "gpu_run":
                 request["resources"].update(cuda_device_ids=[], gpu_uuids=[])
             launcher.Launcher_System(request)
@@ -99,9 +121,11 @@ class GPU_LauncherTests(unittest.TestCase):
         self.run.assert_not_called()
 
     def test_rejectWrongRoleAndLegacyOperations(self):
-        for changes in ({"ci": True}, {"identity": _CI}, {"gpu_isolation": False},
-                        {"operation": "run", "gpu_isolation": False}):
-            with self.assertRaises((PermissionError, ValueError)):
+        invalid = ({"ci": True}, {"identity": _CI}, {"gpu_isolation": False},
+                   {"operation": "run", "gpu_isolation": False})
+        for policy, changes in product((_CI, _TASKS), invalid):
+            self.policy.read_bytes.return_value = json.dumps(policy).encode()
+            with self.subTest(policy=policy, changes=changes), self.assertRaises((PermissionError, ValueError)):
                 launcher.Launcher_System({**_fixture_request(), **changes})
         self.policy.lstat.return_value.st_mode = stat.S_IFREG | 0o644
         with self.assertRaises(PermissionError):
@@ -112,17 +136,43 @@ class GPU_LauncherTests(unittest.TestCase):
             launcher.Launcher_System(_fixture_request())
         self.run.assert_not_called()
 
-    def test_loginAndServiceProbe(self):
+    def _fixture_probe(self, **fields):
         with patch.object(Path, "is_dir", return_value=True), patch.object(Path, "is_file", return_value=True), \
                 patch.object(os, "access", return_value=True), redirect_stdout(io.StringIO()) as output:
-            launcher.Launcher_System({"operation": "gpu_probe"})
-        login, task = self.run.call_args_list
-        self.assertIn("--slice=user.slice", login.args[0])
-        self.assertNotIn("DevicePolicy=closed", login.args[0])
-        self.assertIn("--slice=compute.slice", task.args[0])
-        self.assertIn("DevicePolicy=closed", task.args[0])
-        self.assertEqual(json.loads(login.kwargs["input"]), ["/dev/nvidia3", "/dev/nvidia0"])
+            launcher.Launcher_System({"operation": "gpu_probe", **fields})
         self.assertEqual(json.loads(output.getvalue()), {"identity": _CI, "uuids": [_FIRST, _SECOND]})
+
+    def test_loginAndServiceProbe(self):
+        # Requests cannot opt out of a root-configured login check.
+        for policy in (_CI, {**_CI, "scope": "strict"}, _TASKS):
+            self.run.reset_mock()
+            self.policy.read_bytes.return_value = json.dumps(policy).encode()
+            self._fixture_probe(scope="tasks")
+            if policy == _TASKS:
+                task, = self.run.call_args_list
+            else:
+                login, task = self.run.call_args_list
+                self.assertIn("--slice=user.slice", login.args[0])
+                self.assertNotIn("DevicePolicy=closed", login.args[0])
+                self.assertEqual(json.loads(login.kwargs["input"]), ["/dev/nvidia3", "/dev/nvidia0"])
+            self.assertIn("--slice=compute.slice", task.args[0])
+            self.assertIn("DevicePolicy=closed", task.args[0])
+            self.assertTrue(task.kwargs["check"])
+            self.assertEqual(json.loads(task.kwargs["input"]), ["/dev/nvidia3", "/dev/nvidia0"])
+
+    def test_tasksRequiresSuccessfulZeroCardProbe(self):
+        self.policy.read_bytes.return_value = json.dumps(_TASKS).encode()
+        self.run.side_effect = subprocess.CalledProcessError(1, "systemd-run")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self._fixture_probe()
+        self.assertIn("--slice=compute.slice", self.run.call_args.args[0])
+
+    def test_invalidScopeRejectedBeforeLaunch(self):
+        for scope in ("task", "", None, False):
+            self.policy.read_bytes.return_value = json.dumps({**_CI, "scope": scope}).encode()
+            with self.subTest(scope=scope), self.assertRaises(ValueError):
+                launcher.Launcher_System(_fixture_request())
+        self.run.assert_not_called()
 
     def test_fixedMonitorCommand(self):
         with patch.object(launcher.pwd, "getpwuid", return_value=SimpleNamespace(pw_uid=22999, pw_gid=22999)), \

@@ -19,10 +19,13 @@ permission_server_timeout = 5
 # Optional, non-credential overrides keyed by the authenticated user name.
 # Identity and resource authorization are managed by the permission server.
 # [users.example]
-# GPU-enabled users require an individual account with Slurm GrpTRES limits.
+# Optional Slurm --account for this private-pool user. Core enforces the
+# user's GPU limits without SlurmDBD. Institutional accounts use slurm.toml.
 # account = "example"
+# Both pools keep reports on Core. Configure only the delivery modes in use.
+# Direct delivery is the default when result_dir is set.
 # result_roots = ["/path/to/authorized/results"]
-# One SSH receiver per user. Required for institutional submissions.
+# One receiver per user for explicit result_mode = "ssh" with result_dir.
 # ssh_target = "receiver.example.invalid"
 # ssh_result_root = "/path/to/receiver/results"
 # The private key stays at <core_root>/ssh/delivery/<user>/id_ed25519.

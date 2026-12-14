@@ -47,8 +47,7 @@ class TLSFixture:
 
 
 def Fixture_Identity():
-    return {"linux_user": pwd.getpwuid(os.getuid()).pw_name, "uid": os.getuid(), "gid": os.getgid(),
-            "groups": sorted(set(os.getgroups()) - {os.getgid()})}
+    return {"linux_user": pwd.getpwuid(os.getuid()).pw_name, "uid": os.getuid(), "gid": os.getgid()}
 
 
 def compute_policy(user, nodes, *, role="user", task_limit=64, **overrides):

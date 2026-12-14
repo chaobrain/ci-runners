@@ -221,15 +221,8 @@ gres_type = "l40"
             token_file = self.root / "report-token"
             token_file.write_text(self.reporter_token + "\n")
             # Put the top-level key before the [users.*] tables.
-            current = self.config.read_text()
-            self.destination = self.root / "receiver"
-            self.destination.mkdir()
-            key = core_root / "ssh/delivery/alice/id_ed25519"
-            key.parent.mkdir(parents=True)
-            key.touch()
-            current = current.replace('[users.alice]', '[users.alice]\nssh_target="fixture"\n'
-                                      f'ssh_result_root={json.dumps(str(self.destination))}')
-            self.config.write_text(f'permission_report_token_file={json.dumps(str(token_file))}\n' + current)
+            self.config.write_text(f'permission_report_token_file={json.dumps(str(token_file))}\n'
+                                   + self.config.read_text())
             return replace(_private_config(core_root), native_pools=Pool_Load(pool_file),
                            native_config_path=pool_file, report_retry_interval=.01)
 
@@ -245,9 +238,6 @@ gres_type = "l40"
         self.enterContext(patch("compute_server_test.PermissionFixture", side_effect=permission_fixture))
         self.enterContext(patch("compute_server_test.config", side_effect=config_with_pool))
         self.enterContext(patch("native_scheduler.Native_ssh_command", side_effect=native_ssh))
-        from compute.delivery import _delivery_ssh_command
-        self.enterContext(patch("compute.delivery._delivery_ssh_command",
-                                side_effect=lambda *args: ["sh", "-c", _delivery_ssh_command(*args)[-1]]))
         await super().asyncSetUp()
 
     def _native_sites(self):
@@ -271,21 +261,6 @@ gres_type = "l40"
         await wait_for(lambda: self.server.done() or set(self.node_names) == self.core.executor_channels_by_name.keys())
         if self.server.done():
             await self.server
-
-    async def test_institution_requires_preset_ssh_destination(self):
-        for context in ({"result_mode": "direct"}, {"result_dir": str(self.allowed / "new")},
-                        {"result_mode": "ssh", "result_dir": str(self.destination / "new")}):
-            request, _ = self.wire(self.plan(pool="institution", **context))
-            response, _, _ = await self.open_request(request)
-            self.assertFalse(response["accepted"])
-            self.assertIn("institutional results require SSH", response["error"])
-        users = self.core.compute_users
-        users["alice"] = replace(users["alice"], ssh_target=None, ssh_result_root=None)
-        request, _ = self.wire(self.plan(pool="institution"))
-        response, _, _ = await self.open_request(request)
-        self.assertFalse(response["accepted"])
-        self.assertIn("SSH result", response["error"])
-        self.assertFalse(self.core.workflows_by_id)
 
     async def test_compute_runs_staged_package_and_reports_actual_usage(self):
         external = self.root / "outside-data"
@@ -323,10 +298,8 @@ gres_type = "l40"
         row, = result["job_results"]
         self.assertEqual((row["pool"], row["job_id"], row["state"]), ("institution", 101, "PASSED"))
         directory = Path(row["result_dir"])
-        delivered = self.destination / ack["workflow_id"]
-        self.assertEqual(result["delivery"], {"mode": "ssh", "status": "delivered", "path": str(delivered)})
-        self.assertEqual((delivered / "scheduler.jsonl").read_bytes(),
-                         (Path(result["report_dir"]) / "scheduler.jsonl").read_bytes())
+        self.assertEqual(result["delivery"], {"status": "skipped"})
+        self.assertEqual(directory, self.settings.workflow_result_root / ack["workflow_id"] / "institution" / "101")
         self.assertEqual((directory / "answer").read_text(), str(python) + " custom")
         self.assertCountEqual((directory / "console.log").read_text().splitlines(), ["native stdout", "native stderr"])
         self.assertEqual(result["report_states"], {"institution": "COLLECTED"})
@@ -496,7 +469,8 @@ gres_type = "l40"
             'Path(os.environ["CI_JOB_RESULT_DIR"], "answer").write_text("resumed")\n'
             'print("resumed task")\n'
         )
-        accepted, _ = await self._native_submit(self.plan(pool="institution"))
+        target = self.allowed / "recovered"
+        accepted, _ = await self._native_submit(self.plan(pool="institution", result_dir=str(target)))
         workflow_id = accepted["workflow_id"]
         task_id, = accepted["task_ids"]
 
@@ -509,6 +483,7 @@ gres_type = "l40"
         self.assertEqual(job()["state"], "QUEUED")
         await self._restart_controller()
         await wait_for(lambda: workflow_id in self.core.workflows_by_id)
+        self.assertEqual(self.core.workflows_by_id[workflow_id].delivery["uid"], os.getuid())
         self.assertEqual(self.core.native.Pool_Commitments("institution", "cpu"),
                          {"cpus": 0, "memory_mib": 0, "gpus": 0})
         self.assertIsNotNone(job()["submitted_at"])
@@ -519,6 +494,7 @@ gres_type = "l40"
         await wait_for(lambda: self.core.workflows_by_id[workflow_id].workflow_phase == "FINISHED")
         result_path = Path(accepted["report_dir"]) / "institution" / "101"
         self.assertEqual((result_path / "answer").read_text(), "resumed")
+        self.assertEqual((target / "institution" / "101" / "answer").read_text(), "resumed")
         self.assertEqual((result_path / "console.log").read_text(), "resumed task\n")
         await wait_for(lambda: any(request["type"] == "report_compute_usage" for request in self.permission.requests))
         self.assertFalse(self.permission.usage_records)

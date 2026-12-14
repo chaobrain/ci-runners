@@ -92,6 +92,15 @@ class ComputeAdmissionTests(unittest.TestCase):
         self.assertEqual(resources["_allowed_nodes"], ["node-b"])
         self.assertEqual(resources["_allowed_gpu_models_by_node"], {"node-b": {"rtx_3090": 2}})
 
+    def test_singleTaskGpuCaps(self):
+        # Both GPUs physically exist, so only policy should exclude the request.
+        for permission in (replace(self.permission, gpu_limit=1),
+                           replace(self.permission, gpu_model_limits={"RTX_3090": 1}),
+                           replace(self.permission, allowed_gpu_models=("model-b",))):
+            for request in ({"gpus": 2}, {"gpus": 0, "exclusive": True}):
+                with self.subTest(permission=permission, request=request), self.assertRaises(ValueError):
+                    self.constrain(permission, node="node-b", **request)
+
     def test_slurm_controls_temporarily_unavailable_nodes_and_partitions(self):
         for state in ("IDLE+DRAIN", "IDLE+DYNAMIC_NORM+EXTERNAL+DRAIN",
                       "MIXED+FAIL", "DOWN", "UNKNOWN", "IDLE+NO_RESPOND"):
@@ -130,6 +139,35 @@ class ComputeAdmissionTests(unittest.TestCase):
 
 
 class AdmissionDiagnosticTests(unittest.IsolatedAsyncioTestCase):
+    async def test_localGpuUsesCorePolicy(self):
+        config = SimpleNamespace(cpu_partitions="cpu", gpu_partitions="gpu", core_root=Path("/fixture"),
+                                 executor_names={"node-a"})
+        identity = {"linux_user": "fixture", "uid": 1234, "gid": 1234}
+        policy = ComputePermission("fixture", "user", True, ("local",), ("MODEL-A",), ("node-a",),
+                                   2, {"MODEL-A": 2}, 8, 60, identity=identity)
+        snapshot = {"_all_node_names": ["node-a"], "_partition_records": {"gpu": {}},
+                    "nodes": [node("node-a", {"model-a": 2})]}
+        request = {"type": "submit_compute", "token": "fixture-token", "workflow_context": {
+            "environment": {"python_path": "/fixture/python"}, "package": {"size": 10, "sha256": "a" * 64}
+        }, "task_list": [{"command": ["fixture"], "resources": {
+            "cpus": 1, "gpus": 2, "memory": "1G", "minutes": 5
+        }}]}
+        for account in (None, "research"):
+            scheduler = Mock(config=config)
+            permissions = Mock(query_compute=AsyncMock(return_value=policy))
+            settings = {"users": {"fixture": {"account": account}}} if account else {}
+            with self.subTest(account=account), patch("compute.admission.collect_resource_status", return_value=snapshot):
+                plan = await ComputeAdmission(scheduler, settings).check(request, permissions)
+                permissions.query_compute.assert_awaited_once_with("fixture-token", execution=True)
+                scheduler.update_gpu_policy.assert_called_once_with("fixture", 2, {"MODEL-A": 2})
+                self.assertEqual((plan.identity, plan.task_limit), (identity, 8))
+                resources = plan.tasks[0]["resources"]
+                self.assertNotIn("_gpu_quota", resources)
+                self.assertEqual(resources["_allowed_gpu_models_by_node"], {"node-a": {"model-a": 2}})
+                args = slurm_resource_args(config, resources)
+                self.assertEqual([arg for arg in args if arg.startswith("--account=")],
+                                 [f"--account={account}"] if account else [])
+
     async def test_resource_snapshot_failure_is_private(self):
         scheduler = Mock(config=SimpleNamespace(cpu_partitions="cpu", gpu_partitions="gpu", core_root=Path("/fixture")))
         admission = ComputeAdmission(scheduler, {"default_waiting_limit": 2})

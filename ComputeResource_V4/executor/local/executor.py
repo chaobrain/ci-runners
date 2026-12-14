@@ -414,7 +414,7 @@ def _output_prepare(job, ci_environment=None):
         write_job_test_inputs(output, job.task_inputs)
         output.chmod(0o777)
         return
-    uid = Identity_Verify(job.identity).pw_uid
+    uid = Identity_Verify(job.identity, ci=job.python_path is None).pw_uid
     source, job_dir = job.repository_source_dir, job.job_result_dir
     (job_dir / ".compute").write_text(str(uid))
     output = job_dir / "output"
@@ -535,7 +535,7 @@ class Executor:
         try:
             probe = json.loads(Launcher_Request({"operation": "gpu_probe"}, isolated=True))
             identity, uuids = probe["identity"], probe["uuids"]
-            if Identity_Verify(identity).pw_uid == os.geteuid():
+            if Identity_Verify(identity, ci=True).pw_uid == os.geteuid():
                 raise ValueError("CI needs a separate execution identity")
             GPU_ConfiguredIndices(self.config.slurm_gpu_to_cuda_device, uuids)
         except (KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:

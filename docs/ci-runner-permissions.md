@@ -23,7 +23,7 @@
 example-runner ALL=(root) NOPASSWD: /usr/local/bin/compute-launcher ""
 ```
 
-在每台个人身份节点以服务账号执行，替换示例登录名。首行的 UID 和各组应与权限服务及节点清单一致，末行应输出 `compute_identity_v1`。
+在每台个人身份节点以服务账号执行，替换示例登录名。首行的账号名、UID、主 GID 应与权限服务及节点清单一致，末行应输出 `compute_identity_v1`。
 
 ```bash
 id example-user
@@ -33,7 +33,7 @@ printf '%s\n' '{"operation":"probe"}' | sudo -n /usr/local/bin/compute-launcher
 
 ## 3. Core 交付验证
 
-在运行中的 Core 所用的 `runner/submitter/compute_submitter.toml` 中核对提交者配置。按交付方式填写，改后重启提交器使配置生效。
+私有池和机构池共用 Core 的 `runner/submitter/compute_submitter.toml`。报告只留在 Core 时无需配置交付。直写配置 `result_roots`，SSH 交付配置 `ssh_target`、`ssh_result_root` 和用户专用密钥。改后重启提交器使配置生效。
 
 ```toml
 [users.example]
@@ -55,6 +55,6 @@ ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
   'python3 -I -V && d=$(mktemp -d /receiver/results/example/.check.XXXXXXXX) && rmdir "$d"'
 ```
 
-**提交时报 `outside ... authorized result roots`** 表示 Core 拒绝了目标路径。先核对平台 ID 和 `result_roots`，再检查文件系统权限。私有池的 `result_dir` 应为获准根目录下尚不存在的新目录。机构池禁止指定 `result_dir`，固定回传到 `<ssh_result_root>/<workflow_id>/`。
+**提交时报 `outside ... authorized result roots`** 表示 Core 拒绝了目标路径。先核对平台 ID 和 `result_roots`，再检查文件系统权限。两池的 `result_dir` 都须指向获准根目录下尚不存在的新目录。
 
-**最终验证** 提交一个 0 GPU 任务，打印实际 UID 和组，在 `CI_JOB_RESULT_DIR` 创建一个 `0600` 文件。确认执行身份正确、产物可读、`delivery.status` 为 `delivered`，且目标目录含 `job_index.json`、`console.log` 和以 `finished` 结束的 `scheduler.jsonl`。`COLLECTED` 只表示 Core 已收包。详见[结果交付](workflow-result-delivery.md)。
+**最终验证** 指定 `result_dir` 提交一个 0 GPU 任务，打印实际 UID 和组，在 `CI_JOB_RESULT_DIR` 创建一个 `0600` 文件。确认执行身份正确、产物可读、`delivery.status` 为 `delivered`，且目标目录含 `job_index.json`、`console.log` 和以 `finished` 结束的 `scheduler.jsonl`。`COLLECTED` 只表示 Core 已收包。详见[结果交付](workflow-result-delivery.md)。

@@ -90,7 +90,7 @@ def _compute_control_reply(config, action, reply_type, **fields):
         raise RuntimeError("compute connection closed before the result")
     if not isinstance(response, dict):
         raise ValueError("invalid compute control response")
-    response = _compute_public_event(response, None, None)
+    response = _compute_public_event(response, None)
     if response.get("accepted") is False or ("error" in response and response.get("type") != "task"):
         raise ValueError(response.get("error") or "compute request rejected")
     if response.get("type") != reply_type:
@@ -157,7 +157,7 @@ def _compute_submit(config: Path, context: dict, tasks, emit) -> dict:
     raise RuntimeError("compute connection closed before the result")
 
 
-def _compute_public_event(event, controller_dir, requested_dir):
+def _compute_public_event(event, controller_dir):
     def _compute_public_value(value):
         if isinstance(value, dict):
             return {
@@ -178,8 +178,6 @@ def _compute_public_event(event, controller_dir, requested_dir):
     delivery = event.get("delivery") or {}
     if delivery.get("status") == "delivered":
         public["result_dir"] = delivery["path"]
-    elif "delivery" not in event and requested_dir and event.get("type") == "result" and event.get("report_dir"):
-        public["result_dir"] = requested_dir
     return public
 
 
@@ -187,14 +185,13 @@ def Compute_Submit(
     plan: dict, *, config: str | Path | None = None, on_event: Callable[[dict], None] | None = None,
     result_dir: str | Path | None = None, result_mode: str | None = None,
 ) -> dict:
-    """Publish the completed report via direct or ssh. Institutional pools always use configured SSH."""
+    """Keep the report on Core. A result_dir requests direct delivery by default or SSH if selected."""
     context = _compute_context(plan)
     if result_dir is not None:
         context["result_dir"] = str(result_dir)
     if result_mode is not None:
         context["result_mode"] = result_mode
-    requested_dir = context.get("result_dir")
-    if requested_dir in (None, ""):
+    if context.get("result_dir") in (None, ""):
         context.pop("result_dir", None)
     controller_dir = None
 
@@ -202,10 +199,10 @@ def Compute_Submit(
         nonlocal controller_dir
         controller_dir = event.get("report_dir") or controller_dir
         if on_event is not None:
-            on_event(_compute_public_event(event, controller_dir, requested_dir))
+            on_event(_compute_public_event(event, controller_dir))
 
     response = _compute_submit(_compute_config_path(config), context, plan["task_list"], _compute_event)
-    return _compute_public_event(response, controller_dir, requested_dir)
+    return _compute_public_event(response, controller_dir)
 
 
 def submit(config: Path, plan: dict) -> int:

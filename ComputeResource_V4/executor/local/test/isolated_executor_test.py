@@ -23,11 +23,16 @@ class _Executor_IsolationTests(unittest.IsolatedAsyncioTestCase):
         self.settings = dict(executor_name="node", executor_root_dir=temp.name, base_python_path=sys.executable,
                              slurm_cpu_to_os_cpu={"0": 0}, slurm_gpu_to_cuda_device={"0": 1, "1": [0]})
         self.ci = dict(linux_user="ci", uid=os.geteuid() + 1, gid=123, groups=[])
-        self.user = dict(linux_user="user", uid=os.geteuid() + 2, gid=124, groups=[])
+        self.user = dict(linux_user="user", uid=os.geteuid() + 2, gid=124)
         self.uuids = [f"GPU-11111111-1111-1111-1111-{index:012d}" for index in (1, 2)]
         self.device = executor.Executor(executor.Executor_ParseConfig(dict(self.settings, gpu_isolation=True)))
         self.device.send_to_submitter = AsyncMock()
-        verify = patch.object(executor, "Identity_Verify", side_effect=lambda user: SimpleNamespace(pw_uid=user["uid"]))
+
+        def _fixture_verify(user, *, ci=False):
+            self.assertEqual(ci, user == self.ci)
+            return SimpleNamespace(pw_uid=user["uid"])
+
+        verify = patch.object(executor, "Identity_Verify", side_effect=_fixture_verify)
         verify.start()
         self.addCleanup(verify.stop)
 

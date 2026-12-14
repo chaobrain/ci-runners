@@ -18,20 +18,30 @@ import sys
 import time
 
 
-def Identity_Verify(identity, *, running=False):
-    if (not isinstance(identity, dict) or set(identity) != {"linux_user", "uid", "gid", "groups"}
-            or not isinstance(identity["linux_user"], str) or not isinstance(identity["groups"], list)
-            or any(type(n) is not int or not 0 < n < 2**32-1
-                   for n in (identity["uid"], identity["gid"], *identity["groups"]))):
+def Identity_Verify(identity, *, ci=False, running=False):
+    """Personal jobs use the node's groups. Only the dedicated CI identity pins them."""
+    fields = {"linux_user", "uid", "gid"}
+    if ci:
+        fields.add("groups")
+    if (not isinstance(identity, dict) or set(identity) != fields
+            or not isinstance(identity["linux_user"], str)
+            or any(type(n) is not int or not 0 < n < 2**32-1 for n in (identity["uid"], identity["gid"]))):
         raise ValueError("missing or invalid task identity")
     account = pwd.getpwnam(identity["linux_user"])
-    groups = set(identity["groups"]) - {identity["gid"]}
-    if (account.pw_uid != identity["uid"] or account.pw_gid != identity["gid"]
-            or groups != set(os.getgrouplist(account.pw_name, account.pw_gid)) - {account.pw_gid}):
+    if (account.pw_name != identity["linux_user"] or account.pw_uid != identity["uid"]
+            or account.pw_gid != identity["gid"]):
         raise ValueError("task identity differs from node account")
-    if running and (os.geteuid() != account.pw_uid or os.getegid() != account.pw_gid
-                    or set(os.getgroups()) - {account.pw_gid} != groups):
+    if running and (os.geteuid() != account.pw_uid or os.getegid() != account.pw_gid):
         raise PermissionError("incorrect process identity")
+    if ci:
+        groups = identity["groups"]
+        if not isinstance(groups, list) or any(type(n) is not int or not 0 < n < 2**32-1 for n in groups):
+            raise ValueError("invalid CI groups")
+        expected = set(groups) - {account.pw_gid}
+        if set(os.getgrouplist(account.pw_name, account.pw_gid)) - {account.pw_gid} != expected:
+            raise ValueError("CI groups differ from node account")
+        if running and set(os.getgroups()) - {account.pw_gid} != expected:
+            raise PermissionError("incorrect CI process groups")
     return account
 
 
@@ -117,15 +127,18 @@ def _gpu_service(account, arguments, *, properties=(), payload=b"", timeout=5):
                           check=True, timeout=timeout + 1).stdout
 
 
-def _gpu_diagnostics(operation, identity, caller):
+def _gpu_diagnostics(operation, identity, caller, scope):
     if not Path("/sys/fs/cgroup/cgroup.controllers").is_file():
         raise RuntimeError("GPU isolation requires unified cgroup v2")
     devices = _gpu_inventory()
     result = {"uuids": list(devices)}
     if operation == "gpu_probe":
-        # Verify both the site-wide login policy and a zero-card job in situ.
-        account = Identity_Verify(identity)
-        for properties in (["--slice=user.slice"], ["--slice=compute.slice", "-p", "DevicePolicy=closed"]):
+        # The zero-card test is mandatory even when login sessions are unmanaged.
+        account = Identity_Verify(identity, ci=True)
+        checks = [["--slice=compute.slice", "-p", "DevicePolicy=closed"]]
+        if scope == "strict":
+            checks.insert(0, ["--slice=user.slice"])
+        for properties in checks:
             _gpu_service(account, ["/usr/bin/python3", "-I", str(Path(__file__).resolve()), "check"],
                          properties=properties, payload=json.dumps(list(devices.values())).encode())
         result["identity"] = identity
@@ -187,10 +200,10 @@ def _output_share(root, service_uid):
 
 
 def Launcher_Child(request):
-    """Run only after systemd has switched to the exact account and group set."""
-    account = Identity_Verify(request["identity"], running=True)
-    output = Path(request["output"])
+    """Run only after systemd has switched to the approved account."""
     ci = request.get("ci", False)
+    account = Identity_Verify(request["identity"], ci=ci, running=True)
+    output = Path(request["output"])
     if request.get("gpu_isolation"):
         _gpu_accessCheck(request["denied_devices"], request["allowed_devices"])
     if request["operation"] in ("grant", "gpu_grant"):
@@ -298,23 +311,32 @@ def Launcher_System(request):
     if isolated:
         trusted = _launcher_registry(_ACCOUNTS)
         ci_identity = _launcher_registry(_GPU_POLICY)
-        ci_uid = Identity_Verify(ci_identity).pw_uid
+        # Only the root-owned policy selects the scope. Keep the original
+        # strict behavior for installed policies without an explicit scope.
+        if not isinstance(ci_identity, dict):
+            raise ValueError("invalid GPU policy")
+        scope = ci_identity.pop("scope", "strict")
+        if scope not in ("strict", "tasks"):
+            raise ValueError("invalid GPU policy scope")
+        ci_uid = Identity_Verify(ci_identity, ci=True).pw_uid
         if ci_uid == caller or any(entry["uid"] == ci_uid for entry in trusted.values()):
             raise PermissionError("CI account must be separate from the executor and submitters")
         if operation in ("gpu_probe", "gpu_status"):
-            return _gpu_diagnostics(operation, ci_identity, caller)
+            return _gpu_diagnostics(operation, ci_identity, caller, scope)
     else:
         trusted = json.loads(_ACCOUNTS.read_bytes())
     ci = request.get("ci", False)
     if (type(ci) is not bool or (ci and not isolated)
             or request.get("gpu_isolation", False) is not isolated):
         raise ValueError("invalid GPU isolation flags")
-    account = Identity_Verify(request["identity"])
-    entry = ci_identity if ci else trusted.get(account.pw_name)
-    if (not entry or account.pw_uid in (0, caller) or entry["uid"] != account.pw_uid
-            or (ci and entry["linux_user"] != account.pw_name)
-            or entry["gid"] != account.pw_gid or set(entry["groups"]) - {account.pw_gid}
-            != set(request["identity"]["groups"]) - {account.pw_gid}):
+    account = Identity_Verify(request["identity"], ci=ci)
+    if ci:
+        approved = (ci_identity["linux_user"] == account.pw_name and ci_identity["uid"] == account.pw_uid
+                    and ci_identity["gid"] == account.pw_gid and set(ci_identity["groups"]) - {account.pw_gid}
+                    == set(request["identity"]["groups"]) - {account.pw_gid})
+    else:
+        approved = trusted.get(account.pw_name) == {"uid": account.pw_uid, "gid": account.pw_gid}
+    if not approved or account.pw_uid in (0, caller):
         raise PermissionError("unapproved execution identity")
     request["service_uid"] = caller
     cpus = request["resources"]["os_cpu_ids"]

@@ -45,7 +45,7 @@ result = CS.Compute_Submit(plan, on_event=CS.Compute_Display())
 raise SystemExit(0 if result.get("success") is True else 1)
 ```
 
-私有池可用 `CS.Compute_Submit(plan, result_dir="/shared/results/run-1")` 直接交付到获准的共享目录，或加 `result_mode="ssh"` 回传到已配置的接收端。省略目标时报告留在 Core。机构池强制 SSH 到预设根目录下的 `<workflow_id>/`，禁止传入 `result_dir`。两种方式均在 Core 写完报告后交付整个目录，包括 `scheduler.jsonl`。
+私有池和机构池的报告都先归集到 Core。省略交付参数时，报告只保留在 Core。使用 `CS.Compute_Submit(plan, result_dir="/shared/results/run-1")` 时，Core 将完整报告直接写入获准目录。若要交付到已配置的 SSH 接收端，请同时指定 `result_mode="ssh"` 和接收端的 `result_dir`。
 
 `success` 表示计算结果，`delivery.status` 表示交付结果。SDK 仅在交付成功时返回 `result_dir`。程序写入 `CI_JOB_RESULT_DIR` 的产物随报告交付，直接向其他 NFS 目录写入由程序自行处理。参见[提交与结果说明](docs/compute-client-usage.md)。
 

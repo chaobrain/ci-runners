@@ -194,17 +194,30 @@ class SharedDirect_ExecutorTests(unittest.IsolatedAsyncioTestCase):
 
 
 class Launcher_IdentityTests(unittest.TestCase):
-    def test_launcher_checks_identity_and_isolates_user_arguments(self):
-        identity = {"linux_user": "fixture", "uid": 21501, "gid": 21502, "groups": [21503]}
+    def test_personalIdentityUsesLocalGroups(self):
         account = Mock(pw_name="fixture", pw_uid=21501, pw_gid=21502)
-        registry = {"fixture": {"uid": 21501, "gid": 21502, "groups": [21503]}}
+        identity = {"linux_user": "fixture", "uid": 21501, "gid": 21502}
+        with patch.object(compute_launcher.pwd, "getpwnam", return_value=account), \
+                patch.object(os, "geteuid", return_value=21501), patch.object(os, "getegid", return_value=21502), \
+                patch.object(os, "getgrouplist") as account_groups, patch.object(os, "getgroups") as process_groups:
+            self.assertIs(compute_launcher.Identity_Verify(identity, running=True), account)
+            account_groups.assert_not_called()
+            process_groups.assert_not_called()
+            with patch.object(os, "getegid", return_value=21503), self.assertRaises(PermissionError):
+                compute_launcher.Identity_Verify(identity, running=True)
+            with patch.object(os, "geteuid", return_value=21504), self.assertRaises(PermissionError):
+                compute_launcher.Identity_Verify(identity, running=True)
+
+    def test_launcher_checks_identity_and_isolates_user_arguments(self):
+        identity = {"linux_user": "fixture", "uid": 21501, "gid": 21502}
+        account = Mock(pw_name="fixture", pw_uid=21501, pw_gid=21502)
+        registry = {"fixture": {"uid": 21501, "gid": 21502}}
         request = {"operation": "run", "identity": identity, "unit": "ci-job-9-17.service",
                    "resources": {"os_cpu_ids": [2, 4], "memory_limit": 512},
                    "deadline": time.monotonic() + 60, "command": ["user-program"],
                    "env": {"PYTHONPATH": "user-directory"}}
         with patch.dict(os.environ, SUDO_UID="21504"), patch.object(os, "geteuid", return_value=0), \
                 patch.object(compute_launcher.pwd, "getpwnam", return_value=account), \
-                patch.object(os, "getgrouplist", return_value=[21502, 21503]), \
                 patch.object(Path, "read_bytes", return_value=json.dumps(registry).encode()), \
                 patch.object(subprocess, "run", return_value=Mock(returncode=0)) as run:
             self.assertEqual(compute_launcher.Launcher_System(request), 0)
@@ -215,7 +228,7 @@ class Launcher_IdentityTests(unittest.TestCase):
             self.assertNotIn("user-program", args)
             self.assertNotIn("PYTHONPATH", run.call_args.kwargs["env"])
             self.assertEqual(json.loads(run.call_args.kwargs["input"])["service_uid"], 21504)
-            for invalid in ({"uid": 0}, {"uid": 21504}, {"gid": 21503}, {"groups": []}):
+            for invalid in ({"linux_user": "other"}, {"uid": 0}, {"uid": 21504}, {"gid": 21503}, {"groups": []}):
                 with self.assertRaises(ValueError):
                     compute_launcher.Launcher_System(dict(request, identity={**identity, **invalid}))
             with self.assertRaises(PermissionError):

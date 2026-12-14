@@ -124,8 +124,7 @@ class Pool_ComputeAdmissionTests(unittest.IsolatedAsyncioTestCase):
             path = Path(temporary) / "slurm.toml"
             path.write_text(POOL_FIXTURE)
             scheduler = Mock(config=SimpleNamespace(native_pools=Pool_Load(path), core_root=path.parent))
-            endpoint = {"ssh_target": "fixture", "ssh_result_root": str(path.parent)}
-            admission = ComputeAdmission(scheduler, {"users": {"fixture": endpoint}})
+            admission = ComputeAdmission(scheduler, {})
             policy = ComputePermission("fixture", "user", True, ("example",), ("H100",), (), 2, {"h100": 1}, 8, 20,
                                        balance=0.001)
             permission = Mock(query_compute=AsyncMock(return_value=policy))
@@ -133,17 +132,10 @@ class Pool_ComputeAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 "pool": "example", "environment": {"python_path": "/example/python"},
                 "package": {"size": 10, "sha256": "a" * 64}
             }, "task_list": [_pool_task(), _pool_task()]}
-            with self.assertRaisesRegex(ValueError, "SSH result"):
-                await admission.check(request, permission)
-            key = path.parent / "ssh/delivery/fixture/id_ed25519"
-            key.parent.mkdir(parents=True)
-            key.touch()
-            permission.query_compute.reset_mock()
             with patch("compute.admission.collect_resource_status") as inventory:
                 plan = await admission.check(request, permission)
                 inventory.assert_not_called()
             permission.query_compute.assert_awaited_once_with("fixture-token", "example", execution=True)
-            self.assertEqual(plan.delivery, {"mode": "ssh", "root": str(path.parent), "path": None})
             self.assertEqual(plan.context.pool, "example")
             self.assertEqual(plan.task_limit, 8)
             self.assertEqual(len(plan.tasks), 2)

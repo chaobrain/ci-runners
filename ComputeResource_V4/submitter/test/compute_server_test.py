@@ -37,6 +37,8 @@ class LocalSlurm(Slurm):
         self.states = {}
         self.releases = []
         self.auto_allocate = False
+        self.gres = "(null)"
+        self.held = set()
         self.nodes_by_job = {}
         self.starts = {}
 
@@ -50,11 +52,13 @@ class LocalSlurm(Slurm):
                 raise AssertionError(args)
             job = 101 + len(self.submissions)
             self.submissions.append(args)
-            self.states[job] = "RUNNING" if self.auto_allocate else "PENDING"
+            if "--hold" in args:
+                self.held.add(job)
+            self.states[job] = "RUNNING" if self.auto_allocate and job not in self.held else "PENDING"
             return str(job)
         if command == "squeue":
             if "--format=%i|%k|%r" in args:
-                return "\n".join(f"{job}|{self._job_comment(job)}|Resources"
+                return "\n".join(f"{job}|{self._job_comment(job)}|{'JobHeldUser' if job in self.held else 'Resources'}"
                                  for job, state in self.states.items() if state == "PENDING")
             if "--format=%i|%k" in args:
                 return "\n".join(f"{job}|{self._job_comment(job)}" for job in self.states)
@@ -67,15 +71,19 @@ class LocalSlurm(Slurm):
         if command == "scancel":
             job = int(args[0])
             self.releases.append(job)
+            self.held.discard(job)
             del self.states[job]
+            return ""
+        if command == "scontrol" and args[0] == "release":
+            self.held.remove(int(args[1]))
             return ""
         if command == "scontrol" and args[:2] == ("show", "nodes"):
             names = self.config.executor_names
             selectors = [arg for arg in args[2:] if not arg.startswith("-")]
             if selectors:
                 names = names.intersection(selectors[0].split(","))
-            return "\n".join(f"NodeName={node} AvailableFeatures=ci_general ActiveFeatures=ci_general Gres=(null) "
-                             "State=IDLE+EXTERNAL Partitions=cpu,gpu CPUAlloc=0 CPUTot=16 CPUEfctv=16 "
+            return "\n".join(f"NodeName={node} AvailableFeatures=ci_general ActiveFeatures=ci_general Gres={self.gres} "
+                             "GresUsed=(null) State=IDLE+EXTERNAL Partitions=cpu,gpu CPUAlloc=0 CPUTot=16 CPUEfctv=16 "
                              "RealMemory=16384 AllocMem=0 MemSpecLimit=0" for node in sorted(names))
         if command == "scontrol" and args[:2] == ("show", "partitions"):
             nodes = ",".join(sorted(self.config.executor_names))
@@ -160,14 +168,24 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
             )
         bin_dir = self.root / "tools"
         bin_dir.mkdir()
+        executor = Path(__file__).resolve().parents[2] / "executor/local"
+        program = executor / "executor.py"
         if not self.real_scopes:
+            # Look for the CPU fixture's GPU policy beside its own launcher, independent of the host.
+            program = bin_dir / "test_executor.py"
+            program.write_text(f"""import sys
+from pathlib import Path
+sys.path.insert(0, {str(executor)!r})
+import executor
+executor.GPU_POLICY_PATH = Path(__file__).with_name("compute-launcher.gpu.json")
+sys.exit(executor.main())
+""")
             # Exercise the real post-switch bootstrap without changing any host account.
             sudo = bin_dir / "sudo"
             sudo.write_text('#!/bin/sh\nif [ -n "$SHARED_TEST" ]; then touch "$SHARED_TEST"; exit 1; fi\n'
                             'shift\nexec "$@"\n')
             sudo.chmod(0o700)
             helper = bin_dir / "compute-launcher"
-            executor = Path(__file__).resolve().parents[2] / "executor/local"
             helper.write_text(f"""#!{sys.executable}
 import json, os, sys
 sys.path.insert(0, {str(executor)!r})
@@ -191,7 +209,6 @@ elif request["operation"] != "stop":
 
         def local_ssh(settings, name, command, *args):
             self.transfers.append((command, *args))
-            program = Path(__file__).resolve().parents[2] / "executor/local/executor.py"
             shared_env = [f"SHARED_TEST={self.root / 'sudo-called'}"] if name in self.shared_nodes else []
             return ["env", f"PATH={bin_dir}:{os.environ['PATH']}", *shared_env, sys.executable, str(program),
                     "--config", str(node_configs[name]), command, *args]
@@ -315,7 +332,7 @@ class Delivery_ReceiverTests(unittest.TestCase):
 
 
 class ComputeTest(LocalComputeCase):
-    async def test_private_ssh_delivers_failed_task_and_owner_only_file(self):
+    async def test_delivery_ssh_for_failed_task_and_owner_only_file(self):
         from compute.delivery import _delivery_ssh_command
 
         key = self.settings.core_root / "ssh/delivery/alice/id_ed25519"
@@ -348,6 +365,22 @@ class ComputeTest(LocalComputeCase):
         for path in core.rglob("*"):
             if path.is_file():
                 self.assertEqual(path.read_bytes(), (target / path.relative_to(core)).read_bytes())
+
+    async def test_delivery_revoked_root(self):
+        target = self.allowed / "revoked"
+        self.slurm.auto_allocate = True
+        request, package = self.wire(self.plan(result_dir=str(target)))
+        ack, reader, writer = await self.open_request(request)
+        self.assertTrue(ack["accepted"], ack)
+        users = self.core.compute_users
+        users["alice"] = replace(users["alice"], result_roots=())
+        writer.write(package)
+        await writer.drain()
+        result = await self.read_result(reader)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["delivery"]["status"], "failed")
+        self.assertFalse(target.exists())
+        self.assertTrue((Path(ack["report_dir"]) / "job_index.json").is_file())
 
     async def test_late_delivery_conflict_retains_report_and_history(self):
         target = self.allowed / "run"
@@ -592,6 +625,39 @@ class ComputeTest(LocalComputeCase):
                 self.assertTrue(all(r["error"] for r in result["job_results"]))
                 self.assertEqual(await self.core.Compute_Pending("alice"), [])
                 self.assertFalse(self.slurm.submissions)
+
+    async def test_private_gpu_quota_over_tls_without_slurm_account(self):
+        self.slurm.gres = "gpu:fixture_gpu:2"
+        plan = self.plan(2)
+        for task in plan["task_list"]:
+            task["resources"]["gpus"] = 2
+        request, package = self.wire(plan, name="bob")
+        ack, reader, writer = await self.open_request(request)
+        self.assertTrue(ack["accepted"], ack.get("error"))
+        writer.write(package)
+        await writer.drain()
+        workflow = self.core.workflows_by_id[ack["workflow_id"]]
+        await wait_for(lambda: workflow.submission_complete)
+        self.assertEqual(workflow.slurm_job_ids, [101, 102])
+        self.assertEqual(self.slurm.held, {102})
+        self.assertFalse(any(arg.startswith("--account=") for args in self.slurm.submissions for arg in args))
+        token = self.tokens["bob"]
+        status, _, _ = await self.open_request({"type": "query_user_status", "token": token})
+        self.assertEqual((status["user_pending_count"], status["gpu_committed"], status["gpu_dispatch_remaining"]),
+                         (2, 2, 0))
+        owner = {"token": token, "workflow_id": workflow.workflow_id}
+        query = {**owner, "type": "query_task", "task_id": "task-1"}
+        waiting, _, _ = await self.open_request(query)
+        self.assertEqual((waiting["job_id"], waiting["queue_reason"], waiting["gpu_committed"]),
+                         (102, "JobHeldUser", {}))
+        await self.open_request({**owner, "type": "cancel_task", "task_id": "task-0"})
+        await wait_for(lambda: not self.slurm.held)
+        ready, _, _ = await self.open_request(query)
+        self.assertEqual((ready["job_id"], ready["queue_reason"], ready["gpu_committed"]),
+                         (102, "Resources", {"fixture_gpu": 2}))
+        await self.open_request({**owner, "type": "cancel_task", "task_id": "task-1"})
+        await self.read_result(reader)
+        self.assertEqual(self.core.gpu_quota_status("bob")["gpu_committed"], 0)
 
     async def test_concurrent_uploads_share_the_slurm_pending_limit(self):
         self.permission.policies[self.tokens["alice"]]["task_limit"] = 1

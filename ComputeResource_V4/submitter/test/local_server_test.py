@@ -120,15 +120,6 @@ class Local_ConfigTest(unittest.TestCase):
 
 class SDKResultTest(unittest.TestCase):
     def test_sdk_displays_only_confirmed_delivery_paths(self):
-        result = {"type": "result", "report_dir": "/private", "success": True}
-        for status in ("failed", "unconfirmed", "skipped"):
-            event = dict(result, delivery={"status": status})
-            self.assertNotIn("result_dir", compute_client._compute_public_event(event, "/private", "/requested"))
-        event = dict(result, delivery={"mode": "ssh", "status": "delivered", "path": "/preset/workflow"})
-        self.assertEqual(compute_client._compute_public_event(event, "/private", None)["result_dir"],
-                         "/preset/workflow")
-
-    def test_sdk_returns_only_an_explicit_report_destination(self):
         private = "/controller/ci_runner_core/result/workflow"
         plan = {
             "workflow_context": {
@@ -140,28 +131,36 @@ class SDKResultTest(unittest.TestCase):
                 "resources": {"cpus": 1, "gpus": 0, "memory": "1G", "minutes": 5},
             }],
         }
-        replies = [
-            {"accepted": True, "workflow_id": "workflow", "task_ids": ["task-0"], "report_dir": private},
-            {"type": "result", "success": False, "report_dir": private,
-             "job_results": [{"task_id": "task-0", "result_dir": private + "/node/1"}],
-             "errors": [f"could not collect '{private}/node/1'", "ci_runner_core/result/earlier"]},
-        ]
-        for configured_dir, option, expected in (
-            (None, None, None),
-            ("/shared/from-plan", None, "/shared/from-plan"),
-            ("/shared/from-plan", "", None),
-            ("/shared/from-plan", Path("/shared/override"), "/shared/override"),
+        ack = {"accepted": True, "workflow_id": "workflow", "task_ids": ["task-0"], "report_dir": private}
+        report = {
+            "type": "result", "success": False, "report_dir": private,
+            "job_results": [{"task_id": "task-0", "result_dir": private + "/node/1"}],
+            "errors": [f"could not collect '{private}/node/1'", "ci_runner_core/result/earlier"],
+        }
+        for configured_dir, option, expected, status in (
+            (None, None, None, "skipped"),
+            ("/shared/from-plan", None, "/shared/from-plan", "delivered"),
+            ("/shared/from-plan", "", None, "skipped"),
+            ("/shared/from-plan", Path("/shared/override"), "/shared/override", "delivered"),
+            (None, "/shared/run", "/shared/run", "failed"),
+            (None, "/shared/run", "/shared/run", "unconfirmed"),
+            (None, "/shared/run", "/shared/run", None),
         ):
-            with self.subTest(configured_dir=configured_dir, option=option):
+            with self.subTest(configured_dir=configured_dir, option=option, status=status):
                 context = dict(plan["workflow_context"])
                 if configured_dir is not None:
                     context["result_dir"] = configured_dir
+                response = report.copy()
+                if status:
+                    response["delivery"] = {"status": status}
+                if status == "delivered":
+                    response["delivery"].update(mode="direct", path=expected)
                 events = []
                 with patch.object(compute_client, "_client_settings", return_value=("offline", None)), \
                         patch.object(compute_client._protocol, "Compute_Connect") as connect:
                     connection = connect.return_value.__enter__.return_value
                     connection.makefile.return_value = io.BytesIO(
-                        b"".join(compute_client._protocol.encode_message(event) for event in replies)
+                        b"".join(compute_client._protocol.encode_message(event) for event in (ack, response))
                     )
                     result = compute_client.Compute_Submit(
                         {**plan, "workflow_context": context}, config="offline.toml",
@@ -174,10 +173,10 @@ class SDKResultTest(unittest.TestCase):
                 self.assertNotIn("ci_runner_core/result", json.dumps(events))
                 self.assertNotIn("report_dir", events[0])
                 self.assertNotIn("result_dir", result["job_results"][0])
-                if expected is None:
-                    self.assertNotIn("result_dir", result)
-                else:
+                if status == "delivered":
                     self.assertEqual(result["result_dir"], expected)
+                else:
+                    self.assertNotIn("result_dir", result)
 
 
 class TCPClientTest(LocalComputeCase):

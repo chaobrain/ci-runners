@@ -37,7 +37,9 @@ python3 "$compute_client" --config "$compute_config" query-workflow
 
 工作区提供 `query_queue.py` 时，可用 `python3 query_queue.py` 查看本人在各池 Slurm 排队的任务。列表包含 Slurm Job ID 和排队原因。从列表中复制 `workflow_id` 和 `task_id` 即可操作指定任务。
 
-`user_pending_count` 是本人跨算例池的 Slurm `PENDING` 任务数。`task_limit` 限制这一数量，任务获得分配后即释放排队名额。GPU 额度按各池实际分配的 GPU 计算。GPU 额度暂满的任务已取得 Slurm Job ID，可通过 `queue_reason` 确认排队原因。
+`user_pending_count` 是本人跨算例池的 Slurm `PENDING` 任务数。`task_limit` 限制这一数量，任务获得分配后即释放排队名额。
+
+私有池按用户限制同时使用的 GPU 总数和各型号数量。单个任务超限会被拒绝。若只是其他任务占满额度，新任务仍取得 Slurm Job ID，Core 会在额度释放后自动放行。已放行的任务等待空闲设备时也会预占额度。查看 `queue_reason` 可了解排队原因。
 
 队列列表用分割线区分任务。通过同一用户环境的工作区 `submit.py` 发起的提交会显示完整入口路径和调用时间。记录保存在本机的 `$XDG_STATE_HOME/ComputeResource/submissions`，缺省使用 `~/.local/state/ComputeResource/submissions`。缺少本机记录时，入口显示 `未记录`，并显示能从 Workflow ID 取得的控制器受理时间。
 
@@ -136,16 +138,15 @@ raise SystemExit(0 if result.get("success") is True else 1)
 
 需要随报告取回的文件应写入 `os.environ["CI_JOB_RESULT_DIR"]`。该任务目录是临时目录，顶层 `console.log` 留给服务日志，`scratch/` 不参与归集。
 
-Core 完成 `<core_root>/result/<workflow_id>/` 归集并写完 `scheduler.jsonl` 后，再交付整个目录。SDK 关键字参数和计划内的 `workflow_context.result_dir`、`workflow_context.result_mode` 使用同一规则。参数优先。
+私有池和机构池共用以下规则。Core 在 `<core_root>/result/<workflow_id>/` 归集报告，写完 `scheduler.jsonl` 后按需交付整个目录。SDK 关键字参数优先于计划内的 `workflow_context.result_dir` 和 `workflow_context.result_mode`。
 
-| 资源池 | 参数 | 报告位置 |
-| --- | --- | --- |
-| 私有池 | 省略两个参数 | 保存在 Core |
-| 私有池 | `result_dir="/shared/results/run-1"` | 默认 direct，直接写到该用户 `result_roots` 允许的目标 |
-| 私有池 | `result_mode="ssh", result_dir="/receiver/results/run-1"` | SSH 到该用户预设接收端，目标须位于 `ssh_result_root` 内 |
-| 机构池 | 省略两个参数或仅传 `result_mode="ssh"` | 强制 SSH 到 `<ssh_result_root>/<workflow_id>/`，提交时拒绝自选目录及 direct |
+| 参数 | 报告位置 |
+| --- | --- |
+| 省略两个参数 | 仅保存在 Core |
+| `result_dir="/shared/results/run-1"` | 默认 `direct`，Core 直接写入该用户 `result_roots` 允许的目录 |
+| `result_mode="ssh", result_dir="/receiver/results/run-1"` | Core 通过 SSH 写入该用户接收端的 `ssh_result_root` 下的指定目录 |
 
-目标父目录须已存在，最终目录不会覆盖同名文件或目录。机构池缺少 SSH 接收端、根目录或密钥配置时拒绝提交。CS 不能指定接收主机、账号、密钥或执行 UID。
+指定 `result_mode` 时必须同时指定 `result_dir`。请填写最终目录的绝对路径，父目录须已存在，目标不能与已有文件或目录重名。只有 SSH 交付需要为用户配置接收端、远端根目录和密钥。客户端不能指定接收主机、账号、密钥或执行 UID。
 
 回执中 `success` 表示计算是否成功。`delivery.status` 为 `skipped`、`delivered`、`failed` 或 `unconfirmed`。只有 `delivered` 会在 SDK 终止回执中显示 `result_dir`。计算失败或取消也会交付已完成的报告。交付失败仍保留 Core 原件，历史查询可查看独立的交付状态。报告中的 `job_index.json` 原样保留 Core 绝对路径，用户可按节点名和 Job ID 在交付目录中查找产物。
 

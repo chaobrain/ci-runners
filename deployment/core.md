@@ -8,7 +8,7 @@
 
 升级前等在途任务完成。重新部署 Core 会保留已有的运行配置值，需核对运行目录中的 `runner/submitter/submitter.toml`。两端模式不匹配时，Core 在发送源码前拒绝派发普通算例。
 
-权限服务须支持 `query_execution_permission`，已有用户需补齐 `identity`。在 `compute_submitter.toml` 的每用户配置中区分本地路径与接收端路径。例如
+权限服务须支持 `query_execution_permission`，已有用户需补齐 `identity`。两池共用 `compute_submitter.toml` 的用户交付配置。省略交付参数时报告只留在 Core，无需配置以下项目。
 
 ```toml
 [users.example]
@@ -17,9 +17,12 @@ ssh_target = "receiver.example.invalid"
 ssh_result_root = "/receiver/results/example"
 ```
 
-- 私有池直接交付由 Core 服务账号写入。父目录须可访问、可写且已存在，用户须能到达该目录。目标文件系统须支持 POSIX ACL 和不覆盖已有目录的 `renameat2(RENAME_NOREPLACE)`。发布前用 `setfacl` 授予提交者读文件及遍历目录的权限。禁止以 `dataset`、`datasets`、`experiments` 路径段或 Core 自身目录为直接交付位置。
-- SSH 仅使用管理员设置的单一接收端。配置 `ssh_target` 和 `ssh_result_root` 时须成对填写。管理员在 Core 放置每位用户的 `<core_root>/ssh/delivery/<user_id>/id_ed25519` 并为服务账号配置可信主机指纹。密钥只供该服务账号读取。接收账号须可写预设根目录，接收端须有 Linux、`/proc`、支持上述重命名的文件系统和 `python3`。Core 经 SSH 传入接收程序和完整 tar，无需另启常驻进程。
-- 机构池按 `<ssh_result_root>/<workflow_id>/` 交付。缺少接收端、根目录或私钥配置时拒绝提交。连通性和远端权限在交付时核实。交付状态保存在 `<core_root>/persistent/deliveries/<workflow_id>.json`。Core 保留原件，状态文件不加入报告。
+两种交付方式都要求 `result_dir` 为获准目录下的绝对路径，路径不能包含 `dataset`、`datasets` 或 `experiments` 目录。目标父目录须已存在，目标文件系统须支持 `renameat2(RENAME_NOREPLACE)`，避免覆盖已有结果。
+
+- 默认直接写入。目标须在 `result_roots` 内且位于 Core 自身目录之外。Core 服务账号须能读写目标父目录，提交者须能遍历到该目录。文件系统须支持 POSIX ACL。发布前 Core 用 `setfacl` 授予提交者读文件和遍历目录的权限。
+- 同时指定 `result_mode="ssh"` 和 `result_dir` 时，Core 向用户的接收端发送完整报告。管理员须成对填写 `ssh_target` 和 `ssh_result_root`，在 Core 放置仅服务账号可读的 `<core_root>/ssh/delivery/<user_id>/id_ed25519` 并配置可信主机指纹。缺少接收端、根目录或私钥时拒绝 SSH 交付请求。接收账号须能写入 `ssh_result_root` 下的目标父目录，接收端须有 Linux、`/proc` 和 `python3`。Core 在交付时核实连通性和远端权限，经 SSH 传入接收程序和完整 tar，无需另启常驻进程。
+
+Core 保留原件，另将交付状态保存在 `<core_root>/persistent/deliveries/<workflow_id>.json`。
 
 ## 安装
 

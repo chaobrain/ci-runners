@@ -265,10 +265,9 @@ class PermissionClient:
         identity = None
         if execution:
             identity = response.pop("identity", None)
-            if (not isinstance(identity, dict) or set(identity) != {"linux_user", "uid", "gid", "groups"}
-                    or not _identifier(identity["linux_user"]) or not isinstance(identity["groups"], list)
-                    or not all(type(n) is int and 0 < n < 2**32 - 1
-                               for n in (identity["uid"], identity["gid"], *identity["groups"]))):
+            if (not isinstance(identity, dict) or set(identity) != {"linux_user", "uid", "gid"}
+                    or not _identifier(identity["linux_user"])
+                    or not all(type(n) is int and 0 < n < 2**32 - 1 for n in (identity["uid"], identity["gid"]))):
                 raise ValueError("missing or invalid execution identity")
         permission = parse_effective_permission(
             {key: value for key, value in response.items() if key != "authenticated"},

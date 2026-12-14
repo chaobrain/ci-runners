@@ -12,31 +12,29 @@ import result_receiver
 from result_receiver import Delivery_ValidatePath, Delivery_Publish
 
 
-def Delivery_Plan(context, user, core_root):
-    native = context.get("pool", "local") != "local"
-    mode = context.get("result_mode", "ssh" if native else "direct")
-    if not native and "result_dir" not in context:
+def Delivery_Plan(context, user, core_root, identity):
+    if "result_dir" not in context:
         return None
+    path = Delivery_ValidatePath(context["result_dir"])
+    mode = context.get("result_mode", "direct")
     if mode == "ssh":
         key = core_root / "ssh" / "delivery" / user.name / "id_ed25519"
         if not user.ssh_target or not user.ssh_result_root or not key.is_file():
             raise ValueError("SSH result endpoint, root and identity are required")
         root = user.ssh_result_root
-        if native:
-            return {"mode": mode, "root": str(root), "path": None}
-        path = Delivery_ValidatePath(context["result_dir"])
         if not path.parent.is_relative_to(root):
             raise ValueError("result_dir outside authorized SSH root")
-    else:
-        path = Delivery_ValidatePath(context["result_dir"])
-        parent = path.parent.resolve(strict=True)
-        path = Delivery_ValidatePath(parent / path.name)
-        root = next((r for r in user.result_roots if parent.is_relative_to(r)), None)
-        if root is None or path.is_relative_to(core_root.resolve()):
-            raise ValueError("result_dir outside authorized user result roots")
-        if os.path.lexists(path):
-            raise ValueError("result_dir already exists")
-    return {"mode": mode, "root": str(root), "path": str(path)}
+        return {"mode": mode, "root": str(root), "path": str(path)}
+
+    parent = path.parent.resolve(strict=True)
+    path = Delivery_ValidatePath(parent / path.name)
+    root = next((r for r in user.result_roots if parent.is_relative_to(r)), None)
+    if root is None or path.is_relative_to(core_root.resolve()):
+        raise ValueError("result_dir outside authorized user result roots")
+    if os.path.lexists(path):
+        raise ValueError("result_dir already exists")
+    # The registered plan must suffice to grant read access after a Core restart.
+    return {"mode": mode, "root": str(root), "path": str(path), "uid": identity["uid"]}
 
 
 def _delivery_ssh_command(core_root, user):
@@ -98,10 +96,13 @@ def Delivery_Finish(scheduler, workflow):
                                               for name in ("scheduler.jsonl", "job_index.json", "console.log")):
             state["error"] = "incomplete workflow report"
             raise ValueError(state["error"])
+        user = scheduler.compute_users.get(workflow.submitter)
         if plan["mode"] == "ssh":
-            _delivery_send(root, scheduler.compute_users.get(workflow.submitter), plan, source)
+            _delivery_send(root, user, plan, source)
         else:
-            Delivery_Publish(plan["root"], plan["path"], source=source, uid=workflow.execution_identity["uid"])
+            if user is None or Path(plan["root"]) not in user.result_roots:
+                raise ValueError("direct result root no longer authorized")
+            Delivery_Publish(plan["root"], plan["path"], source=source, uid=plan["uid"])
         state.update(status="delivered", path=plan["path"])
     except FileExistsError:
         state["error"] = "result directory already exists"

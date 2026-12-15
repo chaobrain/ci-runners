@@ -61,16 +61,17 @@ class GpuOccupancyTests(unittest.TestCase):
                           for identity, bus in ((gpu_d, "40"), (gpu_c, "30"),
                                                 (gpu_b, "20"), (gpu_a, "10")))
 
-    def probe(self, mapping, processes, scopes, *, inventory=None, active=None):
+    def probe(self, mapping, processes, scopes, *, inventory=None, active=None, exemptions=frozenset()):
         with patch.object(gpu_occupancy.subprocess, "run", side_effect=[
             subprocess.CompletedProcess([], 0, self.inventory if inventory is None else inventory),
             subprocess.CompletedProcess([], 0, processes),
         ]) as query, patch.object(gpu_occupancy, "_process_scopes", side_effect=scopes):
-            states = gpu_occupancy.check_gpu_occupancy(mapping, active or {})
+            states = gpu_occupancy.check_gpu_occupancy(mapping, active or {}, exemptions=exemptions)
         if query.call_count == 2:
+            fields = "gpu_uuid,pid,process_name" if exemptions else "gpu_uuid,pid"
             self.assertEqual([call.args[0] for call in query.call_args_list], [
                 ["nvidia-smi", "--query-gpu=uuid,pci.bus_id", "--format=csv,noheader,nounits"],
-                ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader,nounits"],
+                ["nvidia-smi", f"--query-compute-apps={fields}", "--format=csv,noheader,nounits"],
             ])
             for call in query.call_args_list:
                 self.assertTrue(call.kwargs["check"])
@@ -106,6 +107,34 @@ class GpuOccupancyTests(unittest.TestCase):
             {0: 0, 1: 1, 2: 2}, f"{self.gpu_a}, N/A\n{self.gpu_b}, 1000",
             lambda _pid: set(active), active=active,
         ), {"0": "unknown", "1": "unknown", "2": "free"})
+
+    def test_gpu_exemption_checks_external_process_account(self):
+        task_scope = "ci-job-3-4.scope"
+        processes = "\n".join((
+            f"{self.gpu_a}, 1000, /opt/desktop-helper",
+            f"{self.gpu_b}, 1001, /opt/desktop-helper",
+            f"{self.gpu_b}, 1002, python",
+            f"{self.gpu_c}, 1003, /opt/desktop-helper",
+        ))
+        scopes = {pid: {"ordinary.scope"} for pid in (1000, 1001, 1002)}
+        scopes[1003] = {task_scope}
+        exemptions = frozenset({("desktop-helper", "fixture-user")})
+        with patch.object(Path, "read_text", return_value="Uid:\t999\t1000\t1000\t1000\n"), \
+                patch.object(gpu_occupancy.pwd, "getpwuid") as account:
+            account.return_value = SimpleNamespace(pw_name="fixture-user")
+            self.assertEqual(self.probe(
+                {0: 0, 1: 1, 2: 2}, processes, scopes.__getitem__,
+                active={task_scope: {0}}, exemptions=exemptions,
+            ), {"0": "free", "1": "busy", "2": "busy"})
+            self.assertEqual([call.args for call in account.call_args_list], [(1000,), (1000,)])
+            account.return_value = SimpleNamespace(pw_name="other-user")
+            self.assertEqual(self.probe(
+                {0: 0}, processes, scopes.__getitem__, exemptions=exemptions,
+            ), {"0": "busy"})
+            account.side_effect = KeyError(1000)
+            self.assertEqual(self.probe(
+                {0: 0}, processes, scopes.__getitem__, exemptions=exemptions,
+            ), {"0": "busy"})
 
     def test_failed_probe_does_not_report_free(self):
         for error in (OSError("missing command"), subprocess.TimeoutExpired("nvidia-smi", 2),
@@ -176,9 +205,29 @@ class ExecutorTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "gpu_occupancy_monitor must be a boolean"):
                         executor.load_executor_config(path)
 
+    def test_gpu_exemption_config_is_loaded_for_this_node(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "executor.toml"
+            path.write_text(f'executor_name="node"\nexecutor_root_dir={json.dumps(directory)}\n'
+                            f'base_python_path={json.dumps(sys.executable)}\n'
+                            "[slurm_cpu_to_os_cpu]\n[slurm_gpu_to_cuda_device]\n0 = 0\n")
+            self.assertEqual(executor.load_executor_config(path).gpu_process_exemptions, frozenset())
+            rules = path.with_name(gpu_occupancy.GPU_EXEMPTIONS_FILENAME)
+            rules.write_text(json.dumps({"process_exemptions": [
+                {"node": "node", "process_name": "desktop-helper", "user": "fixture-user"},
+                {"node": "other-node", "process_name": "other-helper", "user": "fixture-user"},
+            ]}))
+            self.assertEqual(executor.load_executor_config(path).gpu_process_exemptions,
+                             frozenset({("desktop-helper", "fixture-user")}))
+            rules.write_text(json.dumps({"ignored_process_types": ["C+G"]}))
+            with self.assertRaisesRegex(ValueError, "ignored_process_types"):
+                executor.load_executor_config(path)
+
     def test_gpu_monitor_reports_immediately_then_every_three_seconds(self):
         async def exercise():
-            device = executor.Executor(self.config(Path("/tmp/ci")))
+            exemptions = frozenset({("desktop-helper", "fixture-user")})
+            config = replace(self.config(Path("/tmp/ci")), gpu_process_exemptions=exemptions)
+            device = executor.Executor(config)
             for job_id in (1, 2):
                 message = assigned_job(job_id, "workflow", "repo")
                 message["allocation"]["gpu_ids"] = [0]
@@ -198,6 +247,7 @@ class ExecutorTests(unittest.TestCase):
             self.assertEqual(probe.call_count, 2)
             for call in probe.call_args_list:
                 self.assertEqual(call.args, ({0: 1, 1: 0}, {"ci-job-1-101.scope": frozenset({0})}))
+                self.assertEqual(call.kwargs, {"isolated": False, "exemptions": exemptions})
             self.assertEqual([call.args[0] for call in device.send_to_submitter.await_args_list], [
                 {"type": "gpu_status", "gpus": states},
                 {"type": "gpu_status", "gpus": {"0": "unknown", "1": "unknown"}},

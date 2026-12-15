@@ -175,13 +175,17 @@ class GPU_LauncherTests(unittest.TestCase):
         self.run.assert_not_called()
 
     def test_fixedMonitorCommand(self):
-        with patch.object(launcher.pwd, "getpwuid", return_value=SimpleNamespace(pw_uid=22999, pw_gid=22999)), \
-                patch.object(Path, "is_file", return_value=True), redirect_stdout(io.StringIO()):
-            launcher.Launcher_System({"operation": "gpu_status", "command": ["ignored"]})
-        args = self.run.call_args.args[0]
-        self.assertIn("--uid=22999", args)
-        self.assertEqual(args[-3:], ["/usr/bin/nvidia-smi", "--query-compute-apps=gpu_uuid,pid",
-                                    "--format=csv,noheader,nounits"])
+        for include_names, fields in ((False, "gpu_uuid,pid"), (True, "gpu_uuid,pid,process_name")):
+            with self.subTest(include_names=include_names), \
+                    patch.object(launcher.pwd, "getpwuid", return_value=SimpleNamespace(pw_uid=22999, pw_gid=22999)), \
+                    patch.object(Path, "is_file", return_value=True), redirect_stdout(io.StringIO()) as stdout:
+                launcher.Launcher_System({"operation": "gpu_status", "command": ["ignored"],
+                                          "include_process_names": include_names})
+            args = self.run.call_args.args[0]
+            self.assertIn("--uid=22999", args)
+            self.assertEqual(args[-3:], ["/usr/bin/nvidia-smi", f"--query-compute-apps={fields}",
+                                        "--format=csv,noheader,nounits"])
+            self.assertIs(json.loads(stdout.getvalue()).get("process_names_included", False), include_names)
 
 
 class GPU_AccessTests(unittest.TestCase):
@@ -204,6 +208,24 @@ class GPU_AccessTests(unittest.TestCase):
             self.assertEqual(gpu_occupancy.check_gpu_occupancy({1: 0}, {}, isolated=True), {"1": "busy"})
             self.assertEqual(gpu_occupancy.check_gpu_occupancy({1: 0}, {}, isolated=True), {"1": "unknown"})
             self.assertTrue(monitor.call_args.kwargs["isolated"])
+
+    def test_protected_monitor_exemption_uses_only_listed_processes(self):
+        old_status = {"uuids": [_FIRST, _SECOND], "processes": f"{_FIRST}, 42\n"}
+        named_status = {**old_status, "processes": f"{_FIRST}, 42, /opt/desktop-helper\n",
+                        "process_names_included": True}
+        exemptions = frozenset({("desktop-helper", "fixture-user")})
+        replies = [json.dumps(old_status)] * 3 + [json.dumps(named_status)]
+        names = [PermissionError(), f"{_SECOND}, 42, /opt/desktop-helper\n", named_status["processes"]]
+        with patch.object(gpu_occupancy, "Launcher_Request", side_effect=replies) as monitor, \
+                patch.object(gpu_occupancy, "_query", side_effect=names) as query, \
+                patch.object(gpu_occupancy, "_process_scopes", return_value={"other"}), \
+                patch.object(Path, "read_text", return_value="Uid:\t1000\t1000\t1000\t1000\n"), \
+                patch.object(gpu_occupancy.pwd, "getpwuid", return_value=SimpleNamespace(pw_name="fixture-user")):
+            for expected in ("busy", "busy", "free", "free"):
+                self.assertEqual(gpu_occupancy.check_gpu_occupancy(
+                    {1: 0}, {}, isolated=True, exemptions=exemptions), {"1": expected})
+        self.assertEqual(query.call_count, 3)
+        self.assertEqual(monitor.call_args.args, ({"operation": "gpu_status", "include_process_names": True},))
 
     def test_childEnvironment(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(launcher, "Identity_Verify") as verify, \

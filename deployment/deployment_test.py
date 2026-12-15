@@ -170,6 +170,33 @@ class DeploymentTest(unittest.TestCase):
             self.assertTrue((environment / "pip.lock").is_file())
             self.assertTrue((environment / ".venv-ready").is_file())
 
+    def test_executor_deploys_gpu_exemption_rules_and_preserves_local_copy(self):
+        root = self.root / "executor"
+        source = self.config / "gpu-occupancy-exemptions.json"
+        target = root / "executor" / source.name
+        args = ("executor", "--node", "node-a", "--root", root, "--python", sys.executable,
+                "--config-dir", self.config)
+        source.write_text('{"ignored_process_types":["C"]}\n')
+        result = self.run_deploy(*args, check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(source.name, result.stderr)
+        self.assertFalse(root.exists())
+
+        rules = {"ignored_process_types": ["G"], "process_exemptions": [
+            {"node": "node-a", "process_name": "desktop-helper", "user": "fixture-user"},
+        ]}
+        source.write_text(json.dumps(rules))
+        self.run_deploy(*args)
+        self.assertEqual(json.loads(target.read_text()), rules)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        source.unlink()
+        self.run_deploy(*args)
+        self.assertEqual(json.loads(target.read_text()), rules)
+        rules["process_exemptions"].clear()
+        source.write_text(json.dumps(rules))
+        self.run_deploy(*args)
+        self.assertEqual(json.loads(target.read_text()), rules)
+
     def test_native_executor_installs_separately_without_controller_credentials(self):
         root = self.root / "slurm executor"
         (self.config / "slurm.toml").write_text(

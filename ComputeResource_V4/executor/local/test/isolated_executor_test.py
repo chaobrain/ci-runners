@@ -150,7 +150,8 @@ class _Executor_IsolationTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(executor.asyncio, "sleep", side_effect=asyncio.CancelledError), \
                 self.assertRaises(asyncio.CancelledError):
             await device.report_gpu_occupancy()
-        check.assert_called_once_with(device.config.slurm_gpu_to_cuda_device, {unit: frozenset({1})}, isolated=True)
+        check.assert_called_once_with(device.config.slurm_gpu_to_cuda_device, {unit: frozenset({1})},
+                                      isolated=True, exemptions=frozenset())
         with patch.object(executor, "confirm_scope_stopped") as confirm, patch.object(executor, "Launcher_Request") as grant:
             await device.monitor_job_worker(job)
         process.terminate.assert_called_once()

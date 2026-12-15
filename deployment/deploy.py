@@ -160,6 +160,8 @@ def prepare_executor(bundle: Path, config: Path, node: str) -> None:
     copy_executor_programs(bundle)
     copy_files(EXECUTOR / "test", bundle / "test", ("executor_test.py", "stage3_executor_test.py"))
     copy_files(node_file.parent, bundle / "nodes", (node_file.name,))
+    exemptions = config / "gpu-occupancy-exemptions.json"
+    copy_local_config(exemptions, bundle / exemptions.name)
 
 
 def Executor_DeploySlurm(config_path: Path, pool_name: str, root=None, python=None) -> int:

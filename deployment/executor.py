@@ -7,6 +7,7 @@ import os
 import shlex
 import shutil
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -147,9 +148,14 @@ def deploy_executor(args):
         if not (bundle_path / name).is_file():
             raise FileNotFoundError(f"Missing executor bundle file: {name}")
     from executor import Executor_ParseConfig
+    from gpu_occupancy import GPU_EXEMPTIONS_FILENAME, GPU_LoadExemptions
 
     config_text = _executor_render_config(runtime_settings, template_text)
     Executor_ParseConfig(tomllib.loads(config_text))
+    bundled_exemptions = bundle_path / GPU_EXEMPTIONS_FILENAME
+    installed_exemptions = executor_dir / GPU_EXEMPTIONS_FILENAME
+    install_exemptions = bundled_exemptions.exists()
+    GPU_LoadExemptions(bundled_exemptions if install_exemptions else installed_exemptions, args.node)
     copy_deployment_source(bundle_path, source_path)
     executor_dir.mkdir(parents=True, exist_ok=True)
     (executor_root / "ci_task").mkdir(exist_ok=True)
@@ -161,6 +167,12 @@ def deploy_executor(args):
 
     for name in EXECUTOR_PROGRAMS:
         shutil.copy2(bundle_path / name, executor_dir / name)
+    if install_exemptions:
+        with tempfile.TemporaryDirectory(dir=executor_dir, prefix=".gpu-exemptions-") as staging:
+            staged = Path(staging) / GPU_EXEMPTIONS_FILENAME
+            shutil.copyfile(bundled_exemptions, staged)
+            staged.chmod(0o600)
+            staged.replace(installed_exemptions)
     config_path.write_text(config_text, encoding="utf-8")
     write_executor_launcher(executor_dir / "run.sh", runtime_settings["base_python_path"])
     print(f"Executor installed: {executor_dir}")

@@ -127,7 +127,7 @@ def _gpu_service(account, arguments, *, properties=(), payload=b"", timeout=5):
                           check=True, timeout=timeout + 1).stdout
 
 
-def _gpu_diagnostics(operation, identity, caller, scope):
+def _gpu_diagnostics(operation, identity, caller, scope, *, include_process_names=False):
     if not Path("/sys/fs/cgroup/cgroup.controllers").is_file():
         raise RuntimeError("GPU isolation requires unified cgroup v2")
     devices = _gpu_inventory()
@@ -143,9 +143,12 @@ def _gpu_diagnostics(operation, identity, caller, scope):
                          properties=properties, payload=json.dumps(list(devices.values())).encode())
         result["identity"] = identity
     else:
+        fields = "gpu_uuid,pid,process_name" if include_process_names else "gpu_uuid,pid"
         result["processes"] = _gpu_service(
-            pwd.getpwuid(caller), ["/usr/bin/nvidia-smi", "--query-compute-apps=gpu_uuid,pid",
+            pwd.getpwuid(caller), ["/usr/bin/nvidia-smi", f"--query-compute-apps={fields}",
                                   "--format=csv,noheader,nounits"], timeout=2).decode()
+        if include_process_names:
+            result["process_names_included"] = True
     print(json.dumps(result))
     return 0
 
@@ -322,7 +325,8 @@ def Launcher_System(request):
         if ci_uid == caller or any(entry["uid"] == ci_uid for entry in trusted.values()):
             raise PermissionError("CI account must be separate from the executor and submitters")
         if operation in ("gpu_probe", "gpu_status"):
-            return _gpu_diagnostics(operation, ci_identity, caller, scope)
+            return _gpu_diagnostics(operation, ci_identity, caller, scope,
+                                    include_process_names=request.get("include_process_names") is True)
     else:
         trusted = json.loads(_ACCOUNTS.read_bytes())
     ci = request.get("ci", False)

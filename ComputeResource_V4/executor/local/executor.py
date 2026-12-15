@@ -20,11 +20,12 @@ import tarfile
 import tempfile
 import tomllib
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from time import monotonic, time
 
-from gpu_occupancy import GPU_STATUS_INTERVAL, GPU_ConfiguredIndices, check_gpu_occupancy
+from gpu_occupancy import (GPU_EXEMPTIONS_FILENAME, GPU_STATUS_INTERVAL, GPU_ConfiguredIndices,
+                           GPU_LoadExemptions, check_gpu_occupancy)
 from job_worker import ScopeCleanupError, confirm_scope_stopped, job_scope_name, monotonic_deadline, write_job_test_inputs
 from shared_direct import SharedDirect_Start, SharedDirect_Stop
 from compute_launcher import Identity_Verify, Launcher_Request
@@ -49,6 +50,7 @@ class ExecutorConfig:
     service_log_max_records: int = 100000
     compute_mode: str = "user_uid"
     gpu_isolation: bool = False
+    gpu_process_exemptions: frozenset[tuple[str, str]] = frozenset()
 
     def __post_init__(self):
         if type(self.gpu_isolation) is not bool:
@@ -236,9 +238,12 @@ class AdmissionQueue:
 
 
 def load_executor_config(path):
-    with Path(path).open("rb") as stream:
+    path = Path(path)
+    with path.open("rb") as stream:
         settings = tomllib.load(stream)
-    return Executor_ParseConfig(settings)
+    config = Executor_ParseConfig(settings)
+    exemptions = GPU_LoadExemptions(path.with_name(GPU_EXEMPTIONS_FILENAME), config.executor_name)
+    return replace(config, gpu_process_exemptions=exemptions)
 
 
 def Executor_ParseConfig(settings):
@@ -1093,10 +1098,10 @@ class Executor:
                     and (not job.shared_direct or job.worker_scope)
                 }
                 try:
-                    if self.config.gpu_isolation:
-                        states = await asyncio.to_thread(check_gpu_occupancy, mapping, active_scopes, isolated=True)
-                    else:
-                        states = await asyncio.to_thread(check_gpu_occupancy, mapping, active_scopes)
+                    states = await asyncio.to_thread(
+                        check_gpu_occupancy, mapping, active_scopes,
+                        isolated=self.config.gpu_isolation, exemptions=self.config.gpu_process_exemptions,
+                    )
                 except Exception:
                     # An unexpected local probe failure must not stop CI execution.
                     states = {str(index): "unknown" for index in mapping}

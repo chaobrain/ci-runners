@@ -1,0 +1,13 @@
+# Actual permission tables contain credential digests and grants.
+*.json
+*.usage.jsonl
+*.lock
+# Python-generated files.
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+config/
+.permissions.pending
+.netrc
+_netrc

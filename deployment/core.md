@@ -8,10 +8,10 @@
 
 升级前等在途任务完成。重新部署 Core 会保留已有的运行配置值，需核对运行目录中的 `runner/submitter/controller.toml`。两端模式不匹配时，Core 在发送源码前拒绝派发普通算例。
 
-权限服务须支持 `query_execution_permission`，已有用户需补齐 `identity`。两池共用 `controller.toml` 的 `[compute.users.<用户名>]` 交付配置。省略交付参数时报告只留在 Core，无需配置以下项目。
+授予 Compute 权限时必须提供 `identity`。控制器通过 `query_execution_permission` 取得平台 `user_id` 和 Linux 身份。两池共用 `controller.toml` 的 `[compute.users.<user_id>]` 交付配置。省略交付参数时报告只留在 Core，无需配置以下项目。
 
 ```toml
-[compute.users.example]
+[compute.users.u000001]
 result_roots = ["/shared/results/example"]
 ssh_target = "receiver.example.invalid"
 ssh_result_root = "/receiver/results/example"
@@ -62,11 +62,11 @@ ci_runner_core/
 
 在提交器的 `runner/submitter/controller.toml` 配置实际设备的 SSH 目标和执行器根目录。私钥保留在控制器，公钥授权给对应执行器账户；部署不复制私钥。再次部署保留已有设备连接配置。
 
-启用普通算例前，单独部署并启动权限服务；开发环境默认地址为 `http://127.0.0.1:8765/compute/permission`，正式服务地址可在`controller.toml` 的 `[compute]` 中修改。源码布局中的权限服务默认读取仓库根目录的 `config/permissions.json`，也可通过 `--permissions` 指定权限表；权限表不随本目录导出或安装。旧版控制器本地 `token_sha256` 必须迁移至权限服务并从控制器配置及以前的部署副本移除，非凭据配置继续保留。部署工具拒绝复制含旧凭据的算例配置，不会自动改写真实用户数据。升级前应核对原有普通算例已经停止并完成清理。
+启用普通算例前，先启动独立的权限服务。默认地址为 `http://127.0.0.1:8765/compute/permission`，跨机部署须在 `[compute]` 设置 HTTPS 的 `permission_server_url`。用户表 `users.json` 与授权表 `permissions.json` 放在权限服务自己的 `config/`，不随控制器安装。结果交付设置和 Slurm 账号映射由平台用户 ID 索引。
 
 算例服务使用独立 TLS/TCP 监听：`listen_host` 需填控制机固定本机 IP，`listen_port` 默认为 8766（不是 Slurm 的 `--port`）；`tls_cert_file` 和 `tls_key_file` 必须指向实际可读取的绝对路径。证书需匹配用户客户端连接所用的 IP 或域名。TLS 私钥由管理员保存在控制机，不随部署包分发。已有 Unix 算例配置必须显式移除 `socket_path`，填写上述 TCP/TLS 配置后再同步更新程序；安装器会预检而不会自动覆盖已有运行配置。CI 仍通过独立的本机 Unix Socket。
 
-在普通用户环境先启动 `runner/submitter/run-slurm.sh`，等待 `READY`，再启动 `runner/submitter/run-submitter.sh`。控制 Runner 按 `source/runner/README.md` 说明独立注册和启动。管理 `status` 使用管理员个人 Token，CI 提交仍不依赖权限服务。
+在普通用户环境先启动 `runner/submitter/run-slurm.sh`，等待 `READY`，再启动 `runner/submitter/run-submitter.sh`。控制 Runner 按 `source/runner/README.md` 说明独立注册和启动。管理 `status` 使用管理员的 `~/.netrc` 账号和密码，CI 提交仍不依赖权限服务。
 
 首次从旧的平铺目录切换时，使用控制器安装命令更新启动脚本。后续在已安装的 `source/` 下也可以独立运行 `python3 deploy.py --root <core_root> --map-store-only`，更新控制器的程序文件、客户端和测试映射工具。此命令同样要求先迁移已启用的普通算例运行配置。常驻服务在下次启动时加载新版本。
 

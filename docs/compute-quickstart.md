@@ -1,6 +1,6 @@
 # ComputeResource 作业速查
 
-从刚拉取的仓库开始，下面用私有池的 1 核 CPU 作业跑通首次提交。请先确认管理员已开通你的 CS 账号和私有池额度，并提供含个人 Token 的 `compute_client.toml` 和公共 CA 证书 `controller-ca.pem`。**仓库不包含个人凭据和实际部署的证书。**
+从刚拉取的仓库开始，下面用私有池的 1 核 CPU 作业跑通首次提交。请先确认管理员已开通你的 CS 账号和私有池额度，并提供平台用户名、密码、`compute_client.toml` 和公共 CA 证书 `controller-ca.pem`。**仓库不包含个人凭据和实际部署的证书。**
 
 ## 1. 准备客户端
 
@@ -23,7 +23,7 @@ python3 -c 'import ComputeResource as CS; print(CS.__file__)'
 
 ### 1.2 初始化连接和个人凭据
 
-个人连接参数和 Token 合并在一个 TOML 中，公开 CA 证书独立存放。下面假设两个文件保存在 `~/Downloads/compute/`。首次安装时执行：
+个人连接参数存入 TOML，公开 CA 证书单独存放。以下命令假设这两个文件位于 `~/Downloads/compute/`。
 
 ```bash
 bundle="$HOME/Downloads/compute"
@@ -33,13 +33,20 @@ install -m 600 "$bundle/compute_client.toml" "$cfg/compute_client.toml"
 install -m 644 "$bundle/controller-ca.pem" "$cfg/controller-ca.pem"
 ```
 
-如果管理员仅提供连接参数、Token 和 CA 证书，可用[客户端模板](../templates/client/compute_client.toml.example)填写 `~/.config/compute/compute_client.toml`。将权限设为 `0600`，不要把配置放入任务源码或交给其他用户。
+如果管理员仅提供连接参数和 CA 证书，可用[客户端模板](../templates/client/compute_client.toml.example)填写 `~/.config/compute/compute_client.toml`。将权限设为 `0600`，不要把配置放入任务源码或交给其他用户。
 
 ```toml
-controller_host = "CONTROLLER_HOST"
+controller_host = "server.example.invalid"
 controller_port = 8766
 tls_ca_file = "controller-ca.pem"
-token = "<个人 Token>"
+```
+
+在 `~/.netrc` 中添加与 `controller_host` 完全匹配的条目。主机名不带端口。使用权限服务登记的用户名和签发的密码，PyPI 使用同一主机名时共用此条目。将 TOML 和 `.netrc` 的权限都设为 `0600`。TOML 不再接受 `token`。
+
+```text
+machine server.example.invalid
+login example-user
+password REPLACE_WITH_ISSUED_PASSWORD
 ```
 
 相对证书路径以 TOML 所在目录为准。`127.0.0.1` 指提交机自身。`templates/controller/controller.toml.example` 是服务端监听配置，不能用作客户端配置。

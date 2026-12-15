@@ -104,6 +104,8 @@ class DeploymentTest(unittest.TestCase):
         for template in (REPO / "templates").glob("*/*.example"):
             shutil.copy2(template, self.config / template.name)
         # These actual files are owned by their own services, not the core installer.
+        (self.config / "users.json").write_text("{}\n")
+        (self.config / ".netrc").write_text("private-fixture\n")
         (self.config / "permissions.json").write_text("{}\n")
         (self.config / "compute_client.toml").write_text('token = "private-fixture"\n')
         (self.config / "compute_submitter.toml").write_text('token = "legacy-fixture"\n')
@@ -118,7 +120,8 @@ class DeploymentTest(unittest.TestCase):
         for path in ("runner/submitter/compute_server.toml", "runner/submitter/compute_submitter.toml",
                      "source/compute_submitter.toml", "runner/submitter/slurm.toml",
                      "gitrunner/runner.toml", "gitrunner/runner.conf", "gitrunner/proxy.toml", "source/permissions.json",
-                     "source/compute_client.toml", "runner/submitter/permissions.json", "runner/submitter/compute_client.toml"):
+                     "source/compute_client.toml", "source/users.json", "source/.netrc", "runner/submitter/users.json",
+                     "runner/submitter/.netrc", "runner/submitter/permissions.json", "runner/submitter/compute_client.toml"):
             self.assertFalse((controller / path).exists())
 
     def test_installed_pool_config_takes_precedence_over_unused_source(self):
@@ -489,7 +492,7 @@ class DeploymentTest(unittest.TestCase):
         self.addCleanup(permissions.close)
         tls = TLSFixture(self.root)
         client_config = self.root / "compute_client.toml"
-        tls.client_write(client_config, token=token)
+        tls.client_write(client_config, login="example", password=token)
         (controller / "controller.toml").write_text(
             "poll_interval = 0.02\n" + settings + tls.server_config() + f'permission_server_url = "{permissions.url}"\n'
         )
@@ -559,7 +562,7 @@ class DeploymentTest(unittest.TestCase):
                     else:
                         self.assertEqual(messages[0]["type"], "submitted")
                         self.assertEqual((registration["source"], registration["task_ids"]), ("ci", ["ci-shard"]))
-                self.assertEqual(permissions.requests, [{"type": "query_execution_permission", "token": token}])
+                self.assertEqual(permissions.requests, [{"type": "query_execution_permission", "login": "example", "password": token}])
             finally:
                 daemon.terminate()
                 daemon.wait(timeout=5)

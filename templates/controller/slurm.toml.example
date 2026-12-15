@@ -11,7 +11,7 @@ base_python_path = "/path/to/python3"
 
 # Each account is dedicated to one authenticated Compute user in this Slurm.
 # [pools.institution.compute_accounts]
-# compute_user = "dedicated_account"
+# u000001 = "dedicated_account"  # platform user_id
 
 [pools.institution.partitions.c_2T]
 cpus = 36

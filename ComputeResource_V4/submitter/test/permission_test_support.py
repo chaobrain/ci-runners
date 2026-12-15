@@ -26,7 +26,8 @@ def Fixture_ComputeServer(scheduler, path):
 class TLSFixture:
     """Generate a loopback-only TLS identity for isolated protocol tests."""
     def __init__(self, root):
-        directory = Path(root) / "test-tls"
+        self.home = Path(root)
+        directory = self.home / "test-tls"
         directory.mkdir(mode=0o700)
         self.cert_file = directory / "certificate.pem"
         self.key_file = directory / "key.pem"
@@ -45,14 +46,16 @@ class TLSFixture:
                 f'tls_cert_file = {json.dumps(str(self.cert_file))}\n'
                 f'tls_key_file = {json.dumps(str(self.key_file))}\n')
 
-    def client_config(self, port=None, *, token="token-fixture"):
+    def client_config(self, port=None):
         return (f'controller_host = "127.0.0.1"\ncontroller_port = {self.port if port is None else port}\n'
-                f'tls_ca_file = {json.dumps(str(self.ca_file))}\n'
-                f'token = {json.dumps(token)}\n')
+                f'tls_ca_file = {json.dumps(str(self.ca_file))}\n')
 
-    def client_write(self, path, *, token="token-fixture", port=None):
+    def client_write(self, path, *, login="alice", password="token-fixture", port=None):
         path.touch(mode=0o600)
-        path.write_text(self.client_config(port, token=token))
+        path.write_text(self.client_config(port))
+        credentials = self.home / ".netrc"
+        credentials.touch(mode=0o600)
+        credentials.write_text(f"machine 127.0.0.1 login {login} password {password}\n")
 
     def client_context(self):
         return ssl.create_default_context(cafile=str(self.ca_file))
@@ -102,15 +105,18 @@ class PermissionFixture:
             def do_POST(self):
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 fixture.requests.append(request)
-                policy = fixture.policies.get(request.get("token"))
+                policy = fixture.policies.get(request.get("password"))
+                if policy and request.get("login") != policy["user"]:
+                    policy = None
                 status = 200
-                expected = {"type", "token"}
+                expected = {"type", "login", "password"}
                 operation = request.get("type")
                 if operation == "query_user_permission":
                     expected.add("user_id")
                 if operation in ("query_compute_permission", "query_user_permission", "query_execution_permission") and "pool" in request:
                     expected.add("pool")
                 if operation == "report_compute_usage":
+                    expected = {"type", "token"}
                     expected.update({"user", "source", "pool", "workflow_id", "task_id", "job_id",
                                      "resources", "elapsed_seconds"})
                 if self.path != "/compute/permission" or set(request) != expected:
@@ -118,15 +124,15 @@ class PermissionFixture:
                 elif fixture.unavailable:
                     status, result = 503, {"error": "permission_service_unavailable"}
                 elif operation in ("query_compute_permission", "query_execution_permission"):
-                    result = effective(policy, request) if policy is not None else {"authenticated": False, "error": "invalid_token"}
+                    result = effective(policy, request) if policy is not None else {"authenticated": False, "error": "invalid_credentials"}
                     if policy and operation == "query_execution_permission":
                         result["identity"] = Fixture_Identity()
                 elif request["type"] == "query_status_permission":
                     result = ({"accepted": True} if policy and policy["role"] == "admin" else
-                              {"accepted": False, "error": "permission_denied" if policy else "invalid_token"})
+                              {"accepted": False, "error": "permission_denied" if policy else "invalid_credentials"})
                 elif request["type"] == "query_user_permission":
                     if not policy or policy["role"] != "admin":
-                        result = {"accepted": False, "error": "permission_denied" if policy else "invalid_token"}
+                        result = {"accepted": False, "error": "permission_denied" if policy else "invalid_credentials"}
                     else:
                         target = next((row for row in fixture.policies.values() if row["user"] == request["user_id"]), None)
                         result = ({"accepted": True, "requester": policy["user"],
@@ -139,7 +145,7 @@ class PermissionFixture:
                             fixture.usage_records.append(record)
                         result = {"accepted": True}
                     else:
-                        result = {"accepted": False, "error": "permission_denied" if policy else "invalid_token"}
+                        result = {"accepted": False, "error": "permission_denied" if policy else "invalid_credentials"}
                 else:
                     status, result = 400, {"error": "invalid_request"}
                 body = json.dumps(result).encode()

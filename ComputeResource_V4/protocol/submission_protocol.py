@@ -3,6 +3,7 @@ import asyncio
 from dataclasses import dataclass, field
 import ipaddress
 import json
+import netrc
 import os
 from pathlib import Path
 import re
@@ -69,7 +70,7 @@ def validate_control_request(request):
     if not isinstance(action, str) or action not in CONTROL_FIELDS:
         raise ValueError("invalid compute control request")
     required, optional = CONTROL_FIELDS[action]
-    required = required | {"type", "token"}
+    required = required | {"type", "login", "password"}
     if not required <= request.keys() <= required | optional:
         raise ValueError("invalid compute control request")
     if "pool" in request:
@@ -80,7 +81,7 @@ def validate_control_request(request):
 
 
 def validate_submit_request(request):
-    if (not isinstance(request, dict) or set(request) != {"type", "token", "workflow_context", "task_list"}
+    if (not isinstance(request, dict) or set(request) != {"type", "login", "password", "workflow_context", "task_list"}
             or request["type"] != "submit_compute"):
         raise ValueError("expected a compute submission")
 
@@ -177,7 +178,24 @@ class Local_Config:
     controller_host: str
     controller_port: int
     tls_context: ssl.SSLContext
-    token: str = field(repr=False)
+    login: str
+    password: str = field(repr=False)
+
+
+def Local_Credentials(host: str) -> tuple[str, str]:
+    """Require an explicit, private machine record. Never fall back to default."""
+    path = Path.home() / ".netrc"
+    try:
+        info = path.stat()
+        if (not stat.S_ISREG(info.st_mode) or
+                os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077)):
+            raise ValueError(".netrc must be a user-owned private file (chmod 600)")
+        entry = netrc.netrc(str(path)).hosts.get(host)
+    except (OSError, netrc.NetrcParseError, UnicodeError):
+        raise ValueError("missing or invalid ~/.netrc") from None
+    if not entry or not entry[0].strip() or not entry[2].strip() or host == "default":
+        raise ValueError("missing login or password for controller_host in ~/.netrc")
+    return entry[0], entry[2]
 
 
 def Local_config_settings(config_path: Path) -> dict:
@@ -195,11 +213,8 @@ def Local_config_settings(config_path: Path) -> dict:
 
     if {"socket_path", "controller_socket_path"} & settings.keys():
         raise ValueError("legacy compute socket configuration: migrate to controller_host, controller_port and tls_ca_file")
-    if set(settings) - {"controller_host", "controller_port", "tls_ca_file", "token"}:
+    if set(settings) - {"controller_host", "controller_port", "tls_ca_file"}:
         raise ValueError("unknown compute client configuration field")
-    token = settings.get("token")
-    if not isinstance(token, str) or not token.strip():
-        raise ValueError("compute client token is required")
     host = settings.get("controller_host")
     if (not isinstance(host, str) or not host or host == "*"
             or any(char.isspace() or char in "/\\\0" for char in host)):
@@ -233,7 +248,7 @@ def Local_config_read(config_path: Path) -> Local_Config:
         raise ValueError("invalid tls_ca_file") from error
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.hostname_checks_common_name = False
-    return Local_Config(settings["controller_host"], port, context, settings["token"])
+    return Local_Config(settings["controller_host"], port, context, *Local_Credentials(settings["controller_host"]))
 
 
 def Compute_Connect(config: Local_Config) -> ssl.SSLSocket:

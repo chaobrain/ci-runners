@@ -227,10 +227,10 @@ def export_layout(root: Path) -> None:
             "gpu-occupancy-exemptions.json.example",
         ))
         copy_files(_TEMPLATES / "permission_server", roles / "server/permission_server",
-                   ("permissions.json.example", "permissions.accounts.json.example"))
+                   ("permissions.json.example", "users.json.example"))
         copy_files(PROTOCOL, local, ("submission_protocol.py",))
         shutil.copy2(COMPUTE_CLIENT / "compute_client.py", local / "compute_submitter.py")
-        shutil.copy2(_TEMPLATES / "client/compute_client.toml.example", local)
+        copy_files(_TEMPLATES / "client", local, ("compute_client.toml.example", "netrc.example"))
         shutil.copy2(REPO / "deployment/local-server.md", local / "README.md")
         shutil.copy2(REPO / "deployment/layout.md", roles / "README.md")
         # Publish dependencies before entry points, using the full role-relative path.

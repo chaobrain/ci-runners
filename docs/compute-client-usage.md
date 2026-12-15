@@ -11,13 +11,18 @@ python3 -m pip install .
 从[客户端模板](../templates/client/compute_client.toml.example)创建 `~/.config/compute/compute_client.toml`，文件权限设为 `0600`。控制器地址须与 TLS 证书中的地址一致。`tls_ca_file` 可以是绝对路径，也可以相对于配置文件所在目录。
 
 ```toml
-controller_host = "CONTROLLER_HOST"
+controller_host = "server.example.invalid"
 controller_port = 8766
 tls_ca_file = "controller-ca.pem"
-token = "<个人 Token>"
 ```
 
-每位用户填写自己的 `token`。从旧配置迁移时，使用原 `~/.netrc` 中对应 Compute 主机的 `password`，不需要 `login`。客户端不再读取 `.netrc`。
+在 `~/.netrc` 中添加与 `controller_host` 完全匹配的条目。主机名不带端口。使用权限服务登记的用户名和签发的密码，PyPI 使用同一主机名时共用此条目。将 TOML 和 `.netrc` 的权限都设为 `0600`。TOML 不再接受 `token`。
+
+```text
+machine server.example.invalid
+login example-user
+password REPLACE_WITH_ISSUED_PASSWORD
+```
 
 SDK、源码版和交付版 CLI 共用默认路径。显式传入的 SDK `config=` 或 CLI `--config` 优先于 `COMPUTE_CLIENT_CONFIG` 环境变量，二者都未设置时使用默认路径。个人配置放在任务源码目录之外。
 

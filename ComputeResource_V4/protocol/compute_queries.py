@@ -714,10 +714,10 @@ async def query_status(scheduler, permission_client, request):
     if permission_client is None:
         return {"type": "status", "success": False, "error": "permission service unavailable"}
     try:
-        await permission_client.query_status(request["token"])
+        await permission_client.query_status(request["login"], request["password"])
     except READ_ERRORS as exc:
         error = str(exc)
-        if error not in {"invalid_token", "permission_denied", "invalid permission response",
+        if error not in {"invalid_credentials", "permission_denied", "invalid permission response",
                          "permission service unavailable"}:
             error = "permission service unavailable"
         return {"type": "status", "success": False, "error": error}

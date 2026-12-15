@@ -92,7 +92,7 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
 
     async def request(self, type_, token="alice-token", **fields):
         writer = MemoryWriter()
-        await self.submitter.handle_control({"type": type_, "token": token, **fields}, writer)
+        await self.submitter.handle_control({"type": type_, "login": self.permission.policies.get(token, {}).get("user", "unknown"), "password": token, **fields}, writer)
         self.assertEqual(len(writer.messages), 1)
         return writer.messages[0]
 
@@ -124,13 +124,13 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         calls = len(self.slurm.calls)
         for action, args in (("query_task", {"task_id": "task-0"}), ("query_queue", {}), ("query_workflow", {})):
             for token in ("alice-token", "admin-token"):
-                with self.assertRaisesRegex(ValueError, "unknown compute workflow"):
+                with self.assertRaisesRegex(ValueError, "unknown compute workflow" if token == "alice-token" else "permission_denied"):
                     await self.request(action, token, workflow_id=other.workflow_id, **args)
         self.assertEqual(len(self.slurm.calls), calls)
-        with self.assertRaisesRegex(ValueError, "invalid_token"):
+        with self.assertRaisesRegex(ValueError, "invalid_credentials"):
             await self.request("query_task", "invalid", workflow_id=ident, task_id="task-0")
-        disabled = await self.request("query_workflow", "disabled-token")
-        self.assertEqual(len(disabled["workflows"]), 1)
+        with self.assertRaisesRegex(ValueError, "permission_denied"):
+            await self.request("query_workflow", "disabled-token")
 
     async def test_unknown_priority_is_null_not_fake_position(self):
         workflow = self.register()
@@ -191,11 +191,9 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         again = (await self.request("query_user_status"))["nodes"][0]["gpu"]["devices"]
         self.assertEqual(again[3]["state"], "unknown")
         calls = len(self.slurm.calls)
-        disabled = await self.request("query_user_status", "disabled-token")
-        self.assertFalse(disabled["compute_enabled"])
-        self.assertEqual(disabled["nodes"], [])
-        self.assertEqual(disabled["user_task_count"], 2)
-        self.assertEqual(self.slurm.calls[calls:], [self.slurm.PENDING])
+        with self.assertRaisesRegex(ValueError, "permission_denied"):
+            await self.request("query_user_status", "disabled-token")
+        self.assertEqual(len(self.slurm.calls), calls)
 
     def completed(self, user, *, timestamp=True):
         workflow = self.register(user)
@@ -263,7 +261,7 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["permission"]["user"], "alice")
         self.assertEqual(result["permission"]["max_task_minutes"], 1440)
         self.assertEqual(self.permission.requests[-1], {"type": "query_user_permission",
-                                                        "token": "admin-token", "user_id": "alice"})
+                                                        "login": "admin", "password": "admin-token", "user_id": "alice"})
         self.assertEqual(result["status"]["user"], "alice")
         self.assertIn(active.workflow_id, [row["workflow_id"] for row in result["active_workflows"]])
         self.assertEqual([row["workflow_id"] for row in result["history"]["workflows"]], expected[:1])

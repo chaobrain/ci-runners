@@ -60,7 +60,7 @@ class TaskControlTest(LocalComputeCase):
         return self.core.workflows_by_id[ack["workflow_id"]], reader, writer, package
 
     async def task_control(self, wf, action, task="task-1", name="alice"):
-        response, _, _ = await self.open_request({"type": action, "token": self.tokens[name],
+        response, _, _ = await self.open_request({"type": action, "login": name, "password": self.passwords[name],
                                                   "workflow_id": wf.workflow_id, "task_id": task})
         return response
 
@@ -78,7 +78,7 @@ class TaskControlTest(LocalComputeCase):
         wf, reader, writer, package = await self.batch(upload=False)
         for action in ("query_task", "cancel_task"):
             self.assertIs((await self.task_control(wf, action, name="bob")).get("accepted"), False)
-        denied, _, _ = await self.open_request({"type": "attach", "workflow_id": wf.workflow_id, "token": self.tokens["bob"]})
+        denied, _, _ = await self.open_request({"type": "attach", "workflow_id": wf.workflow_id, "login": "bob", "password": self.passwords["bob"]})
         self.assertFalse(denied["accepted"])
         query = await self.cli("query", wf.workflow_id, "task-1")
         out, err = await query.communicate()
@@ -406,7 +406,7 @@ class TaskControlTest(LocalComputeCase):
             pass
         old_terminal.touch()
         await wait_for(two.exists)
-        request = {"type": "attach", "workflow_id": wf.workflow_id, "token": self.tokens["alice"]}
+        request = {"type": "attach", "workflow_id": wf.workflow_id, "login": "alice", "password": self.passwords["alice"]}
         ack, stream, _ = await self.open_request(request)
         self.assertEqual(ack["type"], "attached")
         terminal = await self.cli("attach", wf.workflow_id)

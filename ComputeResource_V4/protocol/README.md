@@ -2,7 +2,7 @@
 
 本文以当前目录下的实现为准，记录 Compute（普通算例）与 CI 提交服务对外可用的操作、请求参数、权限要求及 JSON 返回格式，供 CLI 及其他客户端对接参考。
 
-示例中的 Token、用户、节点、路径、ID、资源数量及时间均为虚构示例，不代表实际集群配置。JSON 示例为便于阅读而换行，在线路上传输时应编码成单行。
+示例中的登录名、密码、用户、节点、路径、ID、资源数量及时间均为虚构示例，不代表实际集群配置。JSON 示例为便于阅读而换行，在线路上传输时应编码成单行。
 
 ### 机构 Slurm 算力池（可选）
 
@@ -17,7 +17,7 @@
 管理员可通过 Compute TLS/TCP 入口在线调整机构平台分区额度：
 
 ```json
-{"type":"set_pool_capacity","token":"<admin_token>","pool":"example","partition":"gpu","cpu_limit":12,"memory_limit_mib":24576,"gpu_limit":3}
+{"type":"set_pool_capacity","login": "example-admin", "password": "<PASSWORD>","pool":"example","partition":"gpu","cpu_limit":12,"memory_limit_mib":24576,"gpu_limit":3}
 ```
 
 响应为 `{"type":"pool_capacity","pool":"example","partition":"gpu","cpu_limit":12,"memory_limit_mib":24576,"gpu_limit":3}`；CLI 为 `set-pool-capacity example gpu 12 24576 3`。该操作保存到控制器的 `slurm.toml`，不修改机构 Slurm 配置，也不取消已提交任务。
@@ -33,7 +33,7 @@
 | Compute 控制端 | TLS 加密的 TCP，监听 Compute 配置的固定本机 IP（`listen_host`）和端口（`listen_port`，默认 8766） | 算例提交、任务与资源查询、取消、接回终端及管理员操作 |
 | Compute 用户端 | [compute_client.py](../compute_client/compute_client.py) 直接连接个人配置中的 `controller_host`、`controller_port`，使用 `tls_ca_file` 验证控制器 | 所有用户算例操作，无需本地转发进程 |
 | CI 控制端 | `<core_root>/runner/submitter/submitter.sock` | CI workflow 提交、取消，以及经过管理员认证的 `status` |
-| 权限服务 | 独立服务，由控制端的 [permission_client.py](../submitter/permission_client.py) 调用 | 认证个人 Token，获取有效权限；不是本目录提供的 socket 操作，不提供权限修改接口 |
+| 权限服务 | 独立服务，由控制端的 [permission_client.py](../submitter/permission_client.py) 调用 | 校验平台账号和密码，返回有效权限。权限修改由权限服务的 `/user/permission` 入口处理 |
 
 两个控制端由 [controller.py](../submitter/controller.py) 启动，共享一个调度器；Compute 的 TLS/TCP 入口仅在配置启用时存在；CI 仍使用权限为 `0600` 的本机 Unix Socket。连接到任一入口不等于获得管理员权限。Compute 的 TCP 入口必须验证 TLS 服务器证书及主机名，不提供明文连接。
 
@@ -42,7 +42,7 @@
 - 使用 UTF-8 JSON Lines（JSONL / NDJSON）：每条消息为一个 JSON object，末尾必须有一个 LF（`\n`）。不使用 HTTP 路径、HTTP 状态码或 JSON-RPC。
 - 控制端读取 JSON 行的限制为 64 MiB（`JSON_LINE_LIMIT`）。
 - Compute 连接的 TLS 握手超时为 10 秒，首条 JSON 请求须在 30 秒内收到；源码包大小上限 `max_package_bytes` 默认 1 GiB，上传空闲超过 60 秒失败。这些限制不等同于任务运行时长限制。
-- Compute 的控制请求统一包含 `type`（操作名）和 `token`（个人凭据字符串），其余字段由 `CONTROL_FIELDS` 定义。必须提供必填字段，不允许额外的未知顶层字段。
+- Compute 的控制请求统一包含 `type`（操作名）、`login` 和 `password`（个人凭据字符串），其余字段由 `CONTROL_FIELDS` 定义。必须提供必填字段，不允许额外的未知顶层字段。
 - 每个连接发送一条操作请求；普通查询或控制操作返回一个 JSON object，随后关闭连接。提交和 `attach` 使用持续事件流；提交源码时还有原始二进制数据阶段，具体见下文。
 - `workflow_id`、`task_id`、`user_id` 等标识需满足 `[A-Za-z0-9_.-]+`，且不能是 `.` 或 `..`；须使用服务端返回或合法配置中的实际值。
 - 内存字段名带 `_mib` 时单位为 MiB；任务时长上限以分钟计，统计时长以秒或资源小时计。时间戳字段视接口而定：ISO 8601 时间包含时区，`*_epoch` 为 Unix 时间戳。应保留 JSON 的 `null`，不要一律转换成 `0`：`null` 通常表示未分配、未知或不适用。
@@ -50,7 +50,7 @@
 
 ### 1.3 认证及失败消息
 
-Compute CLI 从个人 `compute_client.toml` 的 `token` 字段读取 Token，在请求中传递。控制端从独立权限服务确认用户、角色和计算权限，不接受客户端自行声明角色来获得授权。个人查询只针对已认证用户；全局管理操作要求管理员授权。是否允许提交新任务还取决于计算权限及配额，查询权限与提交准入并不等同。
+Compute CLI 按 `compute_client.toml` 的 `controller_host` 从 `~/.netrc` 读取 `login` 和 `password`，在请求中传递。控制端从独立权限服务确认用户、角色和计算权限，不接受客户端自行声明角色来获得授权。个人查询只针对已认证用户；全局管理操作要求管理员授权。是否允许提交新任务还取决于计算权限及配额，查询权限与提交准入并不等同。
 
 普通 Compute 请求在格式、身份认证、权限、查找对象或执行前检查失败时，通常返回：
 
@@ -61,7 +61,7 @@ Compute CLI 从个人 `compute_client.toml` 的 `token` 字段读取 Token，在
 }
 ```
 
-其他常见 `error` 值包括 `invalid_token`、`invalid compute control request`、`permission service unavailable`、`unknown compute workflow or task`。错误字符串不保证是固定枚举。调用方还应处理连接断开、EOF、JSON 解析失败等传输异常。
+其他常见 `error` 值包括 `invalid_credentials`、`invalid compute control request`、`permission service unavailable`、`unknown compute workflow or task`。错误字符串不保证是固定枚举。调用方还应处理连接断开、EOF、JSON 解析失败等传输异常。
 
 特别注意：
 
@@ -72,7 +72,7 @@ Compute CLI 从个人 `compute_client.toml` 的 `token` 字段读取 Token，在
 
 ### 1.4 CLI 入口
 
-源码目录中入口为 [compute_client.py](../compute_client/compute_client.py)，用户交付目录中的入口名为 `compute_submitter.py`；CI 入口为 [ci_client.py](../ci_client/ci_client.py)。Compute 客户端依次使用 `--config`、`COMPUTE_CLIENT_CONFIG`、`~/.config/compute/compute_client.toml`。配置包含控制器地址、端口、可信 CA 证书路径及个人 `token`。
+源码目录中入口为 [compute_client.py](../compute_client/compute_client.py)，用户交付目录中的入口名为 `compute_submitter.py`；CI 入口为 [ci_client.py](../ci_client/ci_client.py)。Compute 客户端依次使用 `--config`、`COMPUTE_CLIENT_CONFIG`、`~/.config/compute/compute_client.toml`。配置包含控制器地址、端口、可信 CA 证书路径。个人凭据放在 `~/.netrc`。
 
 在本目录下运行只读查询前，先把 `CONFIG` 设置为用户端配置文件路径，并确保该文件仅本人可读写（`0600`）。
 
@@ -86,7 +86,7 @@ python3 ../compute_client/compute_client.py --config "$CONFIG" history
 
 ## 2. 操作总览
 
-下列为 Compute TLS/TCP 入口支持的全部操作（以 [submission_protocol.py](submission_protocol.py) 中的 `CONTROL_FIELDS` 和 `submit_compute` 为准）。表中省略每个请求均需提供的 `type` 和 `token`。`?` 表示可选字段，其余为必填。
+下列为 Compute TLS/TCP 入口支持的全部操作（以 [submission_protocol.py](submission_protocol.py) 中的 `CONTROL_FIELDS` 和 `submit_compute` 为准）。表中省略每个请求均需提供的 `type`、`login` 和 `password`。`?` 表示可选字段，其余为必填。
 
 | `type` | 主要请求字段 | CLI 子命令 | 权限与用途 | 成功或业务结果标识 |
 | --- | --- | --- | --- | --- |
@@ -117,7 +117,7 @@ CI socket 仅支持 `submit`、同一提交连接中的 `cancel` 和 `status`，
 
 ### `submit_compute` — 提交普通计算任务
 
-提交需要有效个人 Token、`compute_enabled=true` 和所选计算池的授权。任务须满足时长限制，整批投递前检查本人跨池排队数。
+提交需要有效平台账号和密码、`compute_enabled=true` 和所选计算池的授权。任务须满足时长限制，整批投递前检查本人跨池排队数。
 
 - 私有池要求有可用的授权节点。单任务 GPU 需求超过个人总量或分型号上限时拒绝提交。若仅剩余额度不足，任务仍获取 Slurm Job ID 并计入排队数。CS Core 在额度足够时自动放行。
 - 机构池在 Workflow 准入时检查余额，资源受平台分区额度限制。普通 GPU 算例由机构 SlurmDBD 按用户专属 Slurm Account 执行限额。
@@ -127,7 +127,7 @@ TCP 请求的 JSON 头：
 ```json
 {
   "type": "submit_compute",
-  "token": "<TOKEN>",
+  "login": "example-user", "password": "<PASSWORD>",
   "workflow_context": {
     "package": {
       "size": 10240,
@@ -152,7 +152,7 @@ TCP 请求的 JSON 头：
 }
 ```
 
-顶层字段必须恰好为 `type`、`token`、`workflow_context`、`task_list`。上例的包大小和摘要仅示意字段格式，实际必须由待上传 tar 包计算。
+顶层字段必须恰好为 `type`、`login`、`password`、`workflow_context`、`task_list`。上例的包大小和摘要仅示意字段格式，实际必须由待上传 tar 包计算。
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
@@ -186,7 +186,7 @@ TCP 请求的 JSON 头：
 交互协议：
 
 1. 客户端发送以 LF 结束的 JSON 请求头，不要提前发送二进制包。
-2. 服务端验证 Token 与任务准入后，返回接收确认或拒绝。
+2. 服务端验证账号、密码及任务准入条件后，返回接收确认或拒绝。
 3. 若收到 `accepted: true`，客户端在同一连接上继续发送恰好 `package.size` 字节的原始 tar 包（不是 Base64 或 JSON），服务端核对 SHA-256。
 4. 上传校验成功后收到 `source_received`，随后持续读取 JSON Lines 事件直至 `result` 或 `error`。源码就绪后检查本人跨池 Slurm `PENDING` 数量，合规任务向 Slurm 投递。排队上限超出时在终态说明原因，Slurm Job ID 确认任务已投递。
 5. 完成上传后，断开客户端连接不会取消算例；上传中断则会使未提交任务失败。后续可通过 `query_workflow`、`query_task` 或 `attach` 重新查询/查看输出。
@@ -211,7 +211,7 @@ TCP 请求的 JSON 头：
 }
 ```
 
-CLI 的本地输入与上述 TCP 请求不同：CLI 从 stdin 读取 `{"workflow_context": {...}, "task_list": [...]}`，其中 `workflow_context.source` 为 `{"root": "/example/project", "include": ["."]}`（`include` 可省略，默认整个目录）。CLI 自动打包源码、生成 `package` 元数据、加入 `type` 和个人 Token。调用入口为 `../compute_client/compute_client.py submit`，部署后的文件名为 `compute_submitter.py`，输出为 JSON Lines。NFS 共享输入和业务结果通过实际共享路径直接读写；如需避免重复上传，应将共享数据存于源码包选择范围之外。
+CLI 的本地输入与上述 TCP 请求不同：CLI 从 stdin 读取 `{"workflow_context": {...}, "task_list": [...]}`，其中 `workflow_context.source` 为 `{"root": "/example/project", "include": ["."]}`（`include` 可省略，默认整个目录）。CLI 自动打包源码、生成 `package` 元数据、加入 `type` 和平台账号和密码。调用入口为 `../compute_client/compute_client.py submit`，部署后的文件名为 `compute_submitter.py`，输出为 JSON Lines。NFS 共享输入和业务结果通过实际共享路径直接读写；如需避免重复上传，应将共享数据存于源码包选择范围之外。
 
 ### 提交后的事件流（普通 Compute 与 CI 共用部分）
 
@@ -402,7 +402,7 @@ Compute 的事件消费者过慢导致实时输出队列溢出时，可能以如
 请求：
 
 ```json
-{"type":"cancel_task","token":"<TOKEN>","workflow_id":"20261210-080000-compute-11111111111111111111111111111111","task_id":"task-0"}
+{"type":"cancel_task","login": "example-user", "password": "<PASSWORD>","workflow_id":"20261210-080000-compute-11111111111111111111111111111111","task_id":"task-0"}
 ```
 
 普通用户只能取消自己的 Compute Task，管理员可以取消其他用户的 Compute Task；该接口不适用于 CI。还在准备源码的任务可直接取消。已提交或正在核实回执的任务可能先显示 CANCELLING，须继续查询以确认实际停止和资源释放。重复取消和取消已完成的历史任务都是幂等操作。控制器只对已确认的 Slurm Job ID 发出取消命令。
@@ -450,7 +450,7 @@ Compute 的事件消费者过慢导致实时输出队列溢出时，可能以如
 请求：
 
 ```json
-{"type":"attach","token":"<TOKEN>","workflow_id":"20261210-080000-compute-11111111111111111111111111111111"}
+{"type":"attach","login": "example-user", "password": "<PASSWORD>","workflow_id":"20261210-080000-compute-11111111111111111111111111111111"}
 ```
 
 只能接回本人 Compute workflow（管理员身份不会扩大 attach 的访问范围）。服务端先返回：
@@ -475,10 +475,10 @@ Compute 的事件消费者过慢导致实时输出队列溢出时，可能以如
 
 ## 4. 查询接口
 
-以下请求均发送到 Compute TLS/TCP 入口；其中 `status` 也可发送到 CI Socket。所有请求都需要 `token`。
+以下请求均发送到 Compute TLS/TCP 入口；其中 `status` 也可发送到 CI Socket。所有请求都需要 `login` 和 `password`。
 `query_task`、`query_workflow`、`query_queue`、`query_user_status`、`query_history`
-只查询当前 Token 对应的普通 Compute 用户，不接受额外的 `user_id`；即使使用管理员 Token 也不能借这些接口查询其他用户。
-已认证但 Compute 提交权限被关闭的用户仍可读取自己的任务与历史。所有 ID 和路径示例都是虚构值。
+只查询当前登录用户的算例，不接受额外的 `user_id`。管理员查询其他用户时使用 `query_user_info`。
+Compute 授权撤销或过期后，新请求（含查询、取消、接回）会被拒绝。已接收的任务继续执行。所有 ID 和路径示例都是虚构值。
 查询接口通常返回一个 JSON 对象后结束连接，而不是持续事件流。
 
 ### `query_task` — 查询单个任务
@@ -491,7 +491,7 @@ Compute 的事件消费者过慢导致实时输出队列溢出时，可能以如
 ```json
 {
   "type": "query_task",
-  "token": "<TOKEN>",
+  "login": "example-user", "password": "<PASSWORD>",
   "workflow_id": "20261210-080000-compute-00000000000000000000000000000001",
   "task_id": "task-0"
 }
@@ -562,7 +562,7 @@ Compute 的事件消费者过慢导致实时输出队列溢出时，可能以如
 ```json
 {
   "type": "query_workflow",
-  "token": "<TOKEN>"
+  "login": "example-user", "password": "<PASSWORD>"
 }
 ```
 
@@ -625,7 +625,7 @@ Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队�
 ```json
 {
   "type": "query_queue",
-  "token": "<TOKEN>",
+  "login": "example-user", "password": "<PASSWORD>",
   "workflow_id": "20261210-080000-compute-00000000000000000000000000000001"
 }
 ```
@@ -654,14 +654,14 @@ Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队�
 
 ### `query_user_status` — 查询本人权限、配额、资源和活动任务统计
 
-可通过 `pool` 选择资源视图，缺省 local。仅显示权限允许的资源；禁用 Compute 或不允许所选资源池时不查询节点，`nodes` 为空数组。
+可通过 `pool` 选择资源视图，缺省 local。仅显示权限允许的资源；不允许所选资源池时不查询节点，`nodes` 为空数组。
 
 请求：
 
 ```json
 {
   "type": "query_user_status",
-  "token": "<TOKEN>"
+  "login": "example-user", "password": "<PASSWORD>"
 }
 ```
 
@@ -764,7 +764,7 @@ Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队�
 ```json
 {
   "type": "query_history",
-  "token": "<TOKEN>",
+  "login": "example-user", "password": "<PASSWORD>",
   "workflow_id": "20261210-055950-compute-00000000000000000000000000000002"
 }
 ```
@@ -821,7 +821,7 @@ Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队�
 ```json
 {
   "type": "query_user_info",
-  "token": "<ADMIN_TOKEN>",
+  "login": "example-admin", "password": "<PASSWORD>",
   "user_id": "demo-user",
   "limit": 100
 }
@@ -915,7 +915,7 @@ Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队�
 ```json
 {
   "type": "query_usage",
-  "token": "<TOKEN>",
+  "login": "example-user", "password": "<PASSWORD>",
   "start_time": "2026-12-10T06:00:00Z",
   "end_time": "2026-12-10T07:00:00Z",
   "scope": "self"
@@ -1050,7 +1050,7 @@ Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队�
 ```json
 {
   "type": "status",
-  "token": "<ADMIN_TOKEN>"
+  "login": "example-admin", "password": "<PASSWORD>"
 }
 ```
 
@@ -1161,11 +1161,11 @@ Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队�
 }
 ```
 
-其他可能的错误包括 `invalid status request`、`invalid_token`、`invalid permission response`、`permission service unavailable`、`Slurm resource status unavailable`。
+其他可能的错误包括 `invalid status request`、`invalid_credentials`、`invalid permission response`、`permission service unavailable`、`Slurm resource status unavailable`。
 
 ## 5. 节点与 GPU 管理（管理员）
 
-以下六项操作仅在 Compute TLS/TCP 入口上提供。每次请求都必须携带有效的管理员 `token`（权限服务返回 `role: "admin"`）；普通用户会收到 `{"accepted": false, "error": "permission_denied"}`。控制器必须启用节点管理服务，否则返回 `node administration unavailable`。
+以下六项操作仅在 Compute TLS/TCP 入口上提供。每次请求都必须携带有效的管理员 `login` 和 `password`（权限服务返回 `role: "admin"`）；普通用户会收到 `{"accepted": false, "error": "permission_denied"}`。控制器必须启用节点管理服务，否则返回 `node administration unavailable`。
 
 | `type` | 必填业务字段 | 返回 `type` | 用途 |
 | --- | --- | --- | --- |
@@ -1176,14 +1176,14 @@ Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队�
 | `set_node_capacity` | `node`, `cpu_limit`, `memory_limit_mib` | `node_capacity` | 保存节点可分配 CPU 和内存上限 |
 | `apply_node_capacity` | `node` | `node_capacity` | 启动已保存上限的应用流程 |
 
-所有操作均针对控制器配置中已知的单个执行节点。`gpu_index` 是 Slurm 的 GPU 整数索引，不是 GPU 型号或设备路径。`reason` 必须是非空（去除首尾空白后）、不超过 1024 字符且不含 ASCII 32 以下控制字符的字符串。这里的节点名、容量、用户和 token 均为虚构示例。
+所有操作均针对控制器配置中已知的单个执行节点。`gpu_index` 是 Slurm 的 GPU 整数索引，不是 GPU 型号或设备路径。`reason` 必须是非空（去除首尾空白后）、不超过 1024 字符且不含 ASCII 32 以下控制字符的字符串。这里的节点名、容量、用户和密码均为虚构示例。
 
 ### `drain_node` — 暂停节点分配
 
 请求：
 
 ```json
-{"type":"drain_node","token":"<ADMIN_TOKEN>","node":"demo-node","reason":"Scheduled maintenance"}
+{"type":"drain_node","login": "example-admin", "password": "<PASSWORD>","node":"demo-node","reason":"Scheduled maintenance"}
 ```
 
 返回示例（仍有 CPU 分配，节点进入排空状态）：
@@ -1208,7 +1208,7 @@ Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队�
 请求：
 
 ```json
-{"type":"resume_node","token":"<ADMIN_TOKEN>","node":"demo-node"}
+{"type":"resume_node","login": "example-admin", "password": "<PASSWORD>","node":"demo-node"}
 ```
 
 返回示例：
@@ -1233,7 +1233,7 @@ Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队�
 请求：
 
 ```json
-{"type":"drain_gpu","token":"<ADMIN_TOKEN>","node":"demo-node","gpu_index":0,"reason":"GPU maintenance"}
+{"type":"drain_gpu","login": "example-admin", "password": "<PASSWORD>","node":"demo-node","gpu_index":0,"reason":"GPU maintenance"}
 ```
 
 返回示例（GPU 观测正常，仅有人工维护阻塞）：
@@ -1259,7 +1259,7 @@ Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队�
 请求：
 
 ```json
-{"type":"resume_gpu","token":"<ADMIN_TOKEN>","node":"demo-node","gpu_index":0}
+{"type":"resume_gpu","login": "example-admin", "password": "<PASSWORD>","node":"demo-node","gpu_index":0}
 ```
 
 返回示例（节点与 GPU 均允许重新分配）：
@@ -1314,7 +1314,7 @@ Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队�
 请求：
 
 ```json
-{"type":"set_node_capacity","token":"<ADMIN_TOKEN>","node":"demo-node","cpu_limit":8,"memory_limit_mib":16384}
+{"type":"set_node_capacity","login": "example-admin", "password": "<PASSWORD>","node":"demo-node","cpu_limit":8,"memory_limit_mib":16384}
 ```
 
 返回示例（已保存配置，当前仍为原容量）：
@@ -1343,7 +1343,7 @@ Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队�
 请求：
 
 ```json
-{"type":"apply_node_capacity","token":"<ADMIN_TOKEN>","node":"demo-node"}
+{"type":"apply_node_capacity","login": "example-admin", "password": "<PASSWORD>","node":"demo-node"}
 ```
 
 返回示例（实际容量与目标不符，已启动 drain）：
@@ -1393,13 +1393,13 @@ Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队�
 
 ### `cancel_user_tasks` — 批量取消指定用户的 Compute 任务（管理员）
 
-请求（必填 `type`、`token`、`user_id`）：
+请求（必填 `type`、`login`、`password`、`user_id`）：
 
 ```json
-{"type":"cancel_user_tasks","token":"<ADMIN_TOKEN>","user_id":"demo-user"}
+{"type":"cancel_user_tasks","login": "example-admin", "password": "<PASSWORD>","user_id":"demo-user"}
 ```
 
-该接口仅允许有效管理员 token。服务在调用开始时确定指定用户的当前 Compute 任务和相关恢复记录，不涉及其他用户、CI 任务、调用后新提交的任务；对已经终止的任务跳过，对无法确认控制上下文的恢复任务报告失败，不使用未验证的历史 Slurm Job ID 执行取消。
+该接口仅允许有效管理员凭据。服务在调用开始时确定指定用户的当前 Compute 任务和相关恢复记录，不涉及其他用户、CI 任务、调用后新提交的任务；对已经终止的任务跳过，对无法确认控制上下文的恢复任务报告失败，不使用未验证的历史 Slurm Job ID 执行取消。
 
 返回示例（包含一次成功请求、一次跳过和一次失败）：
 
@@ -1450,12 +1450,12 @@ Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队�
 
 仅限管理员，返回服务自身的运行日志，而不是 Task 控制台或 workflow 的持久化事件日志。对应 CLI：`query-service-logs` / `service-logs`。
 
-请求（除 `type` 和 `token` 外均可选）：
+请求（除 `type`、`login` 和 `password` 外均可选）：
 
 ```json
 {
   "type": "query_service_logs",
-  "token": "<TOKEN>",
+  "login": "example-user", "password": "<PASSWORD>",
   "start_time": "2026-12-10T00:00:00Z",
   "end_time": "2026-12-11T00:00:00Z",
   "limit": 100
@@ -1516,7 +1516,7 @@ Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队�
 
 ## 7. CI Socket 接口
 
-`../submitter/ci/server.py` 实现 CI Runner 内部入口，与普通 Compute TLS/TCP 入口分开，仅识别 `submit`、`status` 两种首条请求，以及已提交连接上的 `cancel` 控制消息。CI 提交使用服务部署时的本地 Socket 访问权限，不使用普通算例的个人 Token；管理查询 `status` 仍须个人管理员 Token。
+`../submitter/ci/server.py` 实现 CI Runner 内部入口，与普通 Compute TLS/TCP 入口分开，仅识别 `submit`、`status` 两种首条请求，以及已提交连接上的 `cancel` 控制消息。CI 提交使用服务部署时的本地 Socket 访问权限，不使用普通算例的平台账号和密码；管理查询 `status` 仍须个人管理员凭据。
 
 ### `submit` — 提交 CI workflow
 
@@ -1591,7 +1591,7 @@ Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队�
 ### `status` — 管理员资源快照（CI Socket）
 
 ```json
-{"type":"status","token":"<TOKEN>"}
+{"type":"status","login": "example-user", "password": "<PASSWORD>"}
 ```
 
 与 Compute 的 `status` 使用同一处理函数，返回同样的 `{"type":"status","success":true,"snapshot":{...}}` 结构（详见 `status` 查询定义）。无需提交 CI workflow。CI 本地 Socket 访问权限本身不等于管理员授权。
@@ -1642,4 +1642,4 @@ Slurm 队列查询失败时可能返回 `Slurm queue status unavailable`，队�
 | [permission_client.py](../submitter/permission_client.py) | 控制端调用独立权限服务 |
 | [submitter/test/](../submitter/test/) | 请求、响应、授权边界、查询以及管理行为的离线测试 |
 
-变更接口时应同步更新请求字段声明、客户端、服务端、相关测试以及本文；不要把实际节点 inventory、个人 Token 或环境中的绝对路径写入文档。
+变更接口时应同步更新请求字段声明、客户端、服务端、相关测试以及本文；不要把实际节点 inventory、平台账号和密码或环境中的绝对路径写入文档。

@@ -1,7 +1,6 @@
 # Install as ~/.config/compute/compute_client.toml with mode 0600.
 # Use the controller's fixed address; it must match the server certificate.
-controller_host = "192.0.2.10"
+controller_host = "server.example.invalid"
 controller_port = 8766
 # Public CA certificate trusted by the client, relative to this config or absolute.
 tls_ca_file = "controller-ca.pem"
-token = ""

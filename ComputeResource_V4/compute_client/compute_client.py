@@ -36,14 +36,17 @@ def pack_source(source: dict, stream, *, config_path: Path | None = None) -> dic
     if not isinstance(included, list) or not included:
         raise ValueError("source.include must be a nonempty list")
     selected = {_protocol.relative_path(name) for name in included}
-    config_info = config_path.stat() if config_path is not None else None
+    private_files = [config_path.stat()] if config_path is not None else []
+    netrc_path = Path.home() / ".netrc"
+    if netrc_path.is_file():
+        private_files.append(netrc_path.stat())
 
     def _source_filter(member):
         path = root / member.name
-        if path.name == "compute_client.toml":
+        if path.name in {"compute_client.toml", ".netrc", "_netrc"}:
             return None
-        if (config_info and (member.islnk() or member.size == config_info.st_size)
-                and os.path.samestat(path.lstat(), config_info)):
+        if any((member.islnk() or member.size == info.st_size)
+               and os.path.samestat(path.lstat(), info) for info in private_files):
             return None
         return member
 
@@ -68,9 +71,9 @@ def pack_source(source: dict, stream, *, config_path: Path | None = None) -> dic
 
 def _compute_control_messages(config, action, workflow_id=None, task_id=None, **fields):
     settings = _protocol.Local_config_read(_protocol.Local_config_path(config))
-    if {"type", "token"} & fields.keys():
+    if {"type", "login", "password"} & fields.keys():
         raise ValueError("invalid compute control fields")
-    request = {"type": action, "token": settings.token, **fields}
+    request = {"type": action, "login": settings.login, "password": settings.password, **fields}
     if workflow_id is not None:
         request["workflow_id"] = workflow_id
     if task_id is not None:
@@ -131,7 +134,7 @@ def _compute_submit(config: str | Path | None, context: dict, tasks, emit) -> di
     settings = _protocol.Local_config_read(config_path)
     with tempfile.TemporaryFile() as stream:
         context["package"] = pack_source(context.pop("source"), stream, config_path=config_path)
-        request = {"type": "submit_compute", "token": settings.token, "workflow_context": context, "task_list": tasks}
+        request = {"type": "submit_compute", "login": settings.login, "password": settings.password, "workflow_context": context, "task_list": tasks}
         try:
             _protocol.validate_submit_request(request)
             _protocol.validate_submit_context(context)

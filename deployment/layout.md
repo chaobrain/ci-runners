@@ -4,9 +4,9 @@
 server/
 ├── controller/        控制机安装文件、两个提交入口、调度核心和 Slurm 工具
 ├── executor/          计算节点安装文件、Executor、Job Worker 和节点策略模板
-└── permission_server/ 权限表和注册账号清单模板（不含权限服务程序）
+└── permission_server/ 用户表与模块授权表模板（不含权限服务程序）
 user/
-├── local_server/      可单独复制的用户算例 CLI 和 TLS/TCP 配置模板（沿用旧目录名）
+├── local_server/      可单独复制的用户算例 CLI、连接配置及 netrc 模板（沿用旧目录名）
 └── workspace/         用户维护的项目，含 A–E 算例、提交脚本、输入生成脚本和测试
 ```
 
@@ -14,7 +14,7 @@ user/
 
 控制机管理员使用 `controller/`，各计算节点使用 `executor/`。两者可分别复制到对应主机。控制机的两个入口共享同一调度核心，按原生 Slurm 分配执行任务。[控制器安装](server/controller/README.md) · [执行器安装](server/executor/README.md)
 
-`permission_server/` 只提供 `permissions.json.example` 和 `permissions.accounts.json.example`。实际权限表与注册账号清单由独立权限服务维护，不会随控制器或执行器安装。
+`permission_server/` 只提供 `permissions.json.example` 和 `users.json.example`。实际用户表与模块授权表由独立权限服务维护，不会随控制器或执行器安装。
 
 ## 用户
 

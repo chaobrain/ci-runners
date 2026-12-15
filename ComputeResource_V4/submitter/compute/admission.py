@@ -87,10 +87,10 @@ class ComputeAdmission:
             # Serialize authorization with policy publication so a slower, older
             # response cannot replace newer shared admission constraints.
             async with self._policy_lock:
-                permission = await permissions.query_compute(request["token"], execution=True)
+                permission = await permissions.query_compute(request["login"], request["password"], execution=True)
                 self.scheduler.update_gpu_policy(permission.user, permission.gpu_limit, permission.gpu_model_limits)
         else:
-            permission = await permissions.query_compute(request["token"], pool, execution=True)
+            permission = await permissions.query_compute(request["login"], request["password"], pool, execution=True)
         if (not permission.compute_enabled or pool not in permission.allowed_pools
                 or pool == "local" and not permission.allowed_nodes):
             raise ValueError("compute permission denied")

@@ -14,7 +14,7 @@ if not Path(__file__).with_name("submission_protocol.py").is_file():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "protocol"))
 from ci_slurm_output import SlurmOutput
 from submission_protocol import (
-    ControllerPaths, JSON_LINE_LIMIT, Local_config_path, Local_config_settings, encode_message, path_component,
+    ControllerPaths, JSON_LINE_LIMIT, Local_Credentials, Local_config_path, Local_config_settings, encode_message, path_component,
 )
 from test_map_store import write_selection
 
@@ -31,10 +31,10 @@ def connect_ci_server(config: ControllerPaths) -> socket.socket:
 
 def query_ci_resource_status(config: ControllerPaths, pool="local") -> dict:
     """Request the fixed snapshot through the existing local service socket."""
-    token = Local_config_settings(Local_config_path())["token"]
+    login, password = Local_Credentials(Local_config_settings(Local_config_path())["controller_host"])
     with connect_ci_server(config) as connection:
         connection.settimeout(60)
-        request = {"type": "status", "token": token}
+        request = {"type": "status", "login": login, "password": password}
         if pool != "local":
             request["pool"] = path_component(pool)
         connection.sendall(encode_message(request))
@@ -154,7 +154,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("controller.toml"))
     commands = parser.add_subparsers(dest="command", required=True)
-    status = commands.add_parser("status", help="read the admin resource snapshot (requires compute_client.toml)")
+    status = commands.add_parser("status", help="read the admin resource snapshot (requires compute_client.toml and ~/.netrc)")
     status.add_argument("--pool", default="local")
     submit = commands.add_parser("submit")
     submit.add_argument("--output-format", choices=("jsonl", "actions"), default="jsonl")

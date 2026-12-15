@@ -46,7 +46,7 @@ class Compute_ControlTest(LocalComputeCase):
         return output.decode()
 
     async def test_own_queue_device_status_and_cancellation_over_tls(self):
-        self.permission.policies[self.tokens["alice"]]["allowed_nodes"] = ["node-a"]
+        self.permission.policies[self.passwords["alice"]]["allowed_nodes"] = ["node-a"]
         plan = self.plan(4)
         gate = self.root / "finish-running-task"
         plan["task_list"][1] = self.task([
@@ -177,7 +177,7 @@ class Compute_ControlTest(LocalComputeCase):
         ]
 
         async def _history_response(request, writer):
-            self.assertEqual(request, {"type": "query_history", "token": self.tokens["alice"]})
+            self.assertEqual(request, {"type": "query_history", "login": "alice", "password": self.passwords["alice"]})
             await send_message(writer, {"type": "history", "workflows": workflows})
 
         with patch.object(self.compute, "handle_control", side_effect=_history_response):

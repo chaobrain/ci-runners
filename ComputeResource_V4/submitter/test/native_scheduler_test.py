@@ -320,7 +320,7 @@ gres_type = "l40"
         queries = [request for request in self.permission.requests
                    if request["type"] == "query_execution_permission"]
         self.assertEqual(queries, [{"type": "query_execution_permission", "pool": "institution",
-                                    "token": self.tokens["alice"]}])
+                                    "login": "alice", "password": self.passwords["alice"]}])
 
     async def test_compute_jobs_reach_native_queue_and_equal_job_ids_do_not_block_private_work(self):
         (self.site / "hold").touch()
@@ -340,7 +340,7 @@ gres_type = "l40"
         pending = await native.Scheduler_Pending("institution")
         self.assertEqual({(row["task_id"], row["job_id"]) for row in pending}, {(first, 101), (second, 102)})
         # A balance change only affects new Workflows; both jobs are in Slurm.
-        self.permission.policies[self.tokens["alice"]]["pool_policies"]["institution"]["balance"] = 0
+        self.permission.policies[self.passwords["alice"]]["pool_policies"]["institution"]["balance"] = 0
         denied, _, _ = await self.open_request(self.wire(self.plan(pool="institution"))[0])
         self.assertFalse(denied["accepted"])
         self.assertIn("balance", denied["error"])
@@ -351,14 +351,14 @@ gres_type = "l40"
         self.assertEqual(local["job_results"][0]["job_id"], 101)
         self.assertEqual(local["job_results"][0]["executor_name"], "node-a")
         status, _, _ = await self.open_request({
-            "type": "query_task", "token": self.tokens["alice"], "workflow_id": workflow_id, "task_id": first,
+            "type": "query_task", "login": "alice", "password": self.passwords["alice"], "workflow_id": workflow_id, "task_id": first,
         })
         self.assertEqual((status["pool"], status["job_id"]), ("institution", 101))
         self.assertEqual(len(self._native_sites()), 2)
         self.assertEqual(self.core.slurm_jobs_by_id[101].workflow_id, own["workflow_id"])
 
         response, _, _ = await self.open_request({
-            "type": "cancel_task", "token": self.tokens["alice"], "workflow_id": workflow_id, "task_id": first,
+            "type": "cancel_task", "login": "alice", "password": self.passwords["alice"], "workflow_id": workflow_id, "task_id": first,
         })
         self.assertEqual(response["job_id"], 101, response)
         await self._site_command("finish-job", 102)
@@ -384,7 +384,7 @@ gres_type = "l40"
         self.assertEqual(worker.returncode, 0, (stdout, stderr))
 
     async def test_gpu_quota_waits_in_slurm_and_running_job_releases_queue_slot(self):
-        self.permission.policies[self.tokens["alice"]]["task_limit"] = 1
+        self.permission.policies[self.passwords["alice"]]["task_limit"] = 1
         (self.site / "hold").touch()
         plan = self.plan(pool="institution")
         plan["task_list"][0]["resources"].update(gpus=2)

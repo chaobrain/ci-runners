@@ -213,6 +213,8 @@ class PermissionClient:
                      and endpoint.username is None and endpoint.password is None
                      and not endpoint.fragment and not endpoint.query and endpoint.path.startswith("/")
                      and not any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url))
+            if endpoint.scheme == "http" and endpoint.hostname != "localhost":
+                valid = valid and ipaddress.ip_address(endpoint.hostname).is_loopback
             port = endpoint.port
         except ValueError:
             raise ValueError("invalid permission server URL") from None
@@ -232,7 +234,7 @@ class PermissionClient:
         endpoint = self._endpoint
         connection_type = http.client.HTTPSConnection if endpoint.scheme == "https" else http.client.HTTPConnection
         # Direct connection only: never follow redirects or use a proxy from
-        # the controller's environment, either of which could disclose Token.
+        # the controller's environment, either of which could disclose credentials.
         connection = connection_type(endpoint.hostname, endpoint.port, timeout=self.timeout)
         try:
             connection.request("POST", endpoint.path, body=body, headers={"Content-Type": "application/json"})
@@ -247,18 +249,20 @@ class PermissionClient:
         finally:
             connection.close()
 
-    async def _request(self, operation, token, **fields):
-        if not isinstance(token, str) or not token:
-            raise ValueError("invalid_token")
+    async def _request(self, operation, **fields):
+        reporter = operation == "report_compute_usage"
+        credentials = ("token",) if reporter else ("login", "password")
+        error = "invalid_token" if reporter else "invalid_credentials"
+        if not all(isinstance(fields.get(key), str) and fields[key] for key in credentials):
+            raise ValueError(error)
         try:
-            body = json.dumps({"type": operation, "token": token, **fields}, ensure_ascii=False,
-                              allow_nan=False).encode("utf-8")
+            body = json.dumps({"type": operation, **fields}, ensure_ascii=False, allow_nan=False).encode("utf-8")
         except UnicodeError:
-            raise ValueError("invalid_token") from None
+            raise ValueError(error) from None
         except (ValueError, TypeError):
             raise ValueError("invalid permission request") from None
         if len(body) > MAX_REQUEST_BYTES:
-            raise ValueError("invalid_token")
+            raise ValueError(error)
         try:
             async with asyncio.timeout(self.timeout):
                 data = await asyncio.to_thread(self._exchange, body)
@@ -270,14 +274,16 @@ class PermissionClient:
             raise ValueError("invalid permission response")
         return data
 
-    async def query_compute(self, token, pool="local", *, execution=False) -> ComputePermission:
+    async def query_compute(self, login, password, pool="local", *, execution=False) -> ComputePermission:
         if not _identifier(pool):
             raise ValueError("invalid pool")
         fields = {} if pool == "local" else {"pool": pool}
         operation = "query_execution_permission" if execution else "query_compute_permission"
-        response = await self._request(operation, token, **fields)
-        if set(response) == {"authenticated", "error"} and response["authenticated"] is False and response["error"] == "invalid_token":
-            raise ValueError("invalid_token")
+        response = await self._request(operation, login=login, password=password, **fields)
+        if set(response) == {"authenticated", "error"} and response["authenticated"] is False and response["error"] == "invalid_credentials":
+            raise ValueError("invalid_credentials")
+        if response == {"authenticated": True, "error": "permission_denied"}:
+            raise ValueError("permission_denied")
         if response.get("authenticated") is not True:
             raise ValueError("invalid permission response")
         identity = None
@@ -293,15 +299,15 @@ class PermissionClient:
         )
         return replace(permission, identity=identity)
 
-    async def query_user_permission(self, token, user_id, pool="local"):
+    async def query_user_permission(self, login, password, user_id, pool="local"):
         if not _identifier(user_id):
             raise ValueError("invalid user_id")
         if not _identifier(pool):
             raise ValueError("invalid pool")
         fields = {} if pool == "local" else {"pool": pool}
-        response = await self._request("query_user_permission", token, user_id=user_id, **fields)
+        response = await self._request("query_user_permission", login=login, password=password, user_id=user_id, **fields)
         if (set(response) == {"accepted", "error"} and response["accepted"] is False
-                and response["error"] in ("invalid_token", "permission_denied", "user_not_found")):
+                and response["error"] in ("invalid_credentials", "permission_denied", "user_not_found")):
             raise ValueError(response["error"])
         if (set(response) != {"accepted", "requester", "permission"} or response["accepted"] is not True
                 or not _identifier(response["requester"])):
@@ -315,7 +321,7 @@ class PermissionClient:
         fields = {"user", "source", "pool", "workflow_id", "task_id", "job_id", "resources", "elapsed_seconds"}
         if not isinstance(record, dict) or set(record) != fields:
             raise ValueError("invalid usage report")
-        response = await self._request("report_compute_usage", token, **record)
+        response = await self._request("report_compute_usage", token=token, **record)
         if response == {"accepted": True} and response["accepted"] is True:
             return
         if (set(response) == {"accepted", "error"} and response["accepted"] is False
@@ -323,11 +329,11 @@ class PermissionClient:
             raise ValueError(response["error"])
         raise ValueError("invalid permission response")
 
-    async def query_status(self, token) -> None:
-        response = await self._request("query_status_permission", token)
+    async def query_status(self, login, password) -> None:
+        response = await self._request("query_status_permission", login=login, password=password)
         if set(response) == {"accepted"} and response["accepted"] is True:
             return
         if (set(response) == {"accepted", "error"} and response["accepted"] is False
-                and response["error"] in ("invalid_token", "permission_denied")):
+                and response["error"] in ("invalid_credentials", "permission_denied")):
             raise ValueError(response["error"])
         raise ValueError("invalid permission response")

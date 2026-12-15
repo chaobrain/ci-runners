@@ -12,7 +12,8 @@ executor_root = "/path/to/ci_runner"
 # tls_key_file = "/path/to/controller-key.pem"
 # permission_report_token_file = "/path/to/usage-report-token"
 
-# [compute.users.example]
+# Use the platform user_id returned by registration as the table key.
+# [compute.users.u000001]
 # account = "example"
 # result_roots = ["/path/to/authorized/results"]
 # ssh_target = "receiver.example.invalid"

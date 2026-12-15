@@ -147,7 +147,7 @@ class AdmissionDiagnosticTests(unittest.IsolatedAsyncioTestCase):
                                    2, {"MODEL-A": 2}, 8, 60, identity=identity)
         snapshot = {"_all_node_names": ["node-a"], "_partition_records": {"gpu": {}},
                     "nodes": [node("node-a", {"model-a": 2})]}
-        request = {"type": "submit_compute", "token": "fixture-token", "workflow_context": {
+        request = {"type": "submit_compute", "login": "fixture", "password": "fixture-token", "workflow_context": {
             "environment": {"python_path": "/fixture/python"}, "package": {"size": 10, "sha256": "a" * 64}
         }, "task_list": [{"command": ["fixture"], "resources": {
             "cpus": 1, "gpus": 2, "memory": "1G", "minutes": 5
@@ -158,7 +158,7 @@ class AdmissionDiagnosticTests(unittest.IsolatedAsyncioTestCase):
             settings = {"users": {"fixture": {"account": account}}} if account else {}
             with self.subTest(account=account), patch("compute.admission.collect_resource_status", return_value=snapshot):
                 plan = await ComputeAdmission(scheduler, settings).check(request, permissions)
-                permissions.query_compute.assert_awaited_once_with("fixture-token", execution=True)
+                permissions.query_compute.assert_awaited_once_with("fixture", "fixture-token", execution=True)
                 scheduler.update_gpu_policy.assert_called_once_with("fixture", 2, {"MODEL-A": 2})
                 self.assertEqual((plan.identity, plan.task_limit), (identity, 8))
                 resources = plan.tasks[0]["resources"]
@@ -175,7 +175,7 @@ class AdmissionDiagnosticTests(unittest.IsolatedAsyncioTestCase):
         permissions.query_compute = AsyncMock(return_value=ComputePermission(
             "fixture", "user", True, ("local",), (), ("node-a",), 0, {}, 2, 60
         ))
-        request = {"type": "submit_compute", "token": "fixture-token", "workflow_context": {
+        request = {"type": "submit_compute", "login": "fixture", "password": "fixture-token", "workflow_context": {
             "environment": {"python_path": "/fixture/python"}, "package": {"size": 10, "sha256": "a" * 64}
         }, "task_list": [{"command": ["fixture"], "resources": {
             "cpus": 1, "gpus": 0, "memory": "1G", "minutes": 5

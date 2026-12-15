@@ -119,7 +119,10 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
         self.compute_config = self.root / ".config/compute/compute_client.toml"
         self.compute_config.parent.mkdir(parents=True)
         self.compute_config.touch(mode=0o600)
-        self.compute_config.write_text('controller_host = "compute.example.invalid"\ntoken = "admin-fixture"\n')
+        self.compute_config.write_text('controller_host = "compute.example.invalid"\n')
+        credentials = self.root / ".netrc"
+        credentials.touch(mode=0o600)
+        credentials.write_text("machine compute.example.invalid login admin password admin-fixture\n")
 
     async def test_only_known_node_transaction_can_project_missing_capacity(self):
         command = ("scontrol", "show", "nodes", "-d", "-o")
@@ -184,7 +187,7 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.slurm.calls), 4)
             self.assertFalse(service.scheduler.workflows_by_id)
             self.assertFalse(service.scheduler.slurm_jobs_by_id)
-            self.assertEqual(self.permission.requests, [{"type": "query_status_permission", "token": "admin-fixture"}])
+            self.assertEqual(self.permission.requests, [{"type": "query_status_permission", "login": "admin", "password": "admin-fixture"}])
             # Extra request parameters are rejected before any scheduler query.
             reader, writer = await asyncio.open_unix_connection(settings.ci_socket_path)
             writer.write(b'{"type":"status","command":"unexpected"}\n')
@@ -199,7 +202,7 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
         service = CIServer(Scheduler(self.settings, self.slurm), self.permission_client)
         self.slurm.run = AsyncMock(side_effect=RuntimeError("private /path/details"))
         reader = asyncio.StreamReader()
-        reader.feed_data(b'{"type":"status","token":"admin-fixture"}\n')
+        reader.feed_data(b'{"type":"status","login":"admin","password":"admin-fixture"}\n')
         reader.feed_eof()
         writer = Mock()
         writer.drain = AsyncMock()
@@ -212,7 +215,7 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
     async def test_status_auth_failure_precedes_every_slurm_query(self):
         service = CIServer(Scheduler(self.settings, self.slurm), self.permission_client)
         cases = ({"type": "status"}, {"type": "status", "token": "invalid"},
-                 {"type": "status", "token": "user-fixture"})
+                 {"type": "status", "login": "alice", "password": "user-fixture"})
         for request in cases:
             with self.subTest(request=request):
                 reader = asyncio.StreamReader()
@@ -228,7 +231,7 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.slurm.calls, [])
         self.permission.unavailable = True
         reader = asyncio.StreamReader()
-        reader.feed_data(b'{"type":"status","token":"admin-fixture"}\n')
+        reader.feed_data(b'{"type":"status","login":"admin","password":"admin-fixture"}\n')
         reader.feed_eof()
         writer = Mock()
         writer.drain = AsyncMock()

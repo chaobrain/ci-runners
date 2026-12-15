@@ -25,6 +25,7 @@ class Local_ConfigTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))
         self.source = self.root / "ComputeResource_V4/compute_client"
         self.source.mkdir(parents=True)
         self.central = self.root / ".config/compute/compute_client.toml"
@@ -79,6 +80,9 @@ class Local_ConfigTest(unittest.TestCase):
         private.write_text("token-fixture")
         (project / "compute_client.toml").write_text("other-fixture")
         (project / "alias").hardlink_to(private)
+        (self.root / ".netrc").write_text("hidden-netrc")
+        (project / "netrc-copy").hardlink_to(self.root / ".netrc")
+        (folder / ".netrc").write_text("another-secret")
         (folder / "job.py").touch()
         for include in (["."], ["nested", "alias", "compute_client.toml"], ["nested/personal.toml"]):
             with self.subTest(include=include), io.BytesIO() as stream:
@@ -89,12 +93,26 @@ class Local_ConfigTest(unittest.TestCase):
                     expected = [] if include == ["nested/personal.toml"] else ["nested", "nested/job.py"]
                     self.assertEqual(archive.getnames(), expected)
 
+    def test_netrc_requires_exact_host_and_private_credentials(self):
+        tls = TLSFixture(self.root)
+        tls.client_write(self.central)
+        netrc = self.root / ".netrc"
+        for line in ("default login alice password secret", "machine 127.0.0.1 login alice",
+                     "machine elsewhere login alice password secret", "invalid secret"):
+            netrc.write_text(line)
+            with self.assertRaises(ValueError) as error:
+                Local_config_read(self.central)
+            self.assertNotIn("secret", str(error.exception))
+        netrc.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "private"):
+            Local_config_read(self.central)
+
     def test_client_configuration_validates_tcp_and_tls(self):
         tls = TLSFixture(self.root)
         tls.client_write(self.central)
         parsed = Local_config_read(self.central)
-        self.assertEqual(parsed.token, "token-fixture")
-        self.assertNotIn(parsed.token, repr(parsed))
+        self.assertEqual(parsed.password, "token-fixture")
+        self.assertNotIn(parsed.password, repr(parsed))
         self.assertEqual((parsed.controller_host, parsed.controller_port), ("127.0.0.1", tls.port))
         self.assertTrue(parsed.tls_context.check_hostname)
         self.assertEqual(parsed.tls_context.verify_mode, ssl.CERT_REQUIRED)
@@ -102,8 +120,8 @@ class Local_ConfigTest(unittest.TestCase):
         self.central.write_text(relative)
         self.assertTrue(Local_config_read(self.central).tls_context.check_hostname)
         for invalid in (
-            tls.client_config(token=" "),
-            tls.client_config(token=42),
+            tls.client_config() + 'token=" "\n',
+            tls.client_config() + "token=42\n",
             tls.server_config(),
             'controller_host = ""\n',
             tls.client_config().replace("127.0.0.1", "0.0.0.0"),
@@ -144,6 +162,7 @@ class SDKResultTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
+        self.enterContext(patch.dict(os.environ, {"HOME": str(root)}))
         config = root / "compute_client.toml"
         TLSFixture(root).client_write(config)
         private = "/controller/ci_runner_core/result/workflow"
@@ -192,7 +211,7 @@ class SDKResultTest(unittest.TestCase):
                         on_event=events.append, result_dir=option,
                     )
                     sent = json.loads(connection.sendall.call_args_list[0].args[0])
-                self.assertEqual(sent["token"], "token-fixture")
+                self.assertEqual(sent["password"], "token-fixture")
                 self.assertEqual(sent["workflow_context"].get("result_dir"), expected)
                 self.assertEqual(context.get("result_dir"), configured_dir)
                 self.assertEqual(result, events[-1])
@@ -376,16 +395,14 @@ class TCPClientTest(LocalComputeCase):
         self.assertEqual(client.returncode, 1)
         self.assertTrue(error)
 
-    async def test_client_rejects_invalid_credentials_without_netrc_fallback(self):
+    async def test_client_rejects_old_token_even_with_valid_netrc(self):
         legacy = self.root / ".netrc"
         legacy.touch(mode=0o600)
-        legacy.write_text(f"machine 127.0.0.1 login alice password {self.tokens['alice']}\n")
+        legacy.write_text(f"machine 127.0.0.1 login alice password {self.passwords['alice']}\n")
         valid = self.tls.client_config()
         cases = (
-            (valid.split("token =")[0], 0o600, b"token is required"),
-            (self.tls.client_config(token=""), 0o600, b"token is required"),
             (valid, 0o644, b"private file"),
-            (valid + 'token = "token-fixture"\n', 0o600, b"invalid local configuration"),
+            (valid + 'token = "token-fixture"\n', 0o600, b"unknown compute client configuration"),
         )
         for contents, mode, message in cases:
             with self.subTest(message=message):

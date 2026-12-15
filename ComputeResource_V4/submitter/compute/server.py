@@ -22,6 +22,7 @@ from .submitter import ComputeSubmission, ComputeSubmitter, LIVE_QUEUE_SIZE, SLO
 
 
 REQUEST_HEADER_TIMEOUT = 30
+ADMIN_ACTIONS = NODE_ADMIN_ACTIONS | {"cancel_user_tasks", "query_service_logs", "set_pool_capacity"}
 
 
 async def relay(submission: ComputeSubmission, writer) -> None:
@@ -98,25 +99,29 @@ class ComputeServer:
             path_component(request["user_id"])
         if action == "query_user_info":
             requester, permission = await self.permission_client.query_user_permission(
-                request["token"], request["user_id"], request.get("pool", "local"))
+                request["login"], request["password"], request["user_id"], request.get("pool", "local"))
             await send_message(writer, await query_user_info(self.scheduler, requester, permission, request))
             return
         if action == "query_usage":
             scope = usage_scope(request)
             if scope == "self":
-                permission = await self.permission_client.query_compute(request["token"])
+                permission = await self.permission_client.query_compute(request["login"], request["password"])
+                if not permission.compute_enabled:
+                    raise ValueError("permission_denied")
                 user = permission.user
             else:
-                await self.permission_client.query_status(request["token"])
+                await self.permission_client.query_status(request["login"], request["password"])
                 user = request.get("user_id")
             await send_message(writer, query_usage(self.scheduler, request, scope, user))
             return
         permission = await self.permission_client.query_compute(
-            request["token"], request.get("pool", "local") if action == "query_user_status" else "local")
+            request["login"], request["password"], request.get("pool", "local") if action == "query_user_status" else "local")
+        if not permission.compute_enabled and (permission.role != "admin" or action not in ADMIN_ACTIONS | {"cancel_task"}):
+            raise ValueError("permission_denied")
         if action in OWN_QUERY_ACTIONS:
             await send_message(writer, await query_compute(self.scheduler, permission, request))
             return
-        if action in NODE_ADMIN_ACTIONS | {"cancel_user_tasks", "query_service_logs", "set_pool_capacity"}:
+        if action in ADMIN_ACTIONS:
             if permission.role != "admin":
                 raise ValueError("permission_denied")
             if action == "cancel_user_tasks":
@@ -126,7 +131,7 @@ class ComputeServer:
                 if service is None:
                     raise ValueError("service log query unavailable")
                 response = {"type": "service_logs", **await asyncio.to_thread(
-                    service.query, **{k: v for k, v in request.items() if k not in {"type", "token"}})}
+                    service.query, **{k: v for k, v in request.items() if k not in {"type", "login", "password"}})}
             elif action == "set_pool_capacity":
                 response = self.scheduler.native.Pool_Capacity(
                     request["pool"], request["partition"], request["cpu_limit"],
@@ -138,7 +143,7 @@ class ComputeServer:
                 if service is None:
                     raise ValueError("node administration unavailable")
                 response = await service.handle(action, {k: v for k, v in request.items()
-                                                          if k not in {"token", "pool"}}, permission.user)
+                                                          if k not in {"login", "password", "pool"}}, permission.user)
             await send_message(writer, response)
             return
         owner = None if action == "cancel_task" and permission.role == "admin" else permission.user

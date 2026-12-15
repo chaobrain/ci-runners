@@ -36,7 +36,7 @@ CI Runner 只运行在提交器设备。普通算例有[三类执行器](../docs
 | [submitter/ci/submitter.py](submitter/ci/submitter.py) | 登记分片并请求入队，为该 Workflow 绑定 checkout、事件通道及报告。 |
 | [submitter/ci/report.py](submitter/ci/report.py) | 写分片索引，汇总 JUnit、Coverage 和产物，串行执行仓库声明的报告命令。 |
 | [submitter/compute/server.py](submitter/compute/server.py) | 处理算例 TLS/TCP 入口上的提交、状态查询、取消和接回，传回任务 ID、上传确认及实时输出。 |
-| [submitter/compute/admission.py](submitter/compute/admission.py) | 根据个人 Token、节点资源、时限和本地策略确定允许提交的 Task。 |
+| [submitter/compute/admission.py](submitter/compute/admission.py) | 根据平台账号和密码、节点资源、时限和本地策略确定允许提交的 Task。 |
 | [submitter/compute/submitter.py](submitter/compute/submitter.py) | 登记算例，校验上传的源码包，成功后请求入队，失败时结束上传并释放额度。 |
 | [submitter/compute/report.py](submitter/compute/report.py) | 按输入顺序补齐每个 Task 的状态，原子写入 `job_index.json`。 |
 | [submitter/scheduler.py](submitter/scheduler.py) | 统一登记和入队，管理 Slurm Job、执行器通道、源码分发与报告回收。 |
@@ -109,7 +109,7 @@ python3 submitter/controller.py --config "$ROOT/runner/submitter/controller.toml
 
 部署的 Runner 默认将 `CI_SUBMITTER_PATH` 指向 `<core_root>/runner/submitter/ci_client.py`。可用 `CI_SUBMITTER_CONFIG` 指定配置。被测仓库的脚本和覆盖率导入迁移见[被测仓库适配指南](../docs/ci-consumer-migration.md)。V3 使用同目录的 `test_map_store.py` 发布全量映射、获取兼容且为当前 HEAD 祖先的历史映射；没有适用记录时按仓库既有规则运行全量测试。GitHub Hosted 仍使用其自身的 artifact 路径。
 
-`ci_client.py [--config <配置>] status` 通过 CI 服务端请求只读资源快照。管理员 Token 来自 `~/.config/compute/compute_client.toml` 的 `token` 字段，也可用 `COMPUTE_CLIENT_CONFIG` 指定个人配置路径。这里的 `--config` 仍用于选择 CI Socket 配置。控制器先向独立权限服务查询 `query_status_permission`，成功后才使用自己的 Slurm 认证环境查询固定节点、分区、队列和 GPU drain 状态。CLI 输出一个 JSON 对象（`version: 1`、`observed_at`、`partitions`、`nodes`、`jobs`、`workflows`）；Workflow 记录包含来源、提交者及 Task/Job/状态对应关系。节点记录包含调度资源、当前分配与独占 owner 标志，不返回 SSH 目标、认证配置、owner 文件内容或原始 Slurm 输出。普通用户、缺少 Token 或授权服务异常时拒绝，不回退为直接访问 Slurm。`status` 不提交任务、不修改资源、不占用计算节点，结果只是调度快照，不构成资源预留。
+`ci_client.py [--config <配置>] status` 通过 CI 服务端请求只读资源快照。管理员凭据从 `~/.netrc` 中按 `compute_client.toml` 的 `controller_host` 读取，也可用 `COMPUTE_CLIENT_CONFIG` 指定个人配置路径。这里的 `--config` 仍用于选择 CI Socket 配置。控制器先向独立权限服务查询 `query_status_permission`，成功后才使用自己的 Slurm 认证环境查询固定节点、分区、队列和 GPU drain 状态。CLI 输出一个 JSON 对象（`version: 1`、`observed_at`、`partitions`、`nodes`、`jobs`、`workflows`）；Workflow 记录包含来源、提交者及 Task/Job/状态对应关系。节点记录包含调度资源、当前分配与独占 owner 标志，不返回 SSH 目标、认证配置、owner 文件内容或原始 Slurm 输出。普通用户、缺少凭据 或授权服务异常时拒绝，不回退为直接访问 Slurm。`status` 不提交任务、不修改资源、不占用计算节点，结果只是调度快照，不构成资源预留。
 
 此接口需要同时更新控制端的 Submitter 服务及 CLI；在现有 workflow 排空后重启 Submitter 即可，不需要重启 Slurm、注册 Runner 或升级 Executor。
 
@@ -132,8 +132,7 @@ The compute CLI adds `query-user-info USER`, `query-usage --scope self
 --start-time TIME --end-time TIME`, `cancel-user-tasks USER`,
 `query-service-logs`, the node/GPU drain/resume commands and
 `set-node-capacity NODE CPU RAM_MIB` / `apply-node-capacity NODE`.
-Administrative calls use the existing personal Token; no permission-setting
-API is added. Stage 3 implementation details and acceptance criteria are in
+Administrative calls use the platform account in `~/.netrc`. Account changes go through the permission service. Stage 3 implementation details and acceptance criteria are in
 the platform specification. Capacity application is conservative: it waits
 for a safe service-owned drain and rejects native configuration changes it
 cannot prove safe.

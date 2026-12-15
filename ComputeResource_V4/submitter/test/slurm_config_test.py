@@ -128,14 +128,14 @@ class Pool_ComputeAdmissionTests(unittest.IsolatedAsyncioTestCase):
             policy = ComputePermission("fixture", "user", True, ("example",), ("H100",), (), 2, {"h100": 1}, 8, 20,
                                        balance=0.001)
             permission = Mock(query_compute=AsyncMock(return_value=policy))
-            request = {"type": "submit_compute", "token": "fixture-token", "workflow_context": {
+            request = {"type": "submit_compute", "login": "fixture", "password": "fixture-token", "workflow_context": {
                 "pool": "example", "environment": {"python_path": "/example/python"},
                 "package": {"size": 10, "sha256": "a" * 64}
             }, "task_list": [_pool_task(), _pool_task()]}
             with patch("compute.admission.collect_resource_status") as inventory:
                 plan = await admission.check(request, permission)
                 inventory.assert_not_called()
-            permission.query_compute.assert_awaited_once_with("fixture-token", "example", execution=True)
+            permission.query_compute.assert_awaited_once_with("fixture", "fixture-token", "example", execution=True)
             self.assertEqual(plan.context.pool, "example")
             self.assertEqual(plan.task_limit, 8)
             self.assertEqual(len(plan.tasks), 2)

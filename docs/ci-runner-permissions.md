@@ -1,6 +1,6 @@
 # V4 服务账号权限与验证
 
-下文用 `example-runner` 代指节点的 Linux 服务账号，配置 sudoers 时请替换为实际账号。`[compute.users.example]` 中的 `example` 是提交者的平台 ID。私有池按节点选择个人身份或公共账号直连。服务账号无需读写所有用户的家目录、数据集或实验目录。
+下文用 `example-runner` 代指节点的 Linux 服务账号，配置 sudoers 时请替换为实际账号。`[compute.users.u000001]` 中的 `u000001` 是提交者的平台 ID。私有池按节点选择个人身份或公共账号直连。服务账号无需读写所有用户的家目录、数据集或实验目录。
 
 ## 1. 权限清单
 
@@ -33,10 +33,10 @@ printf '%s\n' '{"operation":"probe"}' | sudo -n /usr/local/bin/compute-launcher
 
 ## 3. Core 交付验证
 
-私有池和机构池共用 Core 的 `runner/submitter/controller.toml` 中的 `[compute.users.<用户名>]`。报告只留在 Core 时无需配置交付。直写配置 `result_roots`，SSH 交付配置 `ssh_target`、`ssh_result_root` 和用户专用密钥。改后重启提交器使配置生效。
+私有池和机构池共用 Core 的 `runner/submitter/controller.toml` 中的 `[compute.users.<user_id>]`。报告只留在 Core 时无需配置交付。直写配置 `result_roots`，SSH 交付配置 `ssh_target`、`ssh_result_root` 和用户专用密钥。改后重启提交器使配置生效。
 
 ```toml
-[compute.users.example]
+[compute.users.u000001]
 result_roots = ["/shared/results/example"]
 ssh_target = "receiver.example.invalid"
 ssh_result_root = "/receiver/results/example"

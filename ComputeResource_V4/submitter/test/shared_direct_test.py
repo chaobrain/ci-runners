@@ -102,7 +102,7 @@ class SharedDirect_ControlTest(LocalComputeCase):
             if self.real_scopes:
                 self.assertIn("ci-job-101-", Path(f"/proc/{child}/cgroup").read_text())
             reply, _, _ = await self.open_request({"type": "cancel_task", "workflow_id": workflow,
-                                                   "token": self.tokens["alice"], "task_id": "task-0"})
+                                                   "login": "alice", "password": self.passwords["alice"], "task_id": "task-0"})
             self.assertEqual(reply["state"], "CANCELLING")
             await wait_for(lambda: self.core.slurm_jobs_by_id[101].finished)
             for pid in (parent, child):

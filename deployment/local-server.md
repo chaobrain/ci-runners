@@ -15,13 +15,18 @@ test -e "$cfg/compute_client.toml" || install -m 600 compute_client.toml.example
 管理员需提供可信的公开 CA 证书（或用于信任的自签名服务器证书）。将证书放入个人配置目录并填写以下字段。示例地址须替换为实际分配的固定地址，并与服务器证书身份匹配。
 
 ```toml
-controller_host = "192.0.2.10"
+controller_host = "server.example.invalid"
 controller_port = 8766
 tls_ca_file = "controller-ca.pem"
-token = "<个人 Token>"
 ```
 
-每人填写自己的 `token`，不要共享该文件或放入任务源码目录。在 POSIX 系统上，配置必须归当前用户所有且组和其他用户没有访问权限（`chmod 600`）。从旧版迁移时，使用对应 Compute 主机的原 Token 即可。
+在 `~/.netrc` 中添加与 `controller_host` 完全匹配的条目。主机名不带端口。使用权限服务登记的用户名和签发的密码，PyPI 使用同一主机名时共用此条目。将 TOML 和 `.netrc` 的权限都设为 `0600`。TOML 不再接受 `token`。
+
+```text
+machine server.example.invalid
+login example-user
+password REPLACE_WITH_ISSUED_PASSWORD
+```
 
 `tls_ca_file` 可相对于个人配置目录，也可以是绝对路径。CLI 必须校验服务器证书及主机名，不支持明文 TCP 或跳过证书验证。
 
@@ -37,4 +42,4 @@ python3 compute_submitter.py cancel "$workflow_id" "$task_id"
 python3 compute_submitter.py attach "$workflow_id"
 ```
 
-CLI 收到 `source_received` 后可断开，算例由控制器继续执行，可按 Workflow ID 接回新产生的输出。完整日志的位置由控制器在提交回执的 `report_dir` 字段中返回；控制器报告目录保持现有授权机制，不提供报告文件自动下载。业务任务可直接读写计算节点可见的 NFS 共享数据和结果路径，无需把这些数据打包上传。个人请求由控制器通过独立权限服务认证；持有管理员 Token 才可调用 `status`。
+CLI 收到 `source_received` 后可断开，算例由控制器继续执行，可按 Workflow ID 接回新产生的输出。完整日志的位置由控制器在提交回执的 `report_dir` 字段中返回；控制器报告目录保持现有授权机制，不提供报告文件自动下载。业务任务可直接读写计算节点可见的 NFS 共享数据和结果路径，无需把这些数据打包上传。个人请求由控制器通过独立权限服务认证；平台管理员才可调用 `status`。

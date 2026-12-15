@@ -14,10 +14,10 @@
 - `config/slurm.toml` 可选：机构算力池的独立配置，使用 `templates/controller/slurm.toml.example` 为起点。未提供时保持私有集群行为。实际登录地址、Lustre 路径、Python、Account、QoS、GPU 参数留待机构确认；在线调整额度保存在控制器运行目录的同名配置中，普通重新部署不覆盖。机构任务接入前还须在 `controller.toml` 的 `[compute]` 内指定 `permission_report_token_file`，由控制器使用专用凭据上报 Compute 和 CI 的实际用量。
 - `config/nodes/<node>.toml`：执行器的本地资源映射和运行模式。使用 `templates/executor/executor.toml.example` 作为起点。
 - `config/runner.toml`：可选的 GitHub Runner 配置，见 [Runner 模板](../templates/controller/runner.toml.example)。可选 `[proxy]` 仅供管理员单独运行代理配置工具使用。部署时不会注册实例或启停代理。
-- `config/permissions.json`：开发环境独立权限服务的用户授权表，权限服务从此处读取，不随控制器或执行器打包。模板见 `templates/permission_server/permissions.json.example`。将示例摘要替换为各自的实际 SHA-256 摘要。权限服务的 `--permissions` 可指定其他实际文件。
-- `permissions.accounts.json`：启用注册时，按 `templates/permission_server/permissions.accounts.json.example` 在权限表旁创建可信账号清单。这两份模板是相邻 `permission_server/` 项目中公开模板的副本。
+- `permission_server/config/users.json` 保存平台账号，`permission_server/config/permissions.json` 保存四个模块的独立授权。两者由仓库根目录下的权限服务维护。在 `permission_server/` 运行 `python3 server.py --init-admin example-admin` 初始化空表，`templates/permission_server/` 提供两个空表模板。参见[权限服务说明](../permission_server/README.md)。
+- 管理员在授予 Compute 时填写已开通的 Linux 登录名、UID 和主 GID。调度器的 `[compute.users.<user_id>]` 和机构池的 `compute_accounts` 均使用注册返回的平台 ID。
 - `templates/executor/` 下的 JSON 模板：`compute-launcher.accounts.json` 和 `compute-launcher.gpu.json` 由管理员按需安装到启动器所在目录；可选的 `gpu-occupancy-exemptions.json` 放入 `config/`。见[执行器部署](executor.md)。
-- `~/.config/compute/compute_client.toml`：SDK、CLI 和 CI 管理查询共用的个人配置。使用 `templates/client/compute_client.toml.example`，填写 `controller_host`、`controller_port`、`tls_ca_file` 和个人 `token`，权限设为 `0600`。可用 `COMPUTE_CLIENT_CONFIG` 指定其他路径。参见[客户端配置](local-server.md)。
+- SDK、CLI 和 CI 管理查询使用 `~/.config/compute/compute_client.toml` 和 `~/.netrc`，两者均为 `0600`。从 `templates/client/` 取得两份模板。`COMPUTE_CLIENT_CONFIG` 只覆盖 TOML 的路径。参见[客户端配置](local-server.md)。
 - 控制器需要 `vendor/slurm-26.11.0.tar.bz2` 和干净的 `vendor/runner-template-2.338.2/`。Slurm 编译脚本使用 `SLURM/SHA256SUMS` 校验归档。
 
 `config/` 与 `vendor/` 均不纳入 Git。部署时如果实际文件位于其他目录，用 `--config-dir`、`--vendor-dir` 指定。权限服务和用户端独立读取其配置，不由安装器复制。
@@ -27,14 +27,14 @@
 **只支持新配置。** 先排空任务，备份部署源和运行配置。安装器不会导入旧文件或迁移凭据。
 
 1. 按[调度器模板](../templates/controller/controller.toml.example)创建 **`config/controller.toml`**，从 `submitter.toml` 迁入分区、调度参数和 `[executors.<节点名>]`。将没有 SSH 的节点也写成空表（如 `[executors.node-b]`），再移除 `executor_names` 列表。`core_root`、`slurm_bin_dir`、`slurm_conf_path`、`inventory_path` 由安装器根据 `--root` 生成。
-2. 启用算例时，将 `compute_server.toml`（旧名 `compute_submitter.toml`）的监听、TLS 和权限服务参数放入同一文件的 **`[compute]`**，将 `[users.<用户名>]` 改为 `[compute.users.<用户名>]`。仅使用私有池 CI 时省略整个 `[compute]`。
+2. 启用算例时，将 `compute_server.toml`（旧名 `compute_submitter.toml`）的监听、TLS 和权限服务参数放入同一文件的 **`[compute]`**，将 `[users.<用户名>]` 改为 `[compute.users.<user_id>]`。仅使用私有池 CI 时省略整个 `[compute]`。
    - 移除旧 Socket 字段、`default_waiting_limit`、`waiting_limit` 和本地用户凭据。权限服务用 `task_limit` 控制排队限制。
    - 从启动命令移除 `--compute-config`。如显式设置了 `CI_SUBMITTER_CONFIG`，改指向 `<core_root>/runner/submitter/controller.toml`。
 3. 启用 GitHub Runner 时创建 **`config/runner.toml`**。将 `runner.conf` 的变量名改为小写（如 `RUNNER_URL` → `runner_url`），字符串加引号。地址与路径填写实际值，不使用 Shell 变量或命令替换。
    - `runner_count` 和 `runner_name_prefix` 只保留在顶层，核对与已注册实例一致。
    - 使用代理时，将 `proxy.toml` 的代理字段移至 `[proxy]`。省略该表不会卸载已安装的代理服务。
 4. 在每台执行器对应的 **`config/nodes/<节点名>.toml`** 中移除 `executor_name` 和 `local_resource_groups`，保留 CPU/GPU 映射与隔离策略。部署命令传入 `--root` 和 `--python`。安装器按文件名生成运行配置中的 `executor_name`。
-5. 每个客户端将 `compute_submitter.toml` 的连接参数迁到 **`~/.config/compute/compute_client.toml`**，把 `.netrc` 中对应 Compute 主机的个人 Token 填入 `token` 字段，设置文件权限为 `0600`。相对 CA 路径以新配置所在目录为准。SDK、CLI 和 CI 管理查询只读取新配置，详见[客户端配置](local-server.md)。
+5. 用 `~/.config/compute/compute_client.toml` 保存连接参数与 CA 路径。将权限服务新签发的登录名与密码写入 `~/.netrc`。客户端拒绝旧的 `token` 字段。旧账号表和旧个人凭据不导入。
 6. 核对现有运行值后**重新部署**。请执行下方的常规部署，单独运行 `--map-store-only` 无法完成迁移。更新 Runner 启动环境后再接收任务。
    - 已有 `<core_root>/runner/submitter/controller.toml` 时，部署保留现有设置，包括完整的 `[compute]`，不会从源模板恢复已删除的用户。
    - 已有 `<core_root>/gitrunner/runner.toml` 时，部署保留整份文件。

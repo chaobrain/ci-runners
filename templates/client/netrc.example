@@ -1,0 +1,4 @@
+# Install as ~/.netrc with mode 0600. Use the same hostname for pip and Compute.
+machine server.example.invalid
+login example-user
+password REPLACE_WITH_ISSUED_PASSWORD

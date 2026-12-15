@@ -39,3 +39,5 @@ _diag/
 **/compute_server.toml
 **/nodes/*.toml
 **/SLURM/inventory.toml
+.netrc
+_netrc

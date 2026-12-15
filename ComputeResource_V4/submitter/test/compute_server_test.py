@@ -124,10 +124,10 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
         (self.project / "run.py").write_text("print('ran')\n")
         self.allowed = self.root / "authorized"
         self.allowed.mkdir()
-        self.tokens = {name: secrets.token_hex(32) for name in ("alice", "bob", "admin")}
+        self.passwords = {name: secrets.token_hex(32) for name in ("alice", "bob", "admin")}
         self.permission = PermissionFixture({token: compute_policy(name, self.node_names,
                                              role="admin" if name == "admin" else "user")
-                                             for name, token in self.tokens.items()})
+                                             for name, token in self.passwords.items()})
         self.addCleanup(self.permission.close)
         self.tls = TLSFixture(self.root)
         self.config = self.root / "controller.toml"
@@ -137,7 +137,7 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
             '\n'.join(f'[compute.users.{name}]\n'
                       f'result_roots = [{json.dumps(str(self.allowed))}]\n'
                       + ('account = "research"\n' if name == "alice" else "")
-                      for name in self.tokens)
+                      for name in self.passwords)
         )
         self.client_config = self.root / "compute_client.toml"
         self._client_select("alice")
@@ -247,7 +247,7 @@ elif request["operation"] != "stop":
         context = dict(plan["workflow_context"])
         stream = io.BytesIO()
         context["package"] = pack_source(context.pop("source"), stream)
-        return ({"type": "submit_compute", "token": self.tokens[name],
+        return ({"type": "submit_compute", "login": name, "password": self.passwords[name],
                  "workflow_context": context, "task_list": plan["task_list"]}, stream.getvalue())
 
     async def open_request(self, request, socket_path=None):
@@ -274,7 +274,7 @@ elif request["operation"] != "stop":
         self.fail("connection closed before result")
 
     def _client_select(self, user):
-        self.tls.client_write(self.client_config, token=self.tokens[user])
+        self.tls.client_write(self.client_config, login=user, password=self.passwords[user])
 
     async def start_cli(self, plan, program=None):
         cli = COMPUTE_CLIENT_DIR / "compute_client.py"
@@ -399,7 +399,7 @@ class ComputeTest(LocalComputeCase):
         self.assertEqual(json.loads(journal.splitlines()[-1])["event"], "finished")
         restored = Scheduler(self.settings, self.slurm).load_compute_record(ack["workflow_id"], user="alice")
         self.assertEqual(restored["delivery"], result["delivery"])
-        history, _, _ = await self.open_request({"type": "query_history", "token": self.tokens["alice"]})
+        history, _, _ = await self.open_request({"type": "query_history", "login": "alice", "password": self.passwords["alice"]})
         self.assertEqual(history["workflows"][0]["delivery"], result["delivery"])
         self.assertEqual((core / "scheduler.jsonl").read_bytes(), journal)
 
@@ -521,7 +521,7 @@ class ComputeTest(LocalComputeCase):
         self.assertTrue(all("--account=research" in args for args in self.slurm.submissions))
         journal = (self.settings.workflow_result_root / ack["workflow_id"] / "scheduler.jsonl").read_text()
         self.assertEqual(json.loads(journal.splitlines()[0])["submitter"], "alice")
-        self.assertNotIn(self.tokens["alice"], journal + stdout.decode())
+        self.assertNotIn(self.passwords["alice"], journal + stdout.decode())
         self.assertEqual(await self.core.Compute_Pending("alice"), [])
 
     async def test_selected_source_and_disconnect_after_last_byte(self):
@@ -636,11 +636,11 @@ class ComputeTest(LocalComputeCase):
         self.assertEqual(workflow.slurm_job_ids, [101, 102])
         self.assertEqual(self.slurm.held, {102})
         self.assertFalse(any(arg.startswith("--account=") for args in self.slurm.submissions for arg in args))
-        token = self.tokens["bob"]
-        status, _, _ = await self.open_request({"type": "query_user_status", "token": token})
+        token = self.passwords["bob"]
+        status, _, _ = await self.open_request({"type": "query_user_status", "login": "bob", "password": token})
         self.assertEqual((status["user_pending_count"], status["gpu_committed"], status["gpu_dispatch_remaining"]),
                          (2, 2, 0))
-        owner = {"token": token, "workflow_id": workflow.workflow_id}
+        owner = {"login": "bob", "password": token, "workflow_id": workflow.workflow_id}
         query = {**owner, "type": "query_task", "task_id": "task-1"}
         waiting, _, _ = await self.open_request(query)
         self.assertEqual((waiting["job_id"], waiting["queue_reason"], waiting["gpu_committed"]),
@@ -655,7 +655,7 @@ class ComputeTest(LocalComputeCase):
         self.assertEqual(self.core.gpu_quota_status("bob")["gpu_committed"], 0)
 
     async def test_concurrent_uploads_share_the_slurm_pending_limit(self):
-        self.permission.policies[self.tokens["alice"]]["task_limit"] = 1
+        self.permission.policies[self.passwords["alice"]]["task_limit"] = 1
         request, package = self.wire()
         replies = await asyncio.gather(self.open_request(request), self.open_request(request))
         self.assertTrue(all(ack["accepted"] for ack, _, _ in replies))
@@ -693,8 +693,8 @@ class ComputeTest(LocalComputeCase):
         self.assertIn("Slurm pending task limit exceeded", task["error"])
         workflow = workflows[admitted]
         job_id, = workflow.slurm_job_ids
-        token = self.tokens["alice"]
-        query = {"type": "query_task", "workflow_id": workflow.workflow_id, "task_id": "task-0", "token": token}
+        token = self.passwords["alice"]
+        query = {"type": "query_task", "workflow_id": workflow.workflow_id, "task_id": "task-0", "login": "alice", "password": token}
         status, _, _ = await self.open_request(query)
         self.assertEqual((status["job_id"], status["state"], status["queue_reason"]), (job_id, "QUEUED", "Resources"))
 
@@ -741,15 +741,15 @@ class ComputeTest(LocalComputeCase):
             await wait_for(lambda: job.snapshot()["state"] == "ALLOCATED")
             control = {"workflow_id": workflow.workflow_id, "task_id": "task-0"}
             for user, action in (("bob", "cancel_task"), ("admin", "query_task")):
-                denied, _, _ = await self.open_request({**control, "type": action, "token": self.tokens[user]})
+                denied, _, _ = await self.open_request({**control, "type": action, "login": user, "password": self.passwords[user]})
                 self.assertFalse(denied["accepted"])
-            cancelled, _, _ = await self.open_request({**control, "type": "cancel_task", "token": self.tokens["admin"]})
+            cancelled, _, _ = await self.open_request({**control, "type": "cancel_task", "login": "admin", "password": self.passwords["admin"]})
             self.assertIn(cancelled["state"], {"CANCELLING", "CANCELLED"})
             result = await self.read_result(reader)
         self.assertEqual(result["job_results"][0]["state"], "CANCELLED")
 
     async def test_submission_duration_rejects_entire_batch_and_publishes_policy(self):
-        policy = self.permission.policies[self.tokens["alice"]]
+        policy = self.permission.policies[self.passwords["alice"]]
         policy.update(max_task_minutes=3, gpu_limit=1, gpu_model_limits={"fixture_gpu": 1})
         request, _ = self.wire(self.plan(2))
         request["task_list"][1]["resources"]["minutes"] = 3
@@ -761,47 +761,48 @@ class ComputeTest(LocalComputeCase):
         status = self.core.gpu_quota_status("alice")
         self.assertEqual(status["effective_gpu_limit"], 1)
         policy.update(gpu_limit=2)
-        result, _, _ = await self.open_request({"type": "query_user_status", "token": self.tokens["alice"]})
+        result, _, _ = await self.open_request({"type": "query_user_status", "login": "alice", "password": self.passwords["alice"]})
         self.assertEqual(result["gpu_limit"], 2)
         self.assertEqual(result["effective_gpu_limit"], 1)
 
-    async def test_live_sibling_permission_service(self):
-        service = Path(__file__).resolve().parents[4] / "permission_server/server.py"
-        if not service.is_file():
-            self.skipTest("standalone permission service is not present beside this checkout")
-        table = self.root / "test-permissions.json"
-        users = {policy["user"]: {**{k: v for k, v in policy.items() if k not in {"authenticated", "user"}},
-                                  "token_sha256": hashlib.sha256(token.encode()).hexdigest()}
-                 for token, policy in self.permission.policies.items()}
-        # Administrative permission does not require personal compute access.
-        users["admin"]["compute_enabled"] = False
-        policy = users.pop("alice")
-        policy.pop("token_sha256")
-        policy.pop("role")
-        account = Fixture_Identity()
-        login = account.pop("linux_user")
-        table.with_suffix(".accounts.json").write_text(json.dumps({login: account}))
-        table.write_text(json.dumps({"users": users}))
+    async def test_live_permission_service(self):
+        service = Path(__file__).resolve().parents[3] / "permission_server/server.py"
+        table = self.root / "permissions.json"
+        bootstrap = await asyncio.create_subprocess_exec(
+            sys.executable, str(service), "--permissions", str(table), "--init-admin", "admin",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        output, _ = await asyncio.wait_for(bootstrap.communicate(), 5)
+        self.assertEqual(bootstrap.returncode, 0)
+        admin = json.loads(output)
+        self.passwords["admin"] = admin["password"]
+        policy = {k: v for k, v in self.permission.policies[self.passwords["alice"]].items()
+                  if k not in {"authenticated", "user", "role", "compute_enabled"}}
+        policy["identity"] = Fixture_Identity()
         process = await asyncio.create_subprocess_exec(sys.executable, str(service), "--permissions", str(table),
                                                       "--port", "0", stdout=asyncio.subprocess.PIPE,
                                                       stderr=asyncio.subprocess.PIPE)
         self.clients.append(process)
         ready = (await asyncio.wait_for(process.stdout.readline(), 5)).decode().strip()
         self.assertTrue(ready.startswith("Listening on http://127.0.0.1:"), ready)
-        self.compute.permission_client = PermissionClient(ready.removeprefix("Listening on "))
-        self.slurm.auto_allocate = True
-        registration = await self.compute.permission_client._request(
-            "register_user", self.tokens["admin"], user_id="alice", linux_user=login, compute=policy)
-        self.assertTrue(registration["accepted"])
-        self.tokens["alice"] = registration["user_token"]
-        users = json.loads(table.read_text())["users"]
+        base = ready.removeprefix("Listening on ")
+        self.compute.permission_client = PermissionClient(base + "/compute/permission")
+        management = PermissionClient(base + "/user/permission")
+        credentials = {"login": "admin", "password": self.passwords["admin"]}
+        for name in ("alice", "bob"):
+            registration = await management._request(
+                "register_user", **credentials, username=name, permissions={"compute": policy} if name == "alice" else {})
+            self.assertTrue(registration["accepted"])
+            self.passwords[name] = registration["password"]
+            if name == "alice":
+                user_id = registration["user_id"]
+        self.assertNotEqual(user_id, "alice")
         missing, _ = self.wire(name="bob")
         response, _, _ = await self.open_request(missing)
         self.assertFalse(response["accepted"])
-        self.assertIn("execution identity", response["error"])
+        self.assertIn("permission_denied", response["error"])
         request, package = self.wire()
         over_limit = json.loads(json.dumps(request))
-        over_limit["task_list"][0]["resources"]["minutes"] = users["alice"]["max_task_minutes"]
+        over_limit["task_list"][0]["resources"]["minutes"] = policy["max_task_minutes"]
         rejected, _, _ = await self.open_request(over_limit)
         self.assertFalse(rejected["accepted"])
         ack, reader, writer = await self.open_request(request)
@@ -810,55 +811,64 @@ class ComputeTest(LocalComputeCase):
         writer.write(package)
         await writer.drain()
         self.assertEqual(json.loads(await reader.readline())["type"], "source_received")
-        result = await self.read_result(reader)
-        self.assertTrue(result["success"], result)
-        # A changed permission file takes effect on the very next operation.
-        users["alice"]["compute_enabled"] = False
-        replacement = table.with_suffix(".tmp")
-        replacement.write_text(json.dumps({"users": users}))
-        replacement.replace(table)
+        await wait_for(lambda: self.slurm.states.get(101) == "PENDING")
+        decision = await management._request("delete_user_permission", **credentials, user_id=user_id, module="compute")
+        self.assertTrue(decision["accepted"])
         rejected, _, _ = await self.open_request(request)
         self.assertFalse(rejected["accepted"])
-        history, _, _ = await self.open_request({"type": "query_history", "token": self.tokens["alice"]})
-        self.assertEqual(history["workflows"][0]["workflow_id"], ack["workflow_id"])
-        personal, _, _ = await self.open_request({"type": "query_user_status", "token": self.tokens["alice"]})
-        self.assertFalse(personal["compute_enabled"])
-        self.assertEqual(personal["nodes"], [])
-        self.assertEqual(personal["user_task_count"], 0)
-        self.assertEqual(personal["max_task_minutes"], 0)
-        # Exercise all three independent reverse queries through the actual
-        # sibling HTTP server, including administrator disabled compute access.
-        status, _, _ = await self.open_request({"type": "status", "token": self.tokens["admin"]})
+        for action in ("query_history", "query_user_status", "cancel_task"):
+            fields = {"task_id": "task-0", "workflow_id": ack["workflow_id"]} if action == "cancel_task" else {}
+            denied, _, _ = await self.open_request({"type": action, "login": "alice",
+                                                    "password": self.passwords["alice"], **fields})
+            self.assertEqual(denied["error"], "permission_denied")
+        # Revocation does not cancel a job the scheduler has already admitted.
+        self.assertEqual(self.slurm.states[101], "PENDING")
+        self.slurm.states[101] = "RUNNING"
+        result = await self.read_result(reader)
+        self.assertTrue(result["success"], result)
+        journal = (self.settings.workflow_result_root / ack["workflow_id"] / "scheduler.jsonl").read_text()
+        self.assertNotIn(self.passwords["alice"], journal)
+        self.assertIn(user_id, journal)
+        # An administrator needs no personal Compute grant to manage the platform.
+        status, _, _ = await self.open_request({"type": "status", "login": "admin", "password": self.passwords["admin"]})
         self.assertTrue(status["success"], status)
-        status_denied, _, _ = await self.open_request({"type": "status", "token": self.tokens["alice"]})
+        status_denied, _, _ = await self.open_request({"type": "status", "login": "alice", "password": self.passwords["alice"]})
         self.assertFalse(status_denied["success"])
-        info, _, _ = await self.open_request({"type": "query_user_info", "token": self.tokens["admin"],
-                                             "user_id": "alice"})
-        self.assertEqual(info["requester"], "admin")
-        self.assertEqual(info["user"], "alice")
+        info, _, _ = await self.open_request({"type": "query_user_info", "login": "admin", "password": self.passwords["admin"],
+                                             "user_id": user_id})
+        self.assertEqual(info["requester"], admin["user_id"])
+        self.assertEqual(info["user"], user_id)
         self.assertFalse(info["permission"]["compute_enabled"])
         self.assertEqual(info["permission"]["max_task_minutes"], 0)
         self.assertEqual(info["history"]["workflows"][0]["workflow_id"], ack["workflow_id"])
-        denied, _, _ = await self.open_request({"type": "query_user_info", "token": self.tokens["alice"],
+        denied, _, _ = await self.open_request({"type": "query_user_info", "login": "alice", "password": self.passwords["alice"],
                                                "user_id": "bob"})
         self.assertFalse(denied["accepted"])
-        usage, _, _ = await self.open_request({"type": "query_usage", "token": self.tokens["admin"],
-                                              "scope": "user", "user_id": "alice",
+        usage, _, _ = await self.open_request({"type": "query_usage", "login": "admin", "password": self.passwords["admin"],
+                                              "scope": "user", "user_id": user_id,
                                               "start_time": "2020-01-01T00:00:00Z",
                                               "end_time": "2100-01-01T00:00:00Z"})
         self.assertEqual(usage["type"], "usage")
-        self.assertEqual(usage["user"], "alice")
-        logs, _, _ = await self.open_request({"type": "query_service_logs", "token": self.tokens["admin"]})
+        self.assertEqual(usage["user"], user_id)
+        logs, _, _ = await self.open_request({"type": "query_service_logs", "login": "admin", "password": self.passwords["admin"]})
         self.assertEqual(logs["type"], "service_logs")
-        logs_denied, _, _ = await self.open_request({"type": "query_service_logs", "token": self.tokens["bob"]})
+        logs_denied, _, _ = await self.open_request({"type": "query_service_logs", "login": "bob", "password": self.passwords["bob"]})
         self.assertFalse(logs_denied["accepted"])
-        batch, _, _ = await self.open_request({"type": "cancel_user_tasks", "token": self.tokens["admin"],
-                                              "user_id": "alice"})
+        batch, _, _ = await self.open_request({"type": "cancel_user_tasks", "login": "admin", "password": self.passwords["admin"],
+                                              "user_id": user_id})
         self.assertTrue(batch["accepted"])
         # Non-admin is rejected before a native management command is issued.
-        drain_denied, _, _ = await self.open_request({"type": "drain_node", "token": self.tokens["bob"],
+        drain_denied, _, _ = await self.open_request({"type": "drain_node", "login": "bob", "password": self.passwords["bob"],
                                                      "node": self.node_names[0], "reason": "fixture"})
         self.assertFalse(drain_denied["accepted"])
+
+        self.assertTrue((await management._request("delete_user", **credentials, user_id=user_id))["accepted"])
+        replacement = await management._request(
+            "register_user", **credentials, username="alice", permissions={"compute": policy})
+        self.assertNotEqual(replacement["user_id"], user_id)
+        history, _, _ = await self.open_request({"type": "query_history", "login": "alice",
+                                                "password": replacement["password"]})
+        self.assertEqual(history["workflows"], [])
 
     async def test_wrong_entry_credentials_paths_and_existing_directory_are_rejected(self):
         request, _ = self.wire()
@@ -869,7 +879,7 @@ class ComputeTest(LocalComputeCase):
         escape = self.allowed / "elsewhere"
         escape.symlink_to(self.root)
         for invalid in [
-            {**request, "token": self.tokens["alice"] + "!"},
+            {**request, "login": "alice", "password": self.passwords["alice"] + "!"},
             {**request, "workflow_context": {**context, "environment": {"python_path": "relative"}}},
             {**request, "workflow_context": {**context, "environment": {"requirements": ["package"]}}},
             {**request, "workflow_context": {**context, "result_dir": str(existing)}},

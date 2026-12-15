@@ -19,12 +19,14 @@ ComputeResource_V4/
     └── slurm/     # 机构原生 Slurm 执行器及测试
 SLURM/             # 用户态 Slurm 构建及配置
 runner/            # GitHub 控制 Runner 管理
+permission_server/ # 平台账号与模块授权服务
+file_sys/          # 文件系统核心、数据提交和 NFS 权限管理
 deployment/       # 唯一部署入口及安装实现
 templates/        # 按角色划分的配置模板
 ├── client/       # 算例客户端
 ├── controller/   # 调度器、Slurm、Runner 和代理
 ├── executor/     # 执行器、启动器及 GPU 占用规则
-└── permission_server/ # 权限表与注册账号清单
+└── permission_server/ # 用户表与模块授权表
 examples/workspace/ # 用户工作区模板，包含 A–E 算例、输入生成脚本和测试
 docs/             # V3 架构文档
 src/ComputeResource/ # 用户端 Python SDK
@@ -53,7 +55,7 @@ raise SystemExit(0 if result.get("success") is True else 1)
 
 `success` 表示计算结果，`delivery.status` 表示交付结果。SDK 仅在交付成功时返回 `result_dir`。程序写入 `CI_JOB_RESULT_DIR` 的产物随报告交付，直接向其他 NFS 目录写入由程序自行处理。参见[提交与结果说明](docs/compute-client-usage.md)。
 
-SDK 和 CLI 默认读取 `~/.config/compute/compute_client.toml`（权限 `0600`），在[客户端配置](templates/client/compute_client.toml.example)中填写连接参数、CA 路径和个人 `token`。可通过 `config=`、`--config` 或 `COMPUTE_CLIENT_CONFIG` 指定路径。调度器与算例入口共用 [controller.toml](templates/controller/controller.toml.example)。旧部署参见[手动迁移](deployment/README.md#手动迁移)。
+SDK 和 CLI 默认读取 `~/.config/compute/compute_client.toml`（权限 `0600`），在[客户端配置](templates/client/compute_client.toml.example)中填写连接参数和 CA 路径。按 [netrc 模板](templates/client/netrc.example) 在 `~/.netrc` 中填写主机、登录名和密码（权限 `0600`）。可通过 `config=`、`--config` 或 `COMPUTE_CLIENT_CONFIG` 指定路径。调度器与算例入口共用 [controller.toml](templates/controller/controller.toml.example)。旧部署参见[手动迁移](deployment/README.md#手动迁移)。
 
 [工作区示例](examples/workspace/README.md)通过 SDK 提交[私有池算例 A–D](examples/workspace/submit.py)和[机构 Slurm 算例 E](examples/workspace/submit_slurm.py)。
 

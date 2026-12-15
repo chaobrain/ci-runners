@@ -13,7 +13,7 @@
 ## 准备
 
 1. 提交机使用 Python 3.13 或更高版本，安装与模板配套的 ComputeResource SDK。从源码安装时在仓库根目录执行 `python3 -m pip install .`。
-2. 在 `~/.config/compute/compute_client.toml` 中填写控制器地址、端口、CA 路径和个人 `token`，将权限设为 `0600`。提交时配置优先级为 `--config`、`COMPUTE_CLIENT_CONFIG`、SDK 默认路径。
+2. 在 `~/.config/compute/compute_client.toml` 中填写控制器地址、端口和 CA 路径，在 `~/.netrc` 填写对应主机的 `login` 与 `password`。两份文件权限设为 `0600`。提交时配置优先级为 `--config`、`COMPUTE_CLIENT_CONFIG`、SDK 默认路径。
 3. 确认计算节点上的 Python 解释器绝对路径和依赖。A–D 需要 JAX 和 NumPy，GPU 任务还需要适配节点的 CUDA 环境。B 需要支持 cuSPARSE 的 JAX 版本。E 只依赖标准库。
 4. A、B、C 首次运行前，在本目录用装有 NumPy 的 Python 执行 `python3 generate_inputs.py`。脚本使用固定种子生成各任务的 `local_data.npz`，保留已有文件。输入随任务上传，无需预先在共享盘放置数据。
 

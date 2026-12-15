@@ -26,7 +26,7 @@ _COMPUTE_PRIVATE_REPORT = re.compile(
 )
 
 
-def pack_source(source: dict, stream) -> dict:
+def pack_source(source: dict, stream, *, config_path: Path | None = None) -> dict:
     if not isinstance(source, dict) or set(source) - {"root", "include"} or not source.get("root"):
         raise ValueError("source must specify a root directory and optional include list")
     root = Path(source["root"]).resolve(strict=True)
@@ -36,6 +36,17 @@ def pack_source(source: dict, stream) -> dict:
     if not isinstance(included, list) or not included:
         raise ValueError("source.include must be a nonempty list")
     selected = {_protocol.relative_path(name) for name in included}
+    config_info = config_path.stat() if config_path is not None else None
+
+    def _source_filter(member):
+        path = root / member.name
+        if path.name == "compute_client.toml":
+            return None
+        if (config_info and (member.islnk() or member.size == config_info.st_size)
+                and os.path.samestat(path.lstat(), config_info)):
+            return None
+        return member
+
     with tarfile.open(fileobj=stream, mode="w|", dereference=False) as archive:
         for relative in sorted(selected):
             if any(parent in selected for parent in relative.parents):
@@ -43,11 +54,11 @@ def pack_source(source: dict, stream) -> dict:
             path = root / relative
             if relative == Path("."):
                 for entry in sorted(root.iterdir()):
-                    archive.add(entry, arcname=entry.name)
+                    archive.add(entry, arcname=entry.name, filter=_source_filter)
             else:
                 if not path.parent.resolve(strict=True).is_relative_to(root):
                     raise ValueError("source.include escapes source.root")
-                archive.add(path, arcname=relative.as_posix())
+                archive.add(path, arcname=relative.as_posix(), filter=_source_filter)
     size = stream.tell()
     stream.seek(0)
     digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -55,22 +66,11 @@ def pack_source(source: dict, stream) -> dict:
     return {"size": size, "sha256": digest}
 
 
-def _client_settings(config):
-    settings = _protocol.Local_config_read(config)
-    return _protocol.Token_read(settings.controller_host), settings
-
-
-def _compute_config_path(config):
-    if config is None:
-        config = os.environ.get("COMPUTE_SUBMITTER_CONFIG", Path.home() / ".config/compute/compute_submitter.toml")
-    return Path(config).expanduser()
-
-
 def _compute_control_messages(config, action, workflow_id=None, task_id=None, **fields):
-    token, settings = _client_settings(config)
+    settings = _protocol.Local_config_read(_protocol.Local_config_path(config))
     if {"type", "token"} & fields.keys():
         raise ValueError("invalid compute control fields")
-    request = {"type": action, "token": token, **fields}
+    request = {"type": action, "token": settings.token, **fields}
     if workflow_id is not None:
         request["workflow_id"] = workflow_id
     if task_id is not None:
@@ -84,7 +84,7 @@ def _compute_control_messages(config, action, workflow_id=None, task_id=None, **
 
 
 def _compute_control_reply(config, action, reply_type, **fields):
-    with closing(_compute_control_messages(_compute_config_path(config), action, **fields)) as messages:
+    with closing(_compute_control_messages(config, action, **fields)) as messages:
         response = next(messages, None)
     if response is None:
         raise RuntimeError("compute connection closed before the result")
@@ -126,11 +126,12 @@ def _compute_context(plan):
     return dict(context)
 
 
-def _compute_submit(config: Path, context: dict, tasks, emit) -> dict:
-    token, settings = _client_settings(config)
+def _compute_submit(config: str | Path | None, context: dict, tasks, emit) -> dict:
+    config_path = _protocol.Local_config_path(config)
+    settings = _protocol.Local_config_read(config_path)
     with tempfile.TemporaryFile() as stream:
-        context["package"] = pack_source(context.pop("source"), stream)
-        request = {"type": "submit_compute", "token": token, "workflow_context": context, "task_list": tasks}
+        context["package"] = pack_source(context.pop("source"), stream, config_path=config_path)
+        request = {"type": "submit_compute", "token": settings.token, "workflow_context": context, "task_list": tasks}
         try:
             _protocol.validate_submit_request(request)
             _protocol.validate_submit_context(context)
@@ -201,11 +202,11 @@ def Compute_Submit(
         if on_event is not None:
             on_event(_compute_public_event(event, controller_dir))
 
-    response = _compute_submit(_compute_config_path(config), context, plan["task_list"], _compute_event)
+    response = _compute_submit(config, context, plan["task_list"], _compute_event)
     return _compute_public_event(response, controller_dir)
 
 
-def submit(config: Path, plan: dict) -> int:
+def submit(config: Path | None, plan: dict) -> int:
     def _compute_jsonl(event, line=None):
         if line is None:
             print(json.dumps(event, ensure_ascii=False), flush=True)
@@ -219,7 +220,7 @@ def submit(config: Path, plan: dict) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=_protocol.Local_config_path(__file__))
+    parser.add_argument("--config", type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
     command = commands.add_parser("submit")
     command.add_argument("--output-format", choices=("jsonl",), default="jsonl")
@@ -289,7 +290,7 @@ def main() -> int:
             return control(args.config, args.action, **fields)
         return submit(args.config, json.load(sys.stdin))
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, tarfile.TarError) as exc:
-        print(f"compute_submitter: {exc}", file=sys.stderr)
+        print(f"compute_client: {exc}", file=sys.stderr)
         return 1
 
 

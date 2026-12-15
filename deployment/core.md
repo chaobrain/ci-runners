@@ -4,14 +4,14 @@
 
 ## 普通算例的身份与报告交付
 
-私有池在 `submitter.toml` 的 `[executors.<节点名>]` 内设置 `compute_mode`。用户身份节点使用默认值 `"user_uid"`。公共账号直连节点在此处和对应的节点配置中都填 `"shared_direct"`，继续使用私有池分区。机构池沿用 `slurm.toml`。
+私有池在 `controller.toml` 的 `[executors.<节点名>]` 内设置 `compute_mode`。用户身份节点使用默认值 `"user_uid"`。公共账号直连节点在此处和对应的节点配置中都填 `"shared_direct"`，继续使用私有池分区。机构池沿用 `slurm.toml`。
 
-升级前等在途任务完成。重新部署 Core 会保留已有的运行配置值，需核对运行目录中的 `runner/submitter/submitter.toml`。两端模式不匹配时，Core 在发送源码前拒绝派发普通算例。
+升级前等在途任务完成。重新部署 Core 会保留已有的运行配置值，需核对运行目录中的 `runner/submitter/controller.toml`。两端模式不匹配时，Core 在发送源码前拒绝派发普通算例。
 
-权限服务须支持 `query_execution_permission`，已有用户需补齐 `identity`。两池共用 `compute_submitter.toml` 的用户交付配置。省略交付参数时报告只留在 Core，无需配置以下项目。
+权限服务须支持 `query_execution_permission`，已有用户需补齐 `identity`。两池共用 `controller.toml` 的 `[compute.users.<用户名>]` 交付配置。省略交付参数时报告只留在 Core，无需配置以下项目。
 
 ```toml
-[users.example]
+[compute.users.example]
 result_roots = ["/shared/results/example"]
 ssh_target = "receiver.example.invalid"
 ssh_result_root = "/receiver/results/example"
@@ -26,7 +26,7 @@ Core 保留原件，另将交付状态保存在 `<core_root>/persistent/deliveri
 
 ## 安装
 
-使用导出的 `server/controller/` 时，在本目录从 `submitter.toml.example`、`SLURM/inventory.toml.example` 生成并填写 `submitter.toml` 和 `SLURM/inventory.toml`。启用算例时另从 `compute_submitter.toml.example` 准备 `compute_submitter.toml`。构建 Slurm 时将对应版本的源码归档放入 `SLURM/`，启用 GitHub Runner 时将官方 Runner 模板放在本目录的 `runner-template-2.338.2/`。随后执行
+使用导出的 `server/controller/` 时，在本目录从 `controller.toml.example`、`SLURM/inventory.toml.example` 创建 `controller.toml` 和 `SLURM/inventory.toml`。每台设备一个 `[executors.<节点名>]`，无需重复填写节点列表或运行路径。启用算例时取消 `[compute]` 和所需字段的注释；不配置该段时仅启用 CI。构建 Slurm 时将对应版本的源码归档放入 `SLURM/`，启用 GitHub Runner 时将官方 Runner 模板放在本目录的 `runner-template-2.338.2/`。随后执行
 
 ```bash
 python3 deploy.py --root /path/to/ci_runner_core --python /path/to/python3.13
@@ -50,9 +50,8 @@ ci_runner_core/
 │   │   ├── compute_queries.py
 │   │   ├── scheduler.py
 │   │   ├── test_map_store.py
-│   │   ├── submitter.toml
-│   │   ├── compute_submitter.toml.example
-│   │   ├── compute_submitter.toml  # 可选，启用独立算例 TLS/TCP 入口
+│   │   ├── controller.toml.example
+│   │   ├── controller.toml  # [compute] 可选
 │   │   ├── run-slurm.sh
 │   │   └── run-submitter.sh
 │   └── source/                # 待分发的源码
@@ -61,9 +60,9 @@ ci_runner_core/
 └── result/                    # workflow 报告
 ```
 
-在提交器的 `runner/submitter/submitter.toml` 配置实际设备的 SSH 目标和执行器根目录。私钥保留在控制器，公钥授权给对应执行器账户；部署不复制私钥。再次部署保留已有设备连接配置。
+在提交器的 `runner/submitter/controller.toml` 配置实际设备的 SSH 目标和执行器根目录。私钥保留在控制器，公钥授权给对应执行器账户；部署不复制私钥。再次部署保留已有设备连接配置。
 
-启用普通算例前，单独部署并启动权限服务；开发环境默认地址为 `http://127.0.0.1:8765/compute/permission`，正式服务地址可在控制器 `compute_submitter.toml` 修改。源码布局中的权限服务默认读取仓库根目录的 `config/permissions.json`，也可通过 `--permissions` 指定权限表；权限表不随本目录导出或安装。旧版控制器本地 `token_sha256` 必须迁移至权限服务并从控制器配置及以前的部署副本移除，非凭据配置继续保留。部署工具拒绝复制含旧凭据的算例配置，不会自动改写真实用户数据。升级前应核对原有普通算例已经停止并完成清理。
+启用普通算例前，单独部署并启动权限服务；开发环境默认地址为 `http://127.0.0.1:8765/compute/permission`，正式服务地址可在`controller.toml` 的 `[compute]` 中修改。源码布局中的权限服务默认读取仓库根目录的 `config/permissions.json`，也可通过 `--permissions` 指定权限表；权限表不随本目录导出或安装。旧版控制器本地 `token_sha256` 必须迁移至权限服务并从控制器配置及以前的部署副本移除，非凭据配置继续保留。部署工具拒绝复制含旧凭据的算例配置，不会自动改写真实用户数据。升级前应核对原有普通算例已经停止并完成清理。
 
 算例服务使用独立 TLS/TCP 监听：`listen_host` 需填控制机固定本机 IP，`listen_port` 默认为 8766（不是 Slurm 的 `--port`）；`tls_cert_file` 和 `tls_key_file` 必须指向实际可读取的绝对路径。证书需匹配用户客户端连接所用的 IP 或域名。TLS 私钥由管理员保存在控制机，不随部署包分发。已有 Unix 算例配置必须显式移除 `socket_path`，填写上述 TCP/TLS 配置后再同步更新程序；安装器会预检而不会自动覆盖已有运行配置。CI 仍通过独立的本机 Unix Socket。
 

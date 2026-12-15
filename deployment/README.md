@@ -4,21 +4,42 @@
 
 ## 本地配置和依赖
 
-要分发独立目录，可先执行 `python3 deployment/deploy.py layout --root <交付目录>`。它从本仓库导出 `server/controller/`、`server/executor/`、`user/local_server/`，并在首次导出时用 [A–E 算例模板](../examples/workspace/README.md)初始化 `user/workspace/`。模板通过 Python SDK 提交，`user/local_server/` 提供独立 CLI。各端的安装、配置与启动说明附在对应目录。
+要分发独立目录，可先执行 `python3 deployment/deploy.py layout --root <交付目录>`。它从本仓库导出 `server/controller/`、`server/executor/`、`server/permission_server/` 和 `user/local_server/`，并在首次导出时用 [A–E 算例模板](../examples/workspace/README.md)初始化 `user/workspace/`。模板通过 Python SDK 提交，`user/local_server/` 提供独立 CLI。权限服务目录仅含两个公开模板，不含服务程序、实际权限表或凭据。
 
-在开发源码目录中，实际配置统一放在 `config/`。各组件只读取其负责的配置；`.example` 文件是示例，不会被自动启用。控制器和执行器的安装配置在安装前检查，Runner 的 Shell 配置仅检查语法、不执行其中的命令，代理配置使用其自身的 TOML 校验规则。
+开发源码目录中的 `config/` 存放服务端部署配置，客户端配置放在个人目录。各组件只读取其负责的配置；`.example` 文件是示例，不会被自动启用。安装前检查控制器、执行器和 Runner 配置。Runner 和代理共用同一份 TOML，不执行配置内容。
 
-- `config/submitter.toml`：控制器根路径、执行器 SSH 连接及默认分区。使用 `templates/submitter.toml.example` 作为起点。
-- `config/compute_submitter.toml` 可选。启用算例时填写控制器固定本机 IP（`listen_host`）、TCP 端口（`listen_port`，默认 8766）、TLS 证书及私钥绝对路径（`tls_cert_file`、`tls_key_file`）。证书身份须匹配客户端使用的固定地址。权限服务地址、超时和结果目录沿用现有字段，私有池的 `users.<用户名>.account` 可省略。再次部署保留运行目录已有的算例配置。迁移旧 Unix Socket 配置时，移除 `socket_path`，填写网络字段，将旧 `token_sha256` 迁移至权限服务后移除本地摘要。用户令牌、授权表及 TLS 私钥不随控制器打包。算例调用和节点解释器要求见 [CI 与算例的两个专用提交器](../docs/ci-runners_v3.md#ci-与算例的两个专用提交器)。
-- `config/inventory.toml`：Slurm 节点及分区资源。使用 `templates/inventory.toml.example` 作为起点。
-- `config/slurm.toml` 可选：机构算力池的独立配置，使用 `templates/slurm.toml.example` 为起点。未提供时保持私有集群行为。实际登录地址、Lustre 路径、Python、Account、QoS、GPU 参数留待机构确认；在线调整额度保存在控制器运行目录的同名配置中，普通重新部署不覆盖。机构任务接入前还须在 `compute_submitter.toml` 指定 `permission_report_token_file`，由控制器使用专用凭据上报 Compute 和 CI 的实际用量。
-- `config/nodes/<node>.toml`：该执行器的本地拓扑、Python 路径及部署根目录。使用 `templates/executor.toml.example` 作为起点。
-- `config/runner.conf`、`config/proxy.toml`：可选控制 Runner 和代理设置，模板位于 `templates/`。已有运行配置不覆盖。
-- `config/permissions.json`：开发环境独立权限服务的用户授权表，权限服务从此处读取，不随控制器或执行器打包。模板见相邻 `permission_server/permissions.json.example`，也可通过权限服务的 `--permissions` 指定其他实际文件。
-- `config/local_server.toml`：从源码运行用户 CLI 时使用的个人配置，填写 `controller_host`、`controller_port` 和可信证书文件 `tls_ca_file`。可以通过 `COMPUTE_SUBMITTER_CONFIG` 或 `--config` 指定其他配置，独立交付仍使用各用户的个人配置。个人 Token 从 `~/.netrc` 中与 `controller_host` 匹配的条目读取。不需要本地转发进程。
+- `config/controller.toml`：按[控制器模板](../templates/controller/controller.toml.example)配置默认分区和 `[executors.<节点名>]`，节点名必须在资源清单中。缺少 SSH 连接参数的节点不自动连接。
+- 同一文件的可选 `[compute]` 启用算例 TLS 入口。填写固定本机 IP `listen_host` 和证书、私钥的绝对路径 `tls_cert_file`、`tls_key_file`。`listen_port` 默认 8766，`permission_server_url` 默认 `http://127.0.0.1:8765/compute/permission`，`permission_server_timeout` 默认 5 秒，`max_package_bytes` 默认 1 GiB。用户交付配置见[控制器说明](core.md)。
+- `config/inventory.toml`：Slurm 节点及分区资源。使用 `templates/controller/inventory.toml.example` 作为起点。
+- `config/slurm.toml` 可选：机构算力池的独立配置，使用 `templates/controller/slurm.toml.example` 为起点。未提供时保持私有集群行为。实际登录地址、Lustre 路径、Python、Account、QoS、GPU 参数留待机构确认；在线调整额度保存在控制器运行目录的同名配置中，普通重新部署不覆盖。机构任务接入前还须在 `controller.toml` 的 `[compute]` 内指定 `permission_report_token_file`，由控制器使用专用凭据上报 Compute 和 CI 的实际用量。
+- `config/nodes/<node>.toml`：执行器的本地资源映射和运行模式。使用 `templates/executor/executor.toml.example` 作为起点。
+- `config/runner.toml`：可选的 GitHub Runner 配置，见 [Runner 模板](../templates/controller/runner.toml.example)。可选 `[proxy]` 仅供管理员单独运行代理配置工具使用。部署时不会注册实例或启停代理。
+- `config/permissions.json`：开发环境独立权限服务的用户授权表，权限服务从此处读取，不随控制器或执行器打包。模板见 `templates/permission_server/permissions.json.example`。将示例摘要替换为各自的实际 SHA-256 摘要。权限服务的 `--permissions` 可指定其他实际文件。
+- `permissions.accounts.json`：启用注册时，按 `templates/permission_server/permissions.accounts.json.example` 在权限表旁创建可信账号清单。这两份模板是相邻 `permission_server/` 项目中公开模板的副本。
+- `templates/executor/` 下的 JSON 模板：`compute-launcher.accounts.json` 和 `compute-launcher.gpu.json` 由管理员按需安装到启动器所在目录；可选的 `gpu-occupancy-exemptions.json` 放入 `config/`。见[执行器部署](executor.md)。
+- `~/.config/compute/compute_client.toml`：SDK、CLI 和 CI 管理查询共用的个人配置。使用 `templates/client/compute_client.toml.example`，填写 `controller_host`、`controller_port`、`tls_ca_file` 和个人 `token`，权限设为 `0600`。可用 `COMPUTE_CLIENT_CONFIG` 指定其他路径。参见[客户端配置](local-server.md)。
 - 控制器需要 `vendor/slurm-26.11.0.tar.bz2` 和干净的 `vendor/runner-template-2.338.2/`。Slurm 编译脚本使用 `SLURM/SHA256SUMS` 校验归档。
 
 `config/` 与 `vendor/` 均不纳入 Git。部署时如果实际文件位于其他目录，用 `--config-dir`、`--vendor-dir` 指定。权限服务和用户端独立读取其配置，不由安装器复制。
+
+## 手动迁移
+
+**只支持新配置。** 先排空任务，备份部署源和运行配置。安装器不会导入旧文件或迁移凭据。
+
+1. 按[调度器模板](../templates/controller/controller.toml.example)创建 **`config/controller.toml`**，从 `submitter.toml` 迁入分区、调度参数和 `[executors.<节点名>]`。将没有 SSH 的节点也写成空表（如 `[executors.node-b]`），再移除 `executor_names` 列表。`core_root`、`slurm_bin_dir`、`slurm_conf_path`、`inventory_path` 由安装器根据 `--root` 生成。
+2. 启用算例时，将 `compute_server.toml`（旧名 `compute_submitter.toml`）的监听、TLS 和权限服务参数放入同一文件的 **`[compute]`**，将 `[users.<用户名>]` 改为 `[compute.users.<用户名>]`。仅使用私有池 CI 时省略整个 `[compute]`。
+   - 移除旧 Socket 字段、`default_waiting_limit`、`waiting_limit` 和本地用户凭据。权限服务用 `task_limit` 控制排队限制。
+   - 从启动命令移除 `--compute-config`。如显式设置了 `CI_SUBMITTER_CONFIG`，改指向 `<core_root>/runner/submitter/controller.toml`。
+3. 启用 GitHub Runner 时创建 **`config/runner.toml`**。将 `runner.conf` 的变量名改为小写（如 `RUNNER_URL` → `runner_url`），字符串加引号。地址与路径填写实际值，不使用 Shell 变量或命令替换。
+   - `runner_count` 和 `runner_name_prefix` 只保留在顶层，核对与已注册实例一致。
+   - 使用代理时，将 `proxy.toml` 的代理字段移至 `[proxy]`。省略该表不会卸载已安装的代理服务。
+4. 在每台执行器对应的 **`config/nodes/<节点名>.toml`** 中移除 `executor_name` 和 `local_resource_groups`，保留 CPU/GPU 映射与隔离策略。部署命令传入 `--root` 和 `--python`。安装器按文件名生成运行配置中的 `executor_name`。
+5. 每个客户端将 `compute_submitter.toml` 的连接参数迁到 **`~/.config/compute/compute_client.toml`**，把 `.netrc` 中对应 Compute 主机的个人 Token 填入 `token` 字段，设置文件权限为 `0600`。相对 CA 路径以新配置所在目录为准。SDK、CLI 和 CI 管理查询只读取新配置，详见[客户端配置](local-server.md)。
+6. 核对现有运行值后**重新部署**。请执行下方的常规部署，单独运行 `--map-store-only` 无法完成迁移。更新 Runner 启动环境后再接收任务。
+   - 已有 `<core_root>/runner/submitter/controller.toml` 时，部署保留现有设置，包括完整的 `[compute]`，不会从源模板恢复已删除的用户。
+   - 已有 `<core_root>/gitrunner/runner.toml` 时，部署保留整份文件。
+
+控制器顶层可按需覆盖轮询 `poll_interval`（5 秒）、报告回收 `report_retry_attempts`（3 次）、`report_retry_interval`（5 秒）与日志采集 `service_log_interval`（15 秒）。控制器和执行器各自的 `service_log_retention_days`、`service_log_max_records` 默认分别为 30 天、100000 条。所有顶层字段都写在第一个 TOML 表之前。
 
 ## 控制器
 

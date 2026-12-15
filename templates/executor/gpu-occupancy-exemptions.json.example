@@ -1,0 +1,10 @@
+{
+  "ignored_process_types": ["G"],
+  "process_exemptions": [
+    {
+      "node": "node-a",
+      "process_name": "example-process",
+      "user": "example-user"
+    }
+  ]
+}

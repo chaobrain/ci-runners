@@ -21,9 +21,10 @@ from client_paths import COMPUTE_CLIENT_DIR, add_client_paths
 
 add_client_paths()
 from compute_client import pack_source
-from compute.server import ComputeServer
 from permission_client import PermissionClient
-from permission_test_support import Free_TCPPort, TLSFixture, PermissionFixture, compute_policy, Fixture_Identity
+from permission_test_support import (
+    Fixture_ComputeServer, Fixture_Identity, Free_TCPPort, PermissionFixture, TLSFixture, compute_policy,
+)
 from scheduler import Scheduler, Slurm, encode_message
 from controller import serve_submission_sockets
 from ci.server import CIServer
@@ -129,26 +130,23 @@ class LocalComputeCase(unittest.IsolatedAsyncioTestCase):
                                              for name, token in self.tokens.items()})
         self.addCleanup(self.permission.close)
         self.tls = TLSFixture(self.root)
-        self.config = self.root / "compute_submitter.toml"
+        self.config = self.root / "controller.toml"
         self.config.write_text(
             self.tls.server_config() +
             f'permission_server_url = "{self.permission.url}"\n' +
-            '\n'.join(f'[users.{name}]\n'
+            '\n'.join(f'[compute.users.{name}]\n'
                       f'result_roots = [{json.dumps(str(self.allowed))}]\n'
                       + ('account = "research"\n' if name == "alice" else "")
                       for name in self.tokens)
         )
-        self.client_config = self.root / "client.toml"
-        self.client_config.write_text(self.tls.client_config())
-        self.netrc = self.root / ".netrc"
-        self.netrc_write("alice")
-        self.netrc.chmod(0o600)
+        self.client_config = self.root / "compute_client.toml"
+        self._client_select("alice")
         self.settings = replace(config(self.root / "core"), poll_interval=.015,
                                 executor_names=frozenset(self.node_names),
                                 executors={n: {"ssh_target": "fixture", "executor_root": "/unused"} for n in self.node_names})
         self.slurm = LocalSlurm(self.settings)
         self.core = Scheduler(self.settings, self.slurm)
-        self.compute = ComputeServer(self.core, self.config)
+        self.compute = Fixture_ComputeServer(self.core, self.config)
         self.node = self.root / "node"
         node_configs = {}
         for name in self.node_names:
@@ -275,11 +273,8 @@ elif request["operation"] != "stop":
                     return event
         self.fail("connection closed before result")
 
-    def netrc_write(self, user):
-        self.netrc.write_text(
-            "machine packages.example.invalid login packages password package-fixture\n"
-            f"machine 127.0.0.1 login {user} password {self.tokens[user]}\n"
-        )
+    def _client_select(self, user):
+        self.tls.client_write(self.client_config, token=self.tokens[user])
 
     async def start_cli(self, plan, program=None):
         cli = COMPUTE_CLIENT_DIR / "compute_client.py"
@@ -288,7 +283,7 @@ elif request["operation"] != "stop":
         proc = await asyncio.create_subprocess_exec(
             *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             cwd=self.project, env={**os.environ, "HOME": str(self.root),
-                                   "COMPUTE_SUBMITTER_CONFIG": str(self.client_config),
+                                   "COMPUTE_CLIENT_CONFIG": str(self.client_config),
                                    "COMPUTE_SUBMITTER_PATH": str(cli)},
         )
         self.clients.append(proc)
@@ -462,7 +457,7 @@ class ComputeTest(LocalComputeCase):
         message = "command must contain a program and string arguments"
 
         offline = self.root / "offline.toml"
-        offline.write_text(self.tls.client_config(Free_TCPPort()))
+        self.tls.client_write(offline, port=Free_TCPPort())
         cli = COMPUTE_CLIENT_DIR / "compute_client.py"
         client = await self.start_cli(plan, [sys.executable, str(cli), "--config", str(offline), "submit"])
         stdout, stderr = await asyncio.wait_for(client.communicate(), 5)
@@ -986,10 +981,10 @@ class ComputeTest(LocalComputeCase):
         directory.mkdir()
         settings = replace(self.settings, core_root=directory)
         scheduler = Scheduler(settings, LocalSlurm(settings))
-        config = directory / "compute_submitter.toml"
+        config = directory / "controller.toml"
         port = Free_TCPPort()
         config.write_text(self.config.read_text().replace(f"listen_port = {self.tls.port}", f"listen_port = {port}"))
-        compute = ComputeServer(scheduler, config)
+        compute = Fixture_ComputeServer(scheduler, config)
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as other:
             async def occupy_socket():
                 other.bind((compute.network.listen_host, compute.network.listen_port))

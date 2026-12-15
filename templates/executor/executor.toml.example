@@ -1,15 +1,8 @@
 # Copy to config/nodes/<node-name>.toml and fill the actual device mapping.
-executor_name = "node-a"
 compute_mode = "user_uid" # user_uid or shared_direct, as on the controller
 # Enable only on prepared user_uid nodes with GPU occupancy monitoring.
 # Omission preserves the installed value and defaults to false on new nodes.
 # gpu_isolation = true
-executor_root_dir = "/path/to/ci_runner"
-base_python_path = "/path/to/python3.13"
-
-# Service runtime log retention (runtime defaults; installer preserves overrides).
-service_log_retention_days = 30
-service_log_max_records = 100000
 
 [slurm_cpu_to_os_cpu]
 0 = 0
@@ -17,7 +10,3 @@ service_log_max_records = 100000
 
 [slurm_gpu_to_cuda_device]
 0 = 0
-
-[local_resource_groups.example]
-gpu_ids = [0]
-os_cpu_ids = [0, 1]

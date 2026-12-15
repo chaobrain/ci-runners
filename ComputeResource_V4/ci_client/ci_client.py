@@ -14,7 +14,7 @@ if not Path(__file__).with_name("submission_protocol.py").is_file():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "protocol"))
 from ci_slurm_output import SlurmOutput
 from submission_protocol import (
-    ControllerPaths, JSON_LINE_LIMIT, Local_config_settings, Token_read, encode_message, path_component,
+    ControllerPaths, JSON_LINE_LIMIT, Local_config_path, Local_config_settings, encode_message, path_component,
 )
 from test_map_store import write_selection
 
@@ -31,9 +31,7 @@ def connect_ci_server(config: ControllerPaths) -> socket.socket:
 
 def query_ci_resource_status(config: ControllerPaths, pool="local") -> dict:
     """Request the fixed snapshot through the existing local service socket."""
-    personal_config = os.environ.get("COMPUTE_SUBMITTER_CONFIG")
-    config_path = Path(personal_config) if personal_config else Path.home() / ".config/compute/compute_submitter.toml"
-    token = Token_read(Local_config_settings(config_path)["controller_host"])
+    token = Local_config_settings(Local_config_path())["token"]
     with connect_ci_server(config) as connection:
         connection.settimeout(60)
         request = {"type": "status", "token": token}
@@ -154,9 +152,9 @@ def submit_ci_task_list(config: ControllerPaths, ci_task_list: list[dict], ci_wo
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=Path(__file__).with_name("submitter.toml"))
+    parser.add_argument("--config", type=Path, default=Path(__file__).with_name("controller.toml"))
     commands = parser.add_subparsers(dest="command", required=True)
-    status = commands.add_parser("status", help="read the administrator-only resource snapshot (requires ~/.netrc)")
+    status = commands.add_parser("status", help="read the admin resource snapshot (requires compute_client.toml)")
     status.add_argument("--pool", default="local")
     submit = commands.add_parser("submit")
     submit.add_argument("--output-format", choices=("jsonl", "actions"), default="jsonl")

@@ -15,7 +15,7 @@ unset ACTIONS_RUNNER_HOOK_JOB_STARTED ACTIONS_RUNNER_HOOK_JOB_COMPLETED ACTIONS_
 # Slurm authentication and the SSH connections to executors.
 export CI_RUNNER_CORE_ROOT="$core_root"
 export CI_SUBMITTER_PATH="${CI_SUBMITTER_PATH:-$core_root/runner/submitter/ci_client.py}"
-export CI_SUBMITTER_CONFIG="${CI_SUBMITTER_CONFIG:-$core_root/runner/submitter/submitter.toml}"
+export CI_SUBMITTER_CONFIG="${CI_SUBMITTER_CONFIG:-$core_root/runner/submitter/controller.toml}"
 # Controller report dependency installs use the root lock, independently of
 # workflow test locks. Merely export the path; the executor owns that directory.
 export CI_PIP_LOCK="${CI_PIP_LOCK:-$(dirname -- "$core_root")/ci_runner/pip.lock}"

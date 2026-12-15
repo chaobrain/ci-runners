@@ -1,6 +1,6 @@
 # ComputeResource 作业速查
 
-从刚拉取的仓库开始，下面用私有池的 1 核 CPU 作业跑通首次提交。请先确认管理员已开通你的 CS 账号和私有池额度，并提供个人 `.netrc`、客户端 `compute_submitter.toml` 和公共 CA 证书 `controller-ca.pem`。**仓库不包含个人凭据和实际部署的证书。**
+从刚拉取的仓库开始，下面用私有池的 1 核 CPU 作业跑通首次提交。请先确认管理员已开通你的 CS 账号和私有池额度，并提供含个人 Token 的 `compute_client.toml` 和公共 CA 证书 `controller-ca.pem`。**仓库不包含个人凭据和实际部署的证书。**
 
 ## 1. 准备客户端
 
@@ -23,50 +23,34 @@ python3 -c 'import ComputeResource as CS; print(CS.__file__)'
 
 ### 1.2 初始化连接和个人凭据
 
-把管理员发放的三个文件放在个人目录中，以下假设放在 `~/Downloads/compute/`。将 `bundle` 改为实际目录。首次配置后文件位置如下。
-
-```text
-~/
-├── .netrc
-└── .config/compute/
-    ├── compute_submitter.toml
-    └── controller-ca.pem
-```
+个人连接参数和 Token 合并在一个 TOML 中，公开 CA 证书独立存放。下面假设两个文件保存在 `~/Downloads/compute/`。首次安装时执行：
 
 ```bash
 bundle="$HOME/Downloads/compute"
 cfg="$HOME/.config/compute"
 mkdir -p "$cfg"
-install -m 600 "$bundle/compute_submitter.toml" "$cfg/compute_submitter.toml"
+install -m 600 "$bundle/compute_client.toml" "$cfg/compute_client.toml"
 install -m 644 "$bundle/controller-ca.pem" "$cfg/controller-ca.pem"
-if [ -f "$HOME/.netrc" ]; then
-    echo '已有 ~/.netrc，请按下文合并 Compute 条目'
-else
-    install -m 600 "$bundle/.netrc" "$HOME/.netrc"
-fi
-chmod 600 "$HOME/.netrc"
 ```
 
-若已有 `~/.netrc`，用编辑器将发放文件中 Compute 对应的 `machine`、`login`、`password` 条目合入，已有同名主机时更新原条目，保留 PyPI 等其他配置。`machine` 填与 `controller_host` 一致的主机名或 IP，不带端口。凭据不要放入源码目录。
-
-只有地址和证书时，可在仓库根目录用 [客户端模板](../templates/local_server.toml.example) 创建 `~/.config/compute/compute_submitter.toml`。已收到客户端配置的用户跳过此步。将示例地址替换为管理员提供的、与证书匹配的地址。
+如果管理员仅提供连接参数、Token 和 CA 证书，可用[客户端模板](../templates/client/compute_client.toml.example)填写 `~/.config/compute/compute_client.toml`。将权限设为 `0600`，不要把配置放入任务源码或交给其他用户。
 
 ```toml
 controller_host = "CONTROLLER_HOST"
 controller_port = 8766
 tls_ca_file = "controller-ca.pem"
+token = "<个人 Token>"
 ```
 
-相对证书路径以 TOML 所在目录为准。`127.0.0.1` 指提交机自身，只有该机本地端口能访问 Core 时才可使用。仓库中的 `templates/compute_submitter.toml.example` 是服务端监听配置，不能用作客户端配置。
+相对证书路径以 TOML 所在目录为准。`127.0.0.1` 指提交机自身。`templates/controller/controller.toml.example` 是服务端监听配置，不能用作客户端配置。
 
 ### 1.3 验证连接和额度
 
-SDK 默认读取上述个人配置。下面同时设置环境变量，让源码版 CLI 也读取同一份文件。新开终端时，回到仓库根目录执行本段命令即可恢复环境。
+SDK 和 CLI 默认读取上述个人配置，非默认路径可通过 `COMPUTE_CLIENT_CONFIG` 指定。新开终端时，回到仓库根目录执行本段命令即可恢复环境。
 
 ```bash
 repo="$PWD"
 source "$HOME/.venvs/compute/bin/activate"
-export COMPUTE_SUBMITTER_CONFIG="$HOME/.config/compute/compute_submitter.toml"
 client="$repo/ComputeResource_V4/compute_client/compute_client.py"
 control="$repo/ComputeResource_V4/ci_client/compute_control.py"
 python3 -c 'import ComputeResource as CS; CS.Device_Display(); CS.Queue_Display()'

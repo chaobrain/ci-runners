@@ -1,9 +1,8 @@
 """Wire formats, structural validation and connections shared by the submitters."""
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import ipaddress
 import json
-from netrc import NetrcParseError, netrc
 import os
 from pathlib import Path
 import re
@@ -63,31 +62,6 @@ def path_component(value: str) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", value) or value in {".", ".."}:
         raise ValueError(f"invalid path component: {value!r}")
     return value
-
-
-def Token_read(controller_host: str) -> str:
-    """Read the personal Compute credential for the configured controller."""
-    try:
-        info = (Path.home() / ".netrc").stat()
-    except FileNotFoundError:
-        raise ValueError("create ~/.netrc with a Compute machine entry") from None
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError("~/.netrc must be a regular file")
-    if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
-        raise ValueError("~/.netrc must be a user-owned private file (chmod 600 ~/.netrc)")
-
-    try:
-        hosts = netrc().hosts
-    except (NetrcParseError, UnicodeError):
-        # Parser exceptions can include text from the credential file.
-        raise ValueError("invalid ~/.netrc") from None
-    entry = hosts.get(controller_host) if controller_host != "default" else None
-    if entry is None:
-        raise ValueError(f"no Compute machine entry for {controller_host} in ~/.netrc")
-    login, _, token = entry
-    if not login.strip() or not token.strip():
-        raise ValueError("the Compute machine entry in ~/.netrc requires login and password")
-    return token
 
 
 def validate_control_request(request):
@@ -191,17 +165,11 @@ async def send_message(writer: asyncio.StreamWriter, message: dict) -> None:
     await writer.drain()
 
 
-def Local_config_path(script_path: str | Path) -> Path:
-    """Choose the user configuration for a source checkout or a portable client."""
-    if "COMPUTE_SUBMITTER_CONFIG" in os.environ:
-        return Path(os.environ["COMPUTE_SUBMITTER_CONFIG"])
-    script = Path(script_path).resolve()
-    adjacent = script.with_name("compute_submitter.toml")
-    if script.parent.name == "compute_client" and script.parents[1].name == "ComputeResource_V4":
-        central = script.parents[2] / "config/local_server.toml"
-        if central.exists() or not adjacent.is_file():
-            return central
-    return adjacent
+def Local_config_path(config: str | Path | None = None) -> Path:
+    """Resolve the personal configuration shared by the CLI, SDK and CI status."""
+    if config is None:
+        config = os.environ.get("COMPUTE_CLIENT_CONFIG", "~/.config/compute/compute_client.toml")
+    return Path(config).expanduser()
 
 
 @dataclass(frozen=True)
@@ -209,20 +177,29 @@ class Local_Config:
     controller_host: str
     controller_port: int
     tls_context: ssl.SSLContext
+    token: str = field(repr=False)
 
 
 def Local_config_settings(config_path: Path) -> dict:
-    """Read the personal configuration and validate its controller host."""
+    """Read a private client TOML without including its contents in errors."""
     try:
         with config_path.open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"{config_path} must be a regular file")
+            if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+                raise ValueError(f"{config_path} must be a user-owned private file (chmod 600)")
             settings = tomllib.load(stream)
     except (tomllib.TOMLDecodeError, UnicodeError):
         raise ValueError(f"invalid local configuration: {config_path}") from None
 
     if {"socket_path", "controller_socket_path"} & settings.keys():
         raise ValueError("legacy compute socket configuration: migrate to controller_host, controller_port and tls_ca_file")
-    if set(settings) - {"controller_host", "controller_port", "tls_ca_file"}:
+    if set(settings) - {"controller_host", "controller_port", "tls_ca_file", "token"}:
         raise ValueError("unknown compute client configuration field")
+    token = settings.get("token")
+    if not isinstance(token, str) or not token.strip():
+        raise ValueError("compute client token is required")
     host = settings.get("controller_host")
     if (not isinstance(host, str) or not host or host == "*"
             or any(char.isspace() or char in "/\\\0" for char in host)):
@@ -256,7 +233,7 @@ def Local_config_read(config_path: Path) -> Local_Config:
         raise ValueError("invalid tls_ca_file") from error
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.hostname_checks_common_name = False
-    return Local_Config(settings["controller_host"], port, context)
+    return Local_Config(settings["controller_host"], port, context, settings["token"])
 
 
 def Compute_Connect(config: Local_Config) -> ssl.SSLSocket:

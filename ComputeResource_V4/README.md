@@ -51,7 +51,7 @@ CI Runner 只运行在提交器设备。普通算例有[三类执行器](../docs
 | [executor/local/executor.py](executor/local/executor.py) | 每设备一个父进程，按 workflow 接收源码、创建共享 venv 及 pip 安装锁、启动 `job_worker.py`、汇报和整理结果；`serve`、`receive-source`、`send-report` 为远端入口 |
 | [executor/local/job_worker.py](executor/local/job_worker.py) | 每个 Job 一个独立 Python 程序，通过 stdin 接收 Job 描述，通过 stdout JSON 汇报进度和结果 |
 | [executor/slurm/](executor/slurm/README.md) | 机构原生 Slurm 执行器：SSH 接收及回收文件、提交、状态查询、取消和用量采集 |
-| `config/submitter.toml`、`config/nodes/*.toml` | 本地提交器设置及每设备的资源配置，不入库 |
+| `config/controller.toml`、`config/nodes/*.toml` | 本地提交器设置及每设备的资源配置，不入库 |
 | `../runner/` | 通用 CI Runner 管理脚本；部署后从 `ci_runner_core/source/runner/` 使用 |
 
 已移除 `.github/run_ci_task.py`，将环境管理交给执行器，仓库专属依赖安装交给 `ci_linux.sh`。保留 `.github` 的测试选择、分片、所有测试阶段和原有报告判定。现有 wheel-only 纯净安装验证仍作为测试自身的临时隔离环境保留，不为普通 Job 单独创建 venv。
@@ -74,7 +74,7 @@ ci_runner/                       # 每个计算节点
     ├── <job_id>/                # 每个 Job 的独立结果
     └── result/<workflow_id>/    # 设备级汇总报告
 
-ci_runner_core/                  # 提交器设备
+ci_runner_core/                  # 提交器设备，ROOT 为已部署的 Core 根目录
 ├── source/                      # 部署源码
 ├── ssh/<设备名>/id_ed25519{,.pub} # 按设备集中存放 SSH 密钥对
 ├── slurm/
@@ -97,19 +97,19 @@ CPU/GPU 真实编号及 NUMA、NVLink 绑定关系以每台设备的本地配置
 完成后续 Slurm 部署、SSH 授权及源码安装后，按以下方式启动程序（配置路径可按各设备调整）：
 
 ```bash
-# 提交器设备
-python3 submitter/controller.py --config ../config/submitter.toml
+# 提交器设备，ROOT 为已部署的 Core 根目录
+python3 submitter/controller.py --config "$ROOT/runner/submitter/controller.toml"
 
 # 不需要在执行器端手动启动常驻服务；提交器经 SSH 调用远端 executor/run.sh serve。
 ```
 
-提交器采用 `submitter.toml` 指定的 Slurm 命令及 `SLURM_CONF`，继承当前普通用户的认证环境；启动前加载 `../SLURM/deploy.py --prefix <安装前缀> env` 输出的环境，其中包含私有 `SLURM_SACK_SOCKET`。GPU External 节点通过动态创建及明确的 `gres.conf` 声明得到设备级 GRES `IDX`，提交器不自行猜测 GPU。参见 [用户态 Slurm 部署](../SLURM/README.md)。
+提交器采用 `controller.toml` 指定的 Slurm 命令及 `SLURM_CONF`，继承当前普通用户的认证环境；启动前加载 `../SLURM/deploy.py --prefix <安装前缀> env` 输出的环境，其中包含私有 `SLURM_SACK_SOCKET`。GPU External 节点通过动态创建及明确的 `gres.conf` 声明得到设备级 GRES `IDX`，提交器不自行猜测 GPU。参见 [用户态 Slurm 部署](../SLURM/README.md)。
 
-`controller.py` 初始化 `ci_runner_core/ssh/<设备名>/`，权限 0700，不自动生成密钥。每台设备的私钥仅保存在提交器 `ssh/<设备名>/id_ed25519`（0600），将公钥加入该设备执行用户的 `~/.ssh/authorized_keys`。在提交器 `submitter.toml` 的 `[executors.<设备名>]` 中设置 `ssh_target` 和远端 `executor_root`；尚未接入的节点可以留空。控制、源码和报告连接共用该私钥。执行器不保存私钥，也不发起 SSH。
+`controller.py` 初始化 `ci_runner_core/ssh/<设备名>/`，权限 0700，不自动生成密钥。每台设备的私钥仅保存在提交器 `ssh/<设备名>/id_ed25519`（0600），将公钥加入该设备执行用户的 `~/.ssh/authorized_keys`。在提交器 `controller.toml` 的 `[executors.<设备名>]` 中设置 `ssh_target` 和远端 `executor_root`；尚未接入的节点可以留空。控制、源码和报告连接共用该私钥。执行器不保存私钥，也不发起 SSH。
 
 部署的 Runner 默认将 `CI_SUBMITTER_PATH` 指向 `<core_root>/runner/submitter/ci_client.py`。可用 `CI_SUBMITTER_CONFIG` 指定配置。被测仓库的脚本和覆盖率导入迁移见[被测仓库适配指南](../docs/ci-consumer-migration.md)。V3 使用同目录的 `test_map_store.py` 发布全量映射、获取兼容且为当前 HEAD 祖先的历史映射；没有适用记录时按仓库既有规则运行全量测试。GitHub Hosted 仍使用其自身的 artifact 路径。
 
-`ci_client.py [--config <配置>] status` 读取管理员的 `~/.netrc`，通过 CI 服务端请求只读资源快照。用 `COMPUTE_SUBMITTER_CONFIG` 指定个人 Compute 配置，默认读取 `~/.config/compute/compute_submitter.toml`，取其中的 `controller_host` 匹配 `machine`。这里的 `--config` 仍用于选择 CI Socket 配置。控制器先向独立权限服务查询 `query_status_permission`，成功后才使用自己的 Slurm 认证环境查询固定节点、分区、队列和 GPU drain 状态。CLI 输出一个 JSON 对象（`version: 1`、`observed_at`、`partitions`、`nodes`、`jobs`、`workflows`）；Workflow 记录包含来源、提交者及 Task/Job/状态对应关系。节点记录包含调度资源、当前分配与独占 owner 标志，不返回 SSH 目标、认证配置、owner 文件内容或原始 Slurm 输出。普通用户、缺少 Token 或授权服务异常时拒绝，不回退为直接访问 Slurm。`status` 不提交任务、不修改资源、不占用计算节点，结果只是调度快照，不构成资源预留。
+`ci_client.py [--config <配置>] status` 通过 CI 服务端请求只读资源快照。管理员 Token 来自 `~/.config/compute/compute_client.toml` 的 `token` 字段，也可用 `COMPUTE_CLIENT_CONFIG` 指定个人配置路径。这里的 `--config` 仍用于选择 CI Socket 配置。控制器先向独立权限服务查询 `query_status_permission`，成功后才使用自己的 Slurm 认证环境查询固定节点、分区、队列和 GPU drain 状态。CLI 输出一个 JSON 对象（`version: 1`、`observed_at`、`partitions`、`nodes`、`jobs`、`workflows`）；Workflow 记录包含来源、提交者及 Task/Job/状态对应关系。节点记录包含调度资源、当前分配与独占 owner 标志，不返回 SSH 目标、认证配置、owner 文件内容或原始 Slurm 输出。普通用户、缺少 Token 或授权服务异常时拒绝，不回退为直接访问 Slurm。`status` 不提交任务、不修改资源、不占用计算节点，结果只是调度快照，不构成资源预留。
 
 此接口需要同时更新控制端的 Submitter 服务及 CLI；在现有 workflow 排空后重启 Submitter 即可，不需要重启 Slurm、注册 Runner 或升级 Executor。
 

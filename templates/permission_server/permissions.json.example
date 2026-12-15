@@ -1,0 +1,42 @@
+{
+  "reporter_token_sha256": "<replace-with-64-lowercase-hex-digest-for-submitter>",
+  "users": {
+    "example-user": {
+      "token_sha256": "<replace-with-64-lowercase-hex-digest-for-user>",
+      "role": "user",
+      "identity": {
+        "linux_user": "example-user",
+        "uid": 12001,
+        "gid": 12001
+      },
+      "compute_enabled": true,
+      "allowed_pools": ["local", "institution"],
+      "allowed_gpu_models": ["example-gpu"],
+      "allowed_nodes": ["example-node"],
+      "gpu_limit": 2,
+      "gpu_model_limits": {
+        "example-gpu": 2
+      },
+      "task_limit": 8,
+      "max_task_minutes": 60,
+      "pool_policies": {
+        "institution": {
+          "balance": 100.0,
+          "max_task_minutes": 120
+        }
+      }
+    },
+    "example-admin": {
+      "token_sha256": "<replace-with-64-lowercase-hex-digest-for-admin>",
+      "role": "admin",
+      "compute_enabled": false,
+      "allowed_pools": [],
+      "allowed_gpu_models": [],
+      "allowed_nodes": [],
+      "gpu_limit": 0,
+      "gpu_model_limits": {},
+      "task_limit": 0,
+      "max_task_minutes": 0
+    }
+  }
+}

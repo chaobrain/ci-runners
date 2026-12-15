@@ -2,7 +2,9 @@
 
 此文件也随执行器安装到 `<executor_root>/source/README.md`。实际安装由 `deployment/deploy.py executor` 完成。
 
-使用导出的 `server/executor/` 时，在节点上复制 `nodes/executor.toml.example` 为 `nodes/<节点名>.toml`。填写本机节点名、解释器和资源映射，在本目录执行
+独立交付目录 `server/executor/` 包含三份 `.json.example`，分别用于个人账号清单、GPU 隔离和 GPU 占用豁免。它们不会自动生效。启动器账号与隔离策略由节点管理员单独安装，不要放进 `nodes/`。
+
+使用导出的 `server/executor/` 时，在节点上复制 `nodes/executor.toml.example` 为 `nodes/<节点名>.toml`。文件名指定节点名，不再填写 `executor_name`、`local_resource_groups`。核对 `compute_mode` 和 CPU/GPU 编号映射，安装时传入根目录及解释器路径。在本目录执行
 
 ```bash
 python3 deploy.py --node node-a --root /path/to/ci_runner --python /path/to/python3.13

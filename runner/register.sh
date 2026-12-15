@@ -5,9 +5,9 @@ set +x
 source "$(dirname -- "$0")/common.sh"
 
 die() { printf 'register: %s\n' "$*" >&2; exit 1; }
-[[ $# == 0 ]] || die 'configure RUNNER_URL/RUNNER_COUNT in runner.conf; supply the token on stdin'
+[[ $# == 0 ]] || die 'configure runner_url/runner_count in runner.toml; supply the token on stdin'
 [[ $EUID != 0 ]] || die 'run as the non-root controller account'
-url="${RUNNER_URL:?set RUNNER_URL in gitrunner/runner.conf or the environment}"
+url="${RUNNER_URL:?set runner_url in gitrunner/runner.toml or the environment}"
 group="${RUNNER_GROUP:-}"
 [[ "$url" == https://* && "$url" != *@* && "$url" != *\?* && "$url" != *\#* ]] ||
     die 'RUNNER_URL must be an HTTPS repository or organization URL without credentials'

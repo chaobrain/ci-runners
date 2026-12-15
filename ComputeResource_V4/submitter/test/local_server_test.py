@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import ssl
+import tarfile
 import tomllib
 import unittest
 from unittest.mock import patch
@@ -15,7 +16,7 @@ from unittest.mock import patch
 from compute_server_test import LocalComputeCase, wait_for
 import compute_client
 from permission_test_support import Free_TCPPort, TLSFixture
-from permission_client import Compute_ParseNetwork, read_local_compute_config
+from permission_client import Compute_ParseNetwork, Controller_ReadSettings
 from submission_protocol import Local_config_read
 
 
@@ -26,18 +27,17 @@ class Local_ConfigTest(unittest.TestCase):
         self.root = Path(temporary.name)
         self.source = self.root / "ComputeResource_V4/compute_client"
         self.source.mkdir(parents=True)
-        self.central = self.root / "config/local_server.toml"
-        self.central.parent.mkdir()
+        self.central = self.root / ".config/compute/compute_client.toml"
+        self.central.parent.mkdir(parents=True)
 
     def _assert_selected_config(self, directory, expected, *, env=None, explicit=None, missing=False):
-        # Invalid fixtures exercise actual config selection without opening a
-        # network connection or authenticating.
         program = directory / Path(compute_client.__file__).name
         argv = [str(program)]
         if explicit is not None:
             argv += ["--config", str(explicit)]
         with patch.object(compute_client, "__file__", str(program)), \
-                patch.object(sys, "argv", argv + ["query-workflow"]), patch.dict(os.environ, env or {}, clear=True), \
+                patch.object(sys, "argv", argv + ["query-workflow"]), \
+                patch.dict(os.environ, {"HOME": str(self.root), **(env or {})}, clear=True), \
                 redirect_stderr(io.StringIO()) as error:
             self.assertEqual(compute_client.main(), 1)
             if missing:
@@ -45,45 +45,66 @@ class Local_ConfigTest(unittest.TestCase):
             else:
                 self.assertIn(f"invalid local configuration: {expected}", error.getvalue())
 
-    def test_entrypoints_use_central_config_and_explicit_overrides(self):
-        self.central.write_text("[")
-        adjacent = self.source / "compute_submitter.toml"
-        adjacent.write_text("[")
+    def test_client_default_and_explicit_overrides(self):
         environment = self.root / "personal.toml"
-        environment.write_text("[")
         explicit = self.root / "selected.toml"
-        explicit.write_text("[")
+        for path in (self.central, environment, explicit):
+            path.touch(mode=0o600)
+            path.write_text("[")
         self._assert_selected_config(self.source, self.central)
         self._assert_selected_config(self.source, environment,
-                                     env={"COMPUTE_SUBMITTER_CONFIG": str(environment)})
+                                     env={"COMPUTE_CLIENT_CONFIG": str(environment)})
         self._assert_selected_config(self.source, explicit,
-                                     env={"COMPUTE_SUBMITTER_CONFIG": str(environment)}, explicit=explicit)
-        self.central.unlink()
-        self._assert_selected_config(self.source, adjacent)
+                                     env={"COMPUTE_CLIENT_CONFIG": str(environment)}, explicit=explicit)
 
-    def test_default_never_reads_examples_and_portable_keeps_adjacent_config(self):
+    def test_client_ignores_legacy_files_and_server_config(self):
         self.central.with_suffix(".toml.example").write_text("[")
-        self._assert_selected_config(self.source, self.central, missing=True)
+        legacy = self.central.with_name("compute_submitter.toml")
+        legacy.write_text("[")
+        (self.root / "config").mkdir()
+        (self.root / "config/local_server.toml").write_text("[")
+        self._assert_selected_config(self.source, self.central,
+                                     env={"COMPUTE_SUBMITTER_CONFIG": str(legacy)}, missing=True)
         portable = self.root / "delivery/local_server"
         portable.mkdir(parents=True)
-        adjacent = portable / "compute_submitter.toml"
-        adjacent.write_text("[")
-        # A portable program still uses its own adjacent config even if another
-        # source-style configuration exists in an ancestor directory.
-        self.central.write_text("[")
-        self._assert_selected_config(portable, adjacent)
+        (portable / "controller.toml").write_text("[")
+        (portable / "compute_submitter.toml").write_text("[")
+        self._assert_selected_config(portable, self.central, missing=True)
+
+    def test_client_config_excluded_from_source(self):
+        project = self.root / "project"
+        folder = project / "nested"
+        folder.mkdir(parents=True)
+        private = folder / "personal.toml"
+        private.write_text("token-fixture")
+        (project / "compute_client.toml").write_text("other-fixture")
+        (project / "alias").hardlink_to(private)
+        (folder / "job.py").touch()
+        for include in (["."], ["nested", "alias", "compute_client.toml"], ["nested/personal.toml"]):
+            with self.subTest(include=include), io.BytesIO() as stream:
+                compute_client.pack_source({"root": project, "include": include}, stream, config_path=private)
+                self.assertNotIn(b"token-fixture", stream.getvalue())
+                self.assertNotIn(b"other-fixture", stream.getvalue())
+                with tarfile.open(fileobj=stream) as archive:
+                    expected = [] if include == ["nested/personal.toml"] else ["nested", "nested/job.py"]
+                    self.assertEqual(archive.getnames(), expected)
 
     def test_client_configuration_validates_tcp_and_tls(self):
         tls = TLSFixture(self.root)
-        self.central.write_text(tls.client_config())
+        tls.client_write(self.central)
         parsed = Local_config_read(self.central)
+        self.assertEqual(parsed.token, "token-fixture")
+        self.assertNotIn(parsed.token, repr(parsed))
         self.assertEqual((parsed.controller_host, parsed.controller_port), ("127.0.0.1", tls.port))
         self.assertTrue(parsed.tls_context.check_hostname)
         self.assertEqual(parsed.tls_context.verify_mode, ssl.CERT_REQUIRED)
-        relative = tls.client_config().replace(str(tls.ca_file), "../test-tls/certificate.pem")
+        relative = tls.client_config().replace(str(tls.ca_file), "../../test-tls/certificate.pem")
         self.central.write_text(relative)
         self.assertTrue(Local_config_read(self.central).tls_context.check_hostname)
         for invalid in (
+            tls.client_config(token=" "),
+            tls.client_config(token=42),
+            tls.server_config(),
             'controller_host = ""\n',
             tls.client_config().replace("127.0.0.1", "0.0.0.0"),
             tls.client_config().replace(f"controller_port = {tls.port}", "controller_port = 0"),
@@ -100,7 +121,7 @@ class Local_ConfigTest(unittest.TestCase):
 
     def test_controller_configuration_requires_tls_and_specific_listen_address(self):
         tls = TLSFixture(self.root)
-        settings = tomllib.loads(tls.server_config())
+        settings = tomllib.loads(tls.server_config())["compute"]
         settings.pop("listen_port")
         network = Compute_ParseNetwork(settings, self.central)
         self.assertEqual(network.listen_port, 8766)
@@ -115,11 +136,16 @@ class Local_ConfigTest(unittest.TestCase):
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 Compute_ParseNetwork({**settings, **overrides}, self.central)
         with self.assertRaisesRegex(ValueError, "socket_path"):
-            read_local_compute_config(b'socket_path="/old.sock"')
+            Controller_ReadSettings(b'[compute]\nsocket_path="/old.sock"')
 
 
 class SDKResultTest(unittest.TestCase):
     def test_sdk_displays_only_confirmed_delivery_paths(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        config = root / "compute_client.toml"
+        TLSFixture(root).client_write(config)
         private = "/controller/ci_runner_core/result/workflow"
         plan = {
             "workflow_context": {
@@ -156,17 +182,17 @@ class SDKResultTest(unittest.TestCase):
                 if status == "delivered":
                     response["delivery"].update(mode="direct", path=expected)
                 events = []
-                with patch.object(compute_client, "_client_settings", return_value=("offline", None)), \
-                        patch.object(compute_client._protocol, "Compute_Connect") as connect:
+                with patch.object(compute_client._protocol, "Compute_Connect") as connect:
                     connection = connect.return_value.__enter__.return_value
                     connection.makefile.return_value = io.BytesIO(
                         b"".join(compute_client._protocol.encode_message(event) for event in (ack, response))
                     )
                     result = compute_client.Compute_Submit(
-                        {**plan, "workflow_context": context}, config="offline.toml",
+                        {**plan, "workflow_context": context}, config=config,
                         on_event=events.append, result_dir=option,
                     )
                     sent = json.loads(connection.sendall.call_args_list[0].args[0])
+                self.assertEqual(sent["token"], "token-fixture")
                 self.assertEqual(sent["workflow_context"].get("result_dir"), expected)
                 self.assertEqual(context.get("result_dir"), configured_dir)
                 self.assertEqual(result, events[-1])
@@ -193,11 +219,11 @@ class TCPClientTest(LocalComputeCase):
         (export / "user").rename(self.user)
         self.local = self.user / "local_server"
         self.assertFalse((self.local / "local_server.py").exists())
-        self.client_config = self.local / "compute_submitter.toml"
-        self.client_config.write_text(self.tls.client_config())
+        self.client_config = self.local / "compute_client.toml"
+        self._client_select("alice")
 
     async def process(self, script, *args):
-        env = {**os.environ, "HOME": str(self.root), "COMPUTE_SUBMITTER_CONFIG": str(self.client_config)}
+        env = {**os.environ, "HOME": str(self.root), "COMPUTE_CLIENT_CONFIG": str(self.client_config)}
         env.pop("COMPUTE_SUBMITTER_PATH", None)
         client = await asyncio.create_subprocess_exec(
             sys.executable, "-E", str(script), *args, cwd=self.root, env=env,
@@ -248,7 +274,7 @@ class TCPClientTest(LocalComputeCase):
         self.assertTrue(all("finished_at" not in task for task in history["task_list"]))
         denied = json.loads(await self.cli("status", expected=1))
         self.assertFalse(denied["success"])
-        self.netrc_write("admin")
+        self._client_select("admin")
         self.assertTrue(json.loads(await self.cli("status"))["success"])
         user_info = json.loads(await self.cli("query-user-info", "alice", "--limit", "1"))
         self.assertEqual((user_info["requester"], user_info["user"]), ("admin", "alice"))
@@ -350,17 +376,21 @@ class TCPClientTest(LocalComputeCase):
         self.assertEqual(client.returncode, 1)
         self.assertTrue(error)
 
-    async def test_cli_rejects_unusable_compute_netrc_before_authentication(self):
+    async def test_client_rejects_invalid_credentials_without_netrc_fallback(self):
+        legacy = self.root / ".netrc"
+        legacy.touch(mode=0o600)
+        legacy.write_text(f"machine 127.0.0.1 login alice password {self.tokens['alice']}\n")
+        valid = self.tls.client_config()
         cases = (
-            ("default login alice password token-fixture\n", 0o600, b"no Compute machine entry"),
-            ("machine 127.0.0.1 login alice\n", 0o600, b"requires login and password"),
-            ("machine 127.0.0.1 login alice password token-fixture\n", 0o644, b"private file"),
-            ("token-fixture\n", 0o600, b"invalid ~/.netrc"),
+            (valid.split("token =")[0], 0o600, b"token is required"),
+            (self.tls.client_config(token=""), 0o600, b"token is required"),
+            (valid, 0o644, b"private file"),
+            (valid + 'token = "token-fixture"\n', 0o600, b"invalid local configuration"),
         )
         for contents, mode, message in cases:
             with self.subTest(message=message):
-                self.netrc.write_text(contents)
-                self.netrc.chmod(mode)
+                self.client_config.write_text(contents)
+                self.client_config.chmod(mode)
                 client = await self.process(self.local / "compute_submitter.py", "query-workflow")
                 output, error = await asyncio.wait_for(client.communicate(), 5)
                 self.assertEqual((client.returncode, output), (1, b""))

@@ -6,7 +6,7 @@ gitrunner_dir="$core_root/gitrunner"
 control_venv="$gitrunner_dir/.venv"
 
 # The core deployment records its selected Python here. Keep user settings
-# in a separate, persistent runner.conf which can override that default.
+# in a separate, persistent runner.toml which can override that default.
 python_override="${RUNNER_CONTROL_PYTHON:-}"
 if [[ -f "$gitrunner_dir/deployment.env" ]]; then
     source "$gitrunner_dir/deployment.env"
@@ -14,8 +14,12 @@ fi
 if [[ -n "$python_override" ]]; then
     RUNNER_CONTROL_PYTHON="$python_override"
 fi
-if [[ -f "$gitrunner_dir/runner.conf" ]]; then
-    source "$gitrunner_dir/runner.conf"
+if [[ -f "$gitrunner_dir/runner.toml" ]]; then
+    runner_settings="$("${RUNNER_CONTROL_PYTHON:-python3}" -I "$helper_dir/runner_config.py" "$gitrunner_dir/runner.toml")" || exit 1
+    while IFS= read -r setting; do
+        printf -v "${setting%%=*}" '%s' "${setting#*=}"
+    done <<< "$runner_settings"
+    unset runner_settings setting
 fi
 
 runner_root="$(realpath -m -- "${RUNNER_ROOT:-$gitrunner_dir}")"

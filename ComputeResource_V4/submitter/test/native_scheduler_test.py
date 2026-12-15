@@ -12,9 +12,8 @@ from unittest.mock import patch
 
 from compute_server_test import LocalComputeCase, config as _private_config, wait_for
 from ci.server import CIServer
-from compute.server import ComputeServer
 from controller import serve_submission_sockets
-from permission_test_support import PermissionFixture
+from permission_test_support import Fixture_ComputeServer, PermissionFixture
 from scheduler import Scheduler
 from slurm_config import Pool_Load
 
@@ -220,9 +219,8 @@ gres_type = "l40"
                                  + "\n[pools.institution.compute_accounts]\n" + accounts)
             token_file = self.root / "report-token"
             token_file.write_text(self.reporter_token + "\n")
-            # Put the top-level key before the [users.*] tables.
-            self.config.write_text(f'permission_report_token_file={json.dumps(str(token_file))}\n'
-                                   + self.config.read_text())
+            self.config.write_text(self.config.read_text().replace(
+                "[compute]\n", f"[compute]\npermission_report_token_file={json.dumps(str(token_file))}\n"))
             return replace(_private_config(core_root), native_pools=Pool_Load(pool_file),
                            native_config_path=pool_file, report_retry_interval=.01)
 
@@ -256,7 +254,7 @@ gres_type = "l40"
         stopped, = await asyncio.gather(self.server, return_exceptions=True)
         self.assertIsInstance(stopped, asyncio.CancelledError)
         self.core = Scheduler(self.settings, self.slurm)
-        self.compute = ComputeServer(self.core, self.config)
+        self.compute = Fixture_ComputeServer(self.core, self.config)
         self.server = asyncio.create_task(serve_submission_sockets(CIServer(self.core), self.compute))
         await wait_for(lambda: self.server.done() or set(self.node_names) == self.core.executor_channels_by_name.keys())
         if self.server.done():

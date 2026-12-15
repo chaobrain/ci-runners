@@ -66,26 +66,44 @@ def Compute_ParseNetwork(settings: dict, config_path: Path) -> Compute_NetworkCo
     return Compute_NetworkConfig(host, port, context, max_package_bytes)
 
 
-def read_local_compute_config(data: bytes) -> dict:
-    """Prevent the runtime or deployment from copying obsolete credentials."""
+def Controller_ReadSettings(data: bytes) -> dict:
+    """Check the controller document before copying or using it."""
     try:
-        settings = tomllib.loads(data.decode("utf-8"))
+        controller = tomllib.loads(data.decode("utf-8"))
     except (ValueError, UnicodeError):
-        raise ValueError("invalid controller compute configuration") from None
+        raise ValueError("invalid controller configuration") from None
+    if set(controller) - {
+        "core_root", "slurm_bin_dir", "slurm_conf_path", "inventory_path", "cpu_partitions", "gpu_partitions",
+        "poll_interval", "report_retry_attempts", "report_retry_interval", "service_log_interval",
+        "service_log_retention_days", "service_log_max_records", "executors", "compute",
+    }:
+        raise ValueError("unknown controller field; use [executors.<node>] and [compute]")
+    executors = controller.get("executors", {})
+    if not isinstance(executors, dict) or any(
+        not isinstance(entry, dict) or set(entry) - {"ssh_target", "executor_root", "compute_mode"}
+        for entry in executors.values()
+    ):
+        raise ValueError("invalid controller executors table")
+    if "compute" not in controller:
+        return controller
+    settings = controller["compute"]
+    if not isinstance(settings, dict):
+        raise ValueError("compute must be a table")
     users = settings.get("users", {})
     if {"socket_path", "controller_socket_path"} & settings.keys():
         raise ValueError("obsolete compute socket_path/controller_socket_path; configure listen_host, listen_port and TLS certificate files")
     if (set(settings) - {"listen_host", "listen_port", "tls_cert_file", "tls_key_file", "max_package_bytes",
-                         "default_waiting_limit", "permission_server_url", "permission_server_timeout",
+                         "permission_server_url", "permission_server_timeout",
                          "permission_report_token_file", "users"}
             or not isinstance(users, dict)
-            or any(not isinstance(policy, dict) or set(policy) - {"waiting_limit", "result_roots", "account",
+            or any(not isinstance(policy, dict) or set(policy) - {"result_roots", "account",
                                                                   "ssh_target", "ssh_result_root"}
                    for policy in users.values())):
-        raise ValueError("controller compute configuration must not contain credentials; migrate old credentials to the permission server")
+        raise ValueError("invalid compute configuration: check [compute] and [compute.users.<name>] fields, "
+                         "credentials and task limits belong to the permission server")
     if "permission_report_token_file" in settings and not _label(settings["permission_report_token_file"]):
         raise ValueError("invalid permission_report_token_file")
-    return settings
+    return controller
 
 
 def _unique_object(pairs):

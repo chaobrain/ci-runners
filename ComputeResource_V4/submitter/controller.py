@@ -59,9 +59,9 @@ async def serve_submission_sockets(ci_server: CIServer, compute_server: ComputeS
         await scheduler.run()
 
 
-async def run_controller(config: ControllerConfig, compute_config: Path | None = None) -> None:
+async def run_controller(config: ControllerConfig, config_path: Path) -> None:
     scheduler = Scheduler(config)
-    compute_server = ComputeServer(scheduler, compute_config) if compute_config is not None else None
+    compute_server = ComputeServer(scheduler, config_path, config.compute) if config.compute is not None else None
     task = asyncio.create_task(serve_submission_sockets(CIServer(scheduler), compute_server))
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -72,13 +72,10 @@ async def run_controller(config: ControllerConfig, compute_config: Path | None =
         pass
 
 
-def start_controller(config_path: Path, compute_config: Path | None) -> int:
+def start_controller(config_path: Path) -> int:
     try:
         config = load_controller_config(config_path)
-        adjacent = config_path.with_name("compute_submitter.toml")
-        if compute_config is None and adjacent.is_file():
-            compute_config = adjacent
-        asyncio.run(run_controller(config, compute_config))
+        asyncio.run(run_controller(config, config_path))
         return 0
     except KeyboardInterrupt:
         return 130
@@ -89,10 +86,9 @@ def start_controller(config_path: Path, compute_config: Path | None) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=Path(__file__).with_name("submitter.toml"))
-    parser.add_argument("--compute-config", type=Path, help="enable the TLS compute service using this configuration")
+    parser.add_argument("--config", type=Path, default=Path(__file__).with_name("controller.toml"))
     args = parser.parse_args()
-    return start_controller(args.config, args.compute_config)
+    return start_controller(args.config)
 
 
 if __name__ == "__main__":

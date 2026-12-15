@@ -16,6 +16,13 @@ def Free_TCPPort():
         return listener.getsockname()[1]
 
 
+def Fixture_ComputeServer(scheduler, path):
+    from compute.server import ComputeServer
+    from permission_client import Controller_ReadSettings
+
+    return ComputeServer(scheduler, path, Controller_ReadSettings(path.read_bytes())["compute"])
+
+
 class TLSFixture:
     """Generate a loopback-only TLS identity for isolated protocol tests."""
     def __init__(self, root):
@@ -34,13 +41,18 @@ class TLSFixture:
         self.key_file.chmod(0o600)
 
     def server_config(self, port=None):
-        return (f'listen_host = "127.0.0.1"\nlisten_port = {self.port if port is None else port}\n'
+        return (f'[compute]\nlisten_host = "127.0.0.1"\nlisten_port = {self.port if port is None else port}\n'
                 f'tls_cert_file = {json.dumps(str(self.cert_file))}\n'
                 f'tls_key_file = {json.dumps(str(self.key_file))}\n')
 
-    def client_config(self, port=None):
+    def client_config(self, port=None, *, token="token-fixture"):
         return (f'controller_host = "127.0.0.1"\ncontroller_port = {self.port if port is None else port}\n'
-                f'tls_ca_file = {json.dumps(str(self.ca_file))}\n')
+                f'tls_ca_file = {json.dumps(str(self.ca_file))}\n'
+                f'token = {json.dumps(token)}\n')
+
+    def client_write(self, path, *, token="token-fixture", port=None):
+        path.touch(mode=0o600)
+        path.write_text(self.client_config(port, token=token))
 
     def client_context(self):
         return ssl.create_default_context(cafile=str(self.ca_file))

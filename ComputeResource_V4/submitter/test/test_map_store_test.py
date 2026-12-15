@@ -217,7 +217,7 @@ class TestMapStoreTest(unittest.TestCase):
         core = self.root / "core"
         runtime = core / "runner/submitter"
         runtime.mkdir(parents=True)
-        config = runtime / "submitter.toml"
+        config = runtime / "controller.toml"
         config.write_text("existing configuration")
         module.install_controller_programs(core, directory)
         self.assertTrue((core / "persistent/test_maps").is_dir())

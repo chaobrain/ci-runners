@@ -23,7 +23,7 @@ from service_logs import ServiceLogStore
 
 
 def config(root):
-    return executor.ExecutorConfig("node-a", root, Path(sys.executable), {0: 0}, {}, {})
+    return executor.ExecutorConfig("node-a", root, Path(sys.executable), {0: 0}, {})
 
 
 def assignment(job_id, workflow="wf", deadline=None, marker=True):

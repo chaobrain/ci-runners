@@ -9,11 +9,6 @@ from tempfile import NamedTemporaryFile
 import ComputeResource as CS
 
 
-def Workspace_ComputeConfig():
-    config = Path(__file__).resolve().parent.parent / "local_server" / "compute_submitter.toml"
-    return os.environ.get("COMPUTE_SUBMITTER_CONFIG", config if config.is_file() else None)
-
-
 def Queue_Record(workflow_id, task_ids, entrypoint, called_at):
     """Keep the local identity of an accepted submission for subsequent queue queries."""
     if Path(workflow_id).name != workflow_id:
@@ -41,7 +36,7 @@ def Queue_Record(workflow_id, task_ids, entrypoint, called_at):
 
 def Queue_Query():
     try:
-        queue = CS.Queue_Display(config=Workspace_ComputeConfig())
+        queue = CS.Queue_Display()
     except (OSError, RuntimeError, ValueError) as error:
         raise SystemExit(f"查询队列失败：{error}") from None
     if queue["user_pending_count"] is None:

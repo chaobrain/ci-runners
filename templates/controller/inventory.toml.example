@@ -21,7 +21,7 @@ device_minors = [0]
 
 [partitions.cpu]
 nodes = ["node-a"]
-max_cpus_per_node = 2
+# max_cpus_per_node = 2
 
 [partitions.gpu]
 nodes = ["node-a"]
@@ -29,7 +29,7 @@ nodes = ["node-a"]
 # Optional manual workload partition: higher scheduling priority, without
 # preempting an existing job, and whole-node allocations. Only partitions
 # with priority_tier > 1 and exclusive = "NODE" may reserve future resources.
-[partitions.pool]
-nodes = ["node-a"]
-priority_tier = 2
-exclusive = "NODE"
+# [partitions.pool]
+# nodes = ["node-a"]
+# priority_tier = 2
+# exclusive = "NODE"

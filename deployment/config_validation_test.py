@@ -40,8 +40,8 @@ class Deployment_ConfigValidationTest(unittest.TestCase):
         self.directory = Path(temporary.name)
         self.bundle = self.directory / "bundle"
         (self.bundle / "SLURM").mkdir(parents=True)
-        shutil.copy2(REPO / "templates/submitter.toml.example", self.bundle / "submitter.toml")
-        shutil.copy2(REPO / "templates/inventory.toml.example", self.bundle / "SLURM/inventory.toml")
+        shutil.copy2(REPO / "templates/controller/controller.toml.example", self.bundle / "controller.toml")
+        shutil.copy2(REPO / "templates/controller/inventory.toml.example", self.bundle / "SLURM/inventory.toml")
         self.runtime = self.directory / "runtime"
 
     def _assert_core_rejected(self, message):
@@ -51,15 +51,15 @@ class Deployment_ConfigValidationTest(unittest.TestCase):
                 core.deploy(self.runtime, sys.executable, 16817, 1, None, True)
 
     def test_invalid_submitter_precedes_installation(self):
-        config = self.bundle / "submitter.toml"
-        config.write_text(config.read_text().replace("poll_interval = 5", "poll_interval = -1"))
-        self._assert_core_rejected(r"submitter.toml.*poll_interval")
+        config = self.bundle / "controller.toml"
+        config.write_text("poll_interval = -1\n" + config.read_text())
+        self._assert_core_rejected(r"controller.toml.*poll_interval")
         self.assertFalse(self.runtime.exists())
 
     def test_controller_rejects_unknown_compute_mode(self):
-        config = self.bundle / "submitter.toml"
+        config = self.bundle / "controller.toml"
         config.write_text(config.read_text().replace('"user_uid"', '"auto"'))
-        self._assert_core_rejected(r"submitter.toml.*compute_mode")
+        self._assert_core_rejected(r"controller.toml.*compute_mode")
 
     def test_invalid_inventory_precedes_installation(self):
         config = self.bundle / "SLURM/inventory.toml"
@@ -74,64 +74,73 @@ class Deployment_ConfigValidationTest(unittest.TestCase):
                 self._assert_core_rejected(f"inventory.toml.*{message}")
                 self.assertFalse(self.runtime.exists())
 
+    def test_controller_infers_names_and_generates_paths(self):
+        source = self.bundle / "controller.toml"
+        original = tomllib.loads(source.read_text())
+        self.assertNotIn("executor_names", original)
+        self.assertNotIn("core_root", original)
+        original_text = '[executors.node-a]\n'
+        source.write_text(original_text)
+        with patch.object(core, "BUNDLE", self.bundle):
+            settings, _, _ = core._core_prepare_configs(self.runtime)
+        self.assertEqual(set(settings["executors"]), {"node-a"})
+        self.assertNotIn("ssh_target", settings["executors"]["node-a"])
+        self.assertEqual(settings["core_root"], str(self.runtime))
+        self.assertNotIn("compute", settings)
+        source.write_text(original_text + "\n[executors.unknown]\n")
+        self._assert_core_rejected("configured executors must be present")
+
     def test_invalid_runtime_compute_precedes_reinstallation(self):
         tls = TLSFixture(self.directory)
-        source = self.bundle / "compute_submitter.toml"
-        source.write_text(tls.server_config() + "default_waiting_limit = 2\n")
-        runtime = self.runtime / "runner/submitter/compute_submitter.toml"
+        source = self.bundle / "controller.toml"
+        source.write_text(source.read_text() + tls.server_config())
+        runtime = self.runtime / "runner/submitter/controller.toml"
         runtime.parent.mkdir(parents=True)
-        runtime.write_text(tls.server_config() + "default_waiting_limit = 2\npermission_server_timeout = 0\n")
+        runtime.write_text(source.read_text() + "permission_server_timeout = 0\n")
         before = runtime.read_bytes()
-        self._assert_core_rejected(r"compute_submitter.toml.*timeout")
+        self._assert_core_rejected(r"controller.toml.*timeout")
         self.assertEqual(runtime.read_bytes(), before)
-        self.assertFalse((self.runtime / "source").exists())
-
-    def test_legacy_runtime_compute_socket_requires_explicit_migration(self):
-        tls = TLSFixture(self.directory)
-        (self.bundle / "compute_submitter.toml").write_text(tls.server_config())
-        runtime = self.runtime / "runner/submitter/compute_submitter.toml"
-        runtime.parent.mkdir(parents=True)
-        old = 'socket_path = "/example/compute.sock"\n[users]\n'
-        runtime.write_text(old)
-        self._assert_core_rejected(r"compute_submitter.toml.*obsolete compute socket")
-        self.assertEqual(runtime.read_text(), old)
         self.assertFalse((self.runtime / "source").exists())
 
     def test_invalid_compute_network_precedes_installation(self):
         tls = TLSFixture(self.directory)
-        config = self.bundle / "compute_submitter.toml"
-        valid = tls.server_config() + "default_waiting_limit = 2\n"
+        config = self.bundle / "controller.toml"
+        base = config.read_text()
+        valid = tls.server_config()
         for text, message in (
+            ('[compute]\nsocket_path="/old.sock"', "obsolete compute socket"),
+            ("[compute]\n", "listen_host"),
+            ("[compute]\ndefault_waiting_limit=1", "configuration"),
             (valid.replace('listen_host = "127.0.0.1"', 'listen_host = "0.0.0.0"'), "listen_host"),
             (valid.replace(f"listen_port = {tls.port}", "listen_port = 0"), "listen_port"),
             (valid.replace(str(tls.key_file), str(self.directory / "missing.pem")), "TLS"),
         ):
             with self.subTest(message=message):
-                config.write_text(text)
-                self._assert_core_rejected(f"compute_submitter.toml.*{message}")
+                config.write_text(base + "\n" + text)
+                self._assert_core_rejected(f"controller.toml.*{message}")
                 self.assertFalse(self.runtime.exists())
 
     def test_controller_tls_private_key_must_not_be_in_a_bundle_or_source_snapshot(self):
         tls = TLSFixture(self.directory)
-        config = self.bundle / "compute_submitter.toml"
+        config = self.bundle / "controller.toml"
+        base = config.read_text()
         for directory in (self.bundle, self.runtime / "source"):
             with self.subTest(directory=directory.name):
                 directory.mkdir(parents=True, exist_ok=True)
                 key = directory / "local-private-key.pem"
                 shutil.copy2(tls.key_file, key)
-                config.write_text(tls.server_config().replace(str(tls.key_file), str(key))
-                                  + "default_waiting_limit = 2\n")
-                self._assert_core_rejected(r"compute_submitter.toml.*tls_key_file.*outside")
+                config.write_text(base + tls.server_config().replace(str(tls.key_file), str(key)))
+                self._assert_core_rejected(r"controller.toml.*tls_key_file.*outside")
                 self.assertEqual(key.read_bytes(), tls.key_file.read_bytes())
                 self.assertFalse((self.runtime / "runner").exists())
                 key.unlink()
 
     def test_effective_existing_settings_are_retained(self):
-        source = self.bundle / "submitter.toml"
-        runtime = self.runtime / "runner/submitter/submitter.toml"
+        source = self.bundle / "controller.toml"
+        runtime = self.runtime / "runner/submitter/controller.toml"
         runtime.parent.mkdir(parents=True)
         runtime.write_text('poll_interval = 7\n')
-        source.write_text(source.read_text().replace("poll_interval = 5", "poll_interval = -1"))
+        source.write_text("poll_interval = -1\n" + source.read_text())
         with patch.object(core, "BUNDLE", self.bundle):
             settings, rendered, _ = core._core_prepare_configs(self.runtime)
         self.assertEqual(settings["poll_interval"], 7)
@@ -141,20 +150,19 @@ class Deployment_ConfigValidationTest(unittest.TestCase):
     def test_existing_runner_configs_are_checked_before_standalone_installation(self):
         scripts = self.bundle / "runner"
         scripts.mkdir()
-        shutil.copy2(REPO / "runner/configure-proxy.py", scripts)
+        shutil.copy2(REPO / "runner/runner_config.py", scripts)
         target = self.runtime / "gitrunner"
         target.mkdir(parents=True)
-        for name, content, message in (
-            ("runner.conf", "if\n", r"runner.conf.*invalid Shell configuration syntax"),
-            ("proxy.toml", "runner_count = 0\n", r"proxy.toml.*invalid proxy setting"),
+        path = target / "runner.toml"
+        for content, message in (
+            ('runner_url = "http://example.invalid"\n', "runner_url"),
+            ('runner_url = "https://example.invalid"\n[proxy]\n', "invalid proxy setting"),
         ):
-            with self.subTest(config=name):
-                path = target / name
+            with self.subTest(message=message):
                 path.write_text(content)
-                self._assert_core_rejected(message)
+                self._assert_core_rejected("runner.toml.*" + message)
                 self.assertEqual(path.read_text(), content)
                 self.assertFalse((self.runtime / "source").exists())
-                path.unlink()
 
     def _run_executor(self, config_text):
         nodes = self.bundle / "nodes"
@@ -169,7 +177,7 @@ class Deployment_ConfigValidationTest(unittest.TestCase):
                               env=env, capture_output=True, text=True)
 
     def test_invalid_node_precedes_installation(self):
-        original = (REPO / "templates/executor.toml.example").read_text()
+        original = (REPO / "templates/executor/executor.toml.example").read_text()
         for contents, message in (
             (original.replace('"user_uid"', '"shared_slurm"'), "compute_mode"),
             ("gpu_isolation = 1\n" + original, "gpu_isolation"),
@@ -177,9 +185,9 @@ class Deployment_ConfigValidationTest(unittest.TestCase):
             ("gpu_isolation = true\ngpu_occupancy_monitor = false\n" + original, "gpu_isolation"),
             (original.replace("0 = 0", "0 = -1", 1), "nonnegative resource indexes"),
             (original.replace("[slurm_cpu_to_os_cpu]", "[other_cpu]"), "slurm_cpu_to_os_cpu"),
-            (original.replace("service_log_retention_days = 30", "service_log_retention_days = 0"),
-             "invalid service log retention"),
-            (original.replace('executor_name = "node-a"', 'executor_name = "other-node"'), "must match"),
+            ("service_log_retention_days = 0\n" + original, "invalid service log retention"),
+            ('executor_name = "other-node"\n' + original, "remove executor_name"),
+            (original + "\n[local_resource_groups.old]\n", "local_resource_groups"),
         ):
             with self.subTest(message=message):
                 result = self._run_executor(contents)
@@ -188,7 +196,7 @@ class Deployment_ConfigValidationTest(unittest.TestCase):
                 self.assertFalse(self.runtime.exists())
 
     def test_executorGpuIsolation(self):
-        template = (REPO / "templates/executor.toml.example").read_text()
+        template = (REPO / "templates/executor/executor.toml.example").read_text()
         runtime = self.runtime / "executor/executor.toml"
         for setting, expected in (("", False), ("gpu_isolation = true", True),
                                   ("", True), ("gpu_isolation = false", False)):
@@ -199,7 +207,6 @@ class Deployment_ConfigValidationTest(unittest.TestCase):
 
     def test_node_template_settings_and_legacy_mappings(self):
         config = '\n'.join([
-            'executor_name = "node-a"',
             f'executor_root_dir = {json.dumps(str(self.runtime))}',
             f'base_python_path = {json.dumps(sys.executable)}',
             'service_log_retention_days = 15',

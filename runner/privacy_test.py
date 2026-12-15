@@ -57,7 +57,7 @@ class PrivacyTest(unittest.TestCase):
             "PATH": f"{venv_python.parent}{os.pathsep}{self.environment['PATH']}",
             "CI_RUNNER_CORE_ROOT": str(alias), "CI_RUNNER_INSTANCE_DIR": str(instance),
             "CI_SUBMITTER_PATH": str(submitter / "ci_client.py"),
-            "CI_SUBMITTER_CONFIG": str(submitter / "submitter.toml"), "CI_PIP_LOCK": str(lock),
+            "CI_SUBMITTER_CONFIG": str(submitter / "controller.toml"), "CI_PIP_LOCK": str(lock),
             "GITHUB_WORKSPACE": str(workspace), "RUNNER_TEMP": str(work / "_temp"),
             "RUNNER_TOOL_CACHE": str(work / "_tool"),
         })

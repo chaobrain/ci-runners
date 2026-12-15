@@ -20,7 +20,11 @@ ComputeResource_V4/
 SLURM/             # 用户态 Slurm 构建及配置
 runner/            # GitHub 控制 Runner 管理
 deployment/       # 唯一部署入口及安装实现
-templates/        # 通用配置模板
+templates/        # 按角色划分的配置模板
+├── client/       # 算例客户端
+├── controller/   # 调度器、Slurm、Runner 和代理
+├── executor/     # 执行器、启动器及 GPU 占用规则
+└── permission_server/ # 权限表与注册账号清单
 examples/workspace/ # 用户工作区模板，包含 A–E 算例、输入生成脚本和测试
 docs/             # V3 架构文档
 src/ComputeResource/ # 用户端 Python SDK
@@ -49,13 +53,15 @@ raise SystemExit(0 if result.get("success") is True else 1)
 
 `success` 表示计算结果，`delivery.status` 表示交付结果。SDK 仅在交付成功时返回 `result_dir`。程序写入 `CI_JOB_RESULT_DIR` 的产物随报告交付，直接向其他 NFS 目录写入由程序自行处理。参见[提交与结果说明](docs/compute-client-usage.md)。
 
-配置可通过 `config=` 或 `COMPUTE_SUBMITTER_CONFIG` 指定，默认读取 `~/.config/compute/compute_submitter.toml`。个人 Token 由客户端从 `~/.netrc` 读取。[工作区示例](examples/workspace/README.md)通过 SDK 提交[私有池算例 A–D](examples/workspace/submit.py)和[机构 Slurm 算例 E](examples/workspace/submit_slurm.py)。
+SDK 和 CLI 默认读取 `~/.config/compute/compute_client.toml`（权限 `0600`），在[客户端配置](templates/client/compute_client.toml.example)中填写连接参数、CA 路径和个人 `token`。可通过 `config=`、`--config` 或 `COMPUTE_CLIENT_CONFIG` 指定路径。调度器与算例入口共用 [controller.toml](templates/controller/controller.toml.example)。旧部署参见[手动迁移](deployment/README.md#手动迁移)。
+
+[工作区示例](examples/workspace/README.md)通过 SDK 提交[私有池算例 A–D](examples/workspace/submit.py)和[机构 Slurm 算例 E](examples/workspace/submit_slurm.py)。
 
 查看队列和取消任务的操作见 [客户端使用指南](docs/compute-client-usage.md)。
 
 ## 一键部署
 
-复制 `templates/` 中的相应示例到本地 `config/`，填写设备参数；提交器还需在 `vendor/` 准备指定版本的 Slurm 和官方 Runner 分发物。从仓库根目录执行：
+按[部署说明](deployment/README.md)从 `templates/controller/` 和 `templates/executor/` 选取部署模板，在 `config/` 填写设备参数；提交器还需在 `vendor/` 准备指定版本的 Slurm 和官方 Runner 分发物。从仓库根目录执行：
 
 ```bash
 python3 deployment/deploy.py core --root /path/to/ci_runner_core --python /path/to/python3.13
@@ -70,7 +76,7 @@ python3 deployment/deploy.py executor --node node-a --root /path/to/ci_runner --
 
 ## 本地验证
 
-从开发源码根目录生成服务器与用户的四个交付目录。从本工作区的源码检出位置，以下命令将它们放到 `compute_test/working_dir/`。
+从开发源码根目录导出调度器、执行器、权限服务模板、客户端和用户工作区。从本工作区的源码检出位置，以下命令将它们放到 `compute_test/working_dir/`。
 
 ```bash
 python3 deployment/deploy.py layout --root ../../working_dir

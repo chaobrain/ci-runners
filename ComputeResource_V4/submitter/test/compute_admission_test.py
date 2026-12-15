@@ -170,7 +170,7 @@ class AdmissionDiagnosticTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_resource_snapshot_failure_is_private(self):
         scheduler = Mock(config=SimpleNamespace(cpu_partitions="cpu", gpu_partitions="gpu", core_root=Path("/fixture")))
-        admission = ComputeAdmission(scheduler, {"default_waiting_limit": 2})
+        admission = ComputeAdmission(scheduler, {})
         permissions = Mock()
         permissions.query_compute = AsyncMock(return_value=ComputePermission(
             "fixture", "user", True, ("local",), (), ("node-a",), 0, {}, 2, 60

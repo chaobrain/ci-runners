@@ -37,7 +37,7 @@ def load_users(settings: dict) -> dict[str, ComputeUser]:
         path_component(name)
         if not isinstance(policy, dict):
             raise ValueError(f"expected a policy table for {name}")
-        if set(policy) - {"waiting_limit", "result_roots", "account", "ssh_target", "ssh_result_root"}:
+        if set(policy) - {"result_roots", "account", "ssh_target", "ssh_result_root"}:
             raise ValueError("unknown result or account policy; migrate credentials to the permission server")
         roots = policy.get("result_roots", [])
         if not isinstance(roots, list) or any(not isinstance(p, str) or not Path(p).is_absolute() for p in roots):

@@ -12,30 +12,11 @@ import socket
 import ssl
 import subprocess
 import time
-import tomllib
 from pathlib import Path
 
+from runner_config import Runner_Load
+
 PROXY_UNIT = 'chaobrain-ci-v3-proxy.service'
-
-
-def load_settings(path):
-    with Path(path).open('rb') as stream:
-        settings = tomllib.load(stream)
-    for key in ('upstream_host', 'upstream_user', 'local_user', 'runner_name_prefix', 'gost_binary'):
-        if not isinstance(settings.get(key), str) or not settings[key] or '\n' in settings[key]:
-            raise ValueError(f'invalid proxy setting: {key}')
-    for key in ('upstream_port', 'local_port'):
-        if type(settings.get(key)) is not int or not 1 <= settings[key] < 65536:
-            raise ValueError(f'invalid proxy setting: {key}')
-    for key in ('local_user', 'runner_name_prefix'):
-        if not re.fullmatch(r'[A-Za-z0-9_.-]+', settings[key]):
-            raise ValueError(f'invalid proxy setting: {key}')
-    if type(settings.get('runner_count')) is not int or settings['runner_count'] < 1:
-        raise ValueError('runner_count must be positive')
-    no_proxy = settings.get('no_proxy', [])
-    if not isinstance(no_proxy, list) or any(not isinstance(item, str) or '\n' in item or ',' in item for item in no_proxy):
-        raise ValueError('no_proxy must be a list of host names or addresses')
-    return settings
 
 
 def write_private(path, content):
@@ -68,7 +49,10 @@ def main():
     parser.add_argument('--config', type=Path, required=True)
     args = parser.parse_args()
     try:
-        settings = load_settings(args.config)
+        runner = Runner_Load(args.config)
+        if "proxy" not in runner:
+            parser.error("configure [proxy] in runner.toml first")
+        settings = runner["proxy"]
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
     upstream = settings['upstream_host']
@@ -76,8 +60,8 @@ def main():
     upstream_user = settings['upstream_user']
     local_port = settings['local_port']
     local_user = settings['local_user']
-    prefix = settings['runner_name_prefix']
-    runner_units = [f'chaobrain-ci-runner@{prefix}-{i:02}.service' for i in range(1, settings['runner_count'] + 1)]
+    prefix = runner['runner_name_prefix']
+    runner_units = [f'chaobrain-ci-runner@{prefix}-{i:02}.service' for i in range(1, runner['runner_count'] + 1)]
     user = pwd.getpwuid(os.geteuid())
     if os.geteuid() == 0 or (settings.get('expected_user') and user.pw_name != settings['expected_user']):
         raise SystemExit('Run this installer as the configured ordinary Runner account.')

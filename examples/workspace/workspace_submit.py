@@ -58,7 +58,7 @@ def Workspace_Submit(folder, entrypoint, *, pool, python_path, resources, config
         return plan
 
     import ComputeResource as CS
-    from query_queue import Queue_Record, Workspace_ComputeConfig
+    from query_queue import Queue_Record
 
     display = CS.Compute_Display()
     called_at = datetime.now(timezone.utc)
@@ -68,5 +68,4 @@ def Workspace_Submit(folder, entrypoint, *, pool, python_path, resources, config
             Queue_Record(event["workflow_id"], event["task_ids"], entry, called_at)
         display(event)
 
-    return CS.Compute_Submit(plan, config=Workspace_ComputeConfig() if config is None else config,
-                             on_event=_workspace_event)
+    return CS.Compute_Submit(plan, config=config, on_event=_workspace_event)

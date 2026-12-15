@@ -9,7 +9,7 @@ Slurm 仅部署在提交器设备。`sackd` 和 `slurmctld` 由普通用户运�
 - `gpu_topology.py`：本机只读 GPU 拓扑和 Linux 设备编号核对工具。
 - `SHA256SUMS`：固定版本源码的校验值；归档来自本地 `vendor/`，安装后位于 `source/SLURM/`。
 
-实际设备参数保存在本地 `config/inventory.toml`，示例见 `templates/inventory.toml.example`。安装后的 `source/SLURM/inventory.toml` 是部署时使用的快照。
+实际设备参数保存在本地 `config/inventory.toml`，示例见 `templates/controller/inventory.toml.example`。安装后的 `source/SLURM/inventory.toml` 是部署时使用的快照。
 
 ## 构建和运行
 
@@ -40,7 +40,7 @@ python3 deploy.py --prefix /path/to/slurm run
 
 **部署与迁移**　升级前让私有池旧 GPU 作业结束，保留 `persistent/allocation_ledger.jsonl`。升级后用同一用户提交两个合计超过额度的任务，确认后者取得 Job ID，在前者释放额度后自动获得调度资格。
 
-私有池管理员可按需在 `compute_submitter.toml` 的 `[users.<用户名>]` 指定 `account`，Core 将其作为 `--account` 传给 Slurm。已配置的 Slurm 限制仍会生效。
+私有池管理员可按需在 `controller.toml` 的 `[compute.users.<用户名>]` 指定 `account`，Core 将其作为 `--account` 传给 Slurm。已配置的 Slurm 限制仍会生效。
 
 ### 可选的私有 Slurm 记账
 

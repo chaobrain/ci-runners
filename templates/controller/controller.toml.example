@@ -1,0 +1,19 @@
+cpu_partitions = "cpu"
+gpu_partitions = "gpu"
+
+[executors.node-a]
+compute_mode = "user_uid"
+ssh_target = "user@node-a.example.invalid"
+executor_root = "/path/to/ci_runner"
+
+# [compute]
+# listen_host = "192.0.2.10"
+# tls_cert_file = "/path/to/controller-cert.pem"
+# tls_key_file = "/path/to/controller-key.pem"
+# permission_report_token_file = "/path/to/usage-report-token"
+
+# [compute.users.example]
+# account = "example"
+# result_roots = ["/path/to/authorized/results"]
+# ssh_target = "receiver.example.invalid"
+# ssh_result_root = "/path/to/receiver/results"

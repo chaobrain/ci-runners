@@ -1,0 +1,7 @@
+{
+  "linux_user": "example-ci",
+  "uid": 12003,
+  "gid": 12003,
+  "groups": [],
+  "scope": "strict"
+}

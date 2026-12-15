@@ -12,7 +12,6 @@ from compute_queries import (
 )
 from permission_client import (
     Compute_ParseNetwork, PermissionClient, PERMISSION_SERVER_URL, PERMISSION_SERVER_TIMEOUT,
-    read_local_compute_config,
 )
 from submission_protocol import (
     CONTROL_FIELDS, NODE_ADMIN_ACTIONS, OWN_QUERY_ACTIONS, path_component, read_message, send_message,
@@ -73,8 +72,7 @@ async def attach(scheduler: Scheduler, workflow: Workflow, writer):
 
 
 class ComputeServer:
-    def __init__(self, scheduler: Scheduler, config_path: Path):
-        settings = read_local_compute_config(config_path.read_bytes())
+    def __init__(self, scheduler: Scheduler, config_path: Path, settings: dict):
         self.scheduler = scheduler
         self.network = Compute_ParseNetwork(settings, config_path)
         self.permission_client = PermissionClient(settings.get("permission_server_url", PERMISSION_SERVER_URL),

@@ -131,8 +131,8 @@ def deploy_executor(args):
         raise ValueError("Deploy as the ordinary CI executor user, not root")
     bundle_path = Path(__file__).resolve().parent
     node_settings, template_text = read_node_template(bundle_path, args.node)
-    if node_settings.get("executor_name") != args.node:
-        raise ValueError(f"executor_name in {args.node}.toml must match --node")
+    if "executor_name" in node_settings or "local_resource_groups" in node_settings:
+        raise ValueError("remove executor_name and local_resource_groups; the node filename defines its name")
     root_setting = args.root or node_settings.get("executor_root_dir")
     if not root_setting:
         raise ValueError(f"--root PATH is required for {args.node}")

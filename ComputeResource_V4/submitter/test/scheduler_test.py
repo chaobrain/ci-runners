@@ -225,11 +225,11 @@ class SchedulerIntegrationTest(unittest.IsolatedAsyncioTestCase):
         (self.checkout / "input").write_text("CI checkout")
         self.context = {"repository_name": "repo", "workflow_name": "CI", "workflow_started_at": "20261127-120000",
                         "ci_checkout_dir": str(self.checkout)}
-        self.config_path = self.root / "client.toml"
+        self.config_path = self.root / "controller.toml"
         self.config_path.write_text("\n".join([
             f"core_root = {json.dumps(str(self.root))}",
             'slurm_bin_dir = "/unused"', 'slurm_conf_path = "/unused"',
-            'executor_names = ["node-a"]', 'cpu_partitions = "cpu"',
+            'cpu_partitions = "cpu"', '[executors.node-a]',
         ]))
         slurm = Slurm(self.settings)
         slurm.run = self.slurm_command

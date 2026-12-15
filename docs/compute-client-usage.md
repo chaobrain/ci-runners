@@ -8,23 +8,24 @@ CLI 使用交付目录 `user/local_server/compute_submitter.py`，开发仓库�
 python3 -m pip install .
 ```
 
-从 `compute_submitter.toml.example` 创建个人配置。控制器地址须与 TLS 证书中的地址一致。`tls_ca_file` 可以是绝对路径，也可以相对于配置文件所在目录。
+从[客户端模板](../templates/client/compute_client.toml.example)创建 `~/.config/compute/compute_client.toml`，文件权限设为 `0600`。控制器地址须与 TLS 证书中的地址一致。`tls_ca_file` 可以是绝对路径，也可以相对于配置文件所在目录。
 
 ```toml
 controller_host = "CONTROLLER_HOST"
 controller_port = 8766
 tls_ca_file = "controller-ca.pem"
+token = "<个人 Token>"
 ```
 
-在 `~/.netrc` 中为同一个 `controller_host` 增加 `machine` 条目，`login` 填用户标识，`password` 填个人 Token。保留已有条目，并执行 `chmod 600 ~/.netrc`。
+每位用户填写自己的 `token`。从旧配置迁移时，使用原 `~/.netrc` 中对应 Compute 主机的 `password`，不需要 `login`。客户端不再读取 `.netrc`。
 
-SDK 可通过 `config=` 指定配置，也可使用 `COMPUTE_SUBMITTER_CONFIG`，默认读取 `~/.config/compute/compute_submitter.toml`。CLI 可在子命令之前传入 `--config`，也可使用同一个环境变量。交付版 CLI 默认读取同目录的 `compute_submitter.toml`，源码版通常读取仓库 `config/local_server.toml`。
+SDK、源码版和交付版 CLI 共用默认路径。显式传入的 SDK `config=` 或 CLI `--config` 优先于 `COMPUTE_CLIENT_CONFIG` 环境变量，二者都未设置时使用默认路径。个人配置放在任务源码目录之外。
 
 下面的 CLI 命令使用这两个变量，按本机安装位置修改即可。
 
 ```bash
 compute_client=/path/to/user/local_server/compute_submitter.py
-compute_config="$HOME/.config/compute/compute_submitter.toml"
+compute_config="$HOME/.config/compute/compute_client.toml"
 ```
 
 ## 提交前查看自己的队列
@@ -53,7 +54,7 @@ python3 "$compute_client" --config "$compute_config" query-workflow
 
 ## 查询与取消的 CLI 和 Python API
 
-在仓库根目录运行控制程序，继续使用个人配置和 `~/.netrc`。
+在仓库根目录运行控制程序，继续使用同一份个人配置。
 
 ```bash
 compute_control=ComputeResource_V4/ci_client/compute_control.py

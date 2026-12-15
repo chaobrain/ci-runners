@@ -20,8 +20,6 @@ from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
-import tomllib
-
 if not Path(__file__).with_name("submission_protocol.py").is_file():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "protocol"))
 if not Path(__file__).with_name("allocation_ledger.py").is_file():
@@ -35,6 +33,7 @@ except ModuleNotFoundError:
     from service_logs import ServiceLogStore
 from submission_protocol import ControllerPaths, JSON_LINE_LIMIT, encode_message, path_component, read_message, send_message
 from compute.delivery import Delivery_Finish, Delivery_State, Delivery_StatePath
+from permission_client import Controller_ReadSettings
 from slurm_config import Pool_Config, Pool_Load
 
 ACTIVE_SLURM_STATES = {"PENDING", "CONFIGURING", "RUNNING"}
@@ -76,6 +75,7 @@ class ControllerConfig(ControllerPaths):
     service_log_max_records: int = 100000
     native_pools: dict[str, Pool_Config] = field(default_factory=dict)
     native_config_path: Path | None = None
+    compute: dict | None = None
 
     @property
     def repository_source_root(self) -> Path:
@@ -91,8 +91,7 @@ class ControllerConfig(ControllerPaths):
 
 
 def load_controller_config(config_path: Path) -> ControllerConfig:
-    with config_path.open("rb") as stream:
-        settings = tomllib.load(stream)
+    settings = Controller_ReadSettings(config_path.read_bytes())
     native_config_path = config_path.with_name("slurm.toml")
     return Controller_ParseConfig(settings, native_config_path, Pool_Load(native_config_path))
 
@@ -119,18 +118,14 @@ def Controller_ParseConfig(settings: dict, native_config_path: Path,
     if (type(service_log_retention_days) is not int or not 1 <= service_log_retention_days <= 36500
             or type(service_log_max_records) is not int or service_log_max_records < 1):
         raise ValueError("invalid service log retention")
-    if not isinstance(settings["executor_names"], list):
-        raise ValueError("executor_names must be a list")
-    names = frozenset(path_component(name) for name in settings["executor_names"])
+    executors = settings.get("executors", {})
+    names = frozenset(path_component(name) for name in executors)
     if not names:
-        raise ValueError("executor_names is empty")
+        raise ValueError("configure at least one [executors.<node>] table")
     if names & native_pools.keys():
         raise ValueError("institutional pool names must not collide with local executor names")
     # A missing SSH entry disables automatic connection to that node. Keep
     # that existing behavior; validate the shape of entries that are provided.
-    executors = settings.get("executors", {})
-    if not isinstance(executors, dict) or any(not isinstance(entry, dict) for entry in executors.values()):
-        raise ValueError("executors must be a table of node settings")
     for name, entry in executors.items():
         if entry.get("compute_mode", "user_uid") not in ("user_uid", "shared_direct"):
             raise ValueError(f"invalid compute_mode for executor {name}")
@@ -145,6 +140,7 @@ def Controller_ParseConfig(settings: dict, native_config_path: Path,
         cpu_partitions=settings.get("cpu_partitions", ""),
         gpu_partitions=settings.get("gpu_partitions", ""),
         executors=executors,
+        compute=settings.get("compute"),
         report_retry_attempts=report_retry_attempts,
         report_retry_interval=float(report_retry_interval),
         inventory_path=Path(settings["inventory_path"]).expanduser().resolve() if settings.get("inventory_path") else None,

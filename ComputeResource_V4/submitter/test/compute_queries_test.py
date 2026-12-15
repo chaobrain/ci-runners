@@ -8,8 +8,7 @@ import time
 import unittest
 from unittest.mock import AsyncMock, Mock
 
-from compute.server import ComputeServer
-from permission_test_support import TLSFixture, PermissionFixture, compute_policy
+from permission_test_support import Fixture_ComputeServer, TLSFixture, PermissionFixture, compute_policy
 from scheduler import Scheduler, SlurmJob, WorkflowContext
 from slurm_config import Pool_Load
 from slurm_config_test import POOL_FIXTURE
@@ -61,10 +60,10 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         })
         self.addCleanup(self.permission.close)
         self.tls = TLSFixture(self.root)
-        self.config_path = self.root / "compute_submitter.toml"
+        self.config_path = self.root / "controller.toml"
         self.config_path.write_text(self.tls.server_config() +
-                                    f'default_waiting_limit=10\npermission_server_url="{self.permission.url}"\n')
-        self.submitter = ComputeServer(self.scheduler, self.config_path)
+                                    f'permission_server_url="{self.permission.url}"\n')
+        self.submitter = Fixture_ComputeServer(self.scheduler, self.config_path)
 
     def register(self, user="alice", count=1, *, source="compute"):
         tasks = [{"command": ["true"], "resources": {"cpus": 1, "gpus": 1, "memory": "1G", "minutes": 30}}
@@ -224,7 +223,7 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         other = self.completed("bob")
         unfinished = self.register()
         self.scheduler = Scheduler(self.settings, self.slurm)
-        self.submitter = ComputeServer(self.scheduler, self.config_path)
+        self.submitter = Fixture_ComputeServer(self.scheduler, self.config_path)
         response = await self.request("query_history")
         results = {row["workflow_id"]: row for row in response["workflows"]}
         self.assertEqual(set(results), {mine.workflow_id, old.workflow_id})
@@ -331,7 +330,7 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         workflow = self.register()
         self.scheduler.append_event(workflow, "task_state", task_id="task-0", state="RUNNING", job_id=101)
         self.scheduler = Scheduler(self.settings, self.slurm)
-        self.submitter = ComputeServer(self.scheduler, self.config_path)
+        self.submitter = Fixture_ComputeServer(self.scheduler, self.config_path)
         self.scheduler.cancel_compute_task = AsyncMock()
         result = await self.request("cancel_user_tasks", "admin-token", user_id="alice")
         self.assertEqual(result["counts"], {"requested": 0, "skipped": 0, "failed": 1})
@@ -385,7 +384,7 @@ class ComputeQueryTest(unittest.IsolatedAsyncioTestCase):
         reporter_token.write_text("fixture-reporter-token\n")
         with self.config_path.open("a") as stream:
             stream.write(f'permission_report_token_file={json.dumps(str(reporter_token))}\n')
-        self.submitter = ComputeServer(self.scheduler, self.config_path)
+        self.submitter = Fixture_ComputeServer(self.scheduler, self.config_path)
         self.permission.policies["alice-token"]["allowed_pools"] = ["local", "example"]
         self.permission.policies["alice-token"]["pool_policies"] = {
             "example": {"balance": 1.5, "max_task_minutes": 60}}

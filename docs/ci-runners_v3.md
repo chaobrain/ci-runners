@@ -149,34 +149,26 @@ CLI 的 stdin JSON 外层只包含 `ci_task_list` 和 `ci_workflow_context` 两�
 |---|---|---|
 | 调用程序 | `CI_SUBMITTER_PATH` → `ci_client.py` | SDK 的 `Compute_Submit` 或独立 CLI `compute_submitter.py` |
 | 服务端 | `ci/server.py` 中的 `CIServer.handle_connection()` | `compute/server.py` 中的 `ComputeServer.handle_connection()` |
-| 控制机配置及监听 | `submitter.toml`、受信 CI 使用的 `submitter.sock` | `compute_submitter.toml`、独立 TLS/TCP 监听 |
+| 控制机配置及监听 | `controller.toml`、受信 CI 使用的 `submitter.sock` | 同一文件的 `[compute]`、独立 TLS/TCP 监听 |
 | 服务端验证 | `ci_task_list`、`ci_workflow_context`、分片 ID、checkout 和可选报告。CI 免填解释器路径。 | `task_list`、`workflow_context`、凭据、包描述及结果目录。`workflow_context.environment.python_path` 必须是绝对路径，实际节点检查文件可执行。 |
 
 两个入口由同一个 `controller.py` 进程监听。CI 服务端调用 `CISubmitter.submit()`，算例服务端调用 `ComputeSubmitter.submit()`。两者都由 `Scheduler.register_workflow()` 登记，再由 `Scheduler.enqueue_workflow()` 入队。CI 登记后立即入队。算例先收到 `accepted` 和 Task ID，完整源码包通过大小及 SHA-256 校验后才入队并收到 `source_received`。每个 Workflow 的源码快照就绪后，核心逐 Task 调用 `sbatch --external --parsable`。Slurm 原生队列和 Backfill 决定执行顺序与资源分配。两条入口共用 Slurm 轮询、节点独占状态和 Executor 控制连接；CI 的本机访问权限不能替代普通算例的 Token 认证。
 
 ### 用户端 Token
 
-算例客户端和本机 CI 的管理员 `status` 统一使用个人 `~/.netrc` 读取 Compute Token。私有 PyPI 和 Compute 可以共用此文件，各使用不同的 `machine`。以下为 Compute 条目示例。
+算例 CLI、SDK 和本机 CI 的管理员 `status` 从 `~/.config/compute/compute_client.toml` 读取个人 `token`，可用 `COMPUTE_CLIENT_CONFIG` 指定其他路径。个人配置必须只允许本人访问（`0600`）。CA 证书单独存放。
 
-```netrc
-machine compute.example.invalid
-  login user1
-  password COMPUTE_TOKEN
-```
-
-- `machine` 精确匹配个人配置的 `controller_host`，只填主机名或 IP。`login` 填权限表的用户标识，`password` 填个人 Token。将文件权限设为 `0600`。
-- 提交、查询、取消、接回终端及其他需认证的操作每次都读取对应的 `machine` 条目。控制器将 Token 交给权限服务，以 SHA-256 摘要匹配权限表，由权限服务确定身份和资源权限。
-- 从旧版升级时，将 `~/.config/compute/token` 或旧 `COMPUTE_SUBMITTER_TOKEN_FILE` 指定文件中的原 Token 填入对应条目的 `password`。保留文件中已有的 PyPI 条目。升级后的客户端只读取 `~/.netrc`，原 Token 对应的权限表摘要仍然有效。
+每次请求携带 Token，控制器交给权限服务匹配权限表，由权限服务确定身份和资源权限。迁移时将旧 `~/.netrc` 中 Compute 条目的 `password` 填入 `token`，保留其他服务的条目。客户端不再读取 `.netrc`，原授权仍有效。
 
 TLS 是独立的跨设备通信安全机制，不属于用户 Token 权限认证。当前实现使用单向 TLS：控制器持有服务端证书及私钥，客户端信任公开 CA 证书，用户无需个人证书。是否调整 TLS 及证书配置方式另行确认。
 
 ### 提交一个算例
 
-控制机从 `compute_submitter.toml.example` 创建 `runner/submitter/compute_submitter.toml`。`controller.py` 自动读取与 `submitter.toml` 同目录的算例配置，也可用 `--compute-config <文件>` 指定。填写固定本机 IP `listen_host`、`listen_port`（默认 8766）、TLS 证书和私钥绝对路径 `tls_cert_file`、`tls_key_file`；私钥不分发给客户端。用户从交付目录的 `user/local_server/compute_submitter.toml.example` 创建个人配置，填写 `controller_host`、`controller_port`、`tls_ca_file`（相对配置目录或绝对路径），用 `COMPUTE_SUBMITTER_CONFIG` 指定该文件。客户端验证控制器证书和固定地址，不支持明文 TCP。迁移旧版本时必须手动移除算例侧旧 Socket 路径设置。CI 仍监听权限为 `0600` 的本机 Unix Socket。
+控制机从 `controller.toml.example` 准备部署配置。`controller.py` 读取安装后的 `runner/submitter/controller.toml`，可用 `--config` 指定路径。不含 `[compute]` 时仅启用 CI；需要算例入口时在该段填写固定本机 IP `listen_host`、`listen_port`（默认 8766）、TLS 证书和私钥绝对路径 `tls_cert_file`、`tls_key_file`；私钥不分发给客户端。用户从交付目录的 `user/local_server/compute_client.toml.example` 创建个人配置，填写 `controller_host`、`controller_port`、`tls_ca_file`（相对配置目录或绝对路径）及 `token`。客户端验证控制器证书和固定地址，不支持明文 TCP。迁移旧版本时必须手动移除算例侧旧 Socket 路径设置。CI 仍监听权限为 `0600` 的本机 Unix Socket。
 
-提交者按上节配置个人 `~/.netrc`，并将凭据文件放在上传范围之外。管理员通过**独立权限服务**注册用户。已有用户须在权限表中补齐 `identity`。本地联调使用同级 `permission_server` 目录的 `server.py`。控制器默认向 `http://127.0.0.1:8765/compute/permission` 发起请求。提交使用 `query_execution_permission`，常规算力授权查询仍使用 `query_compute_permission`。可用 `permission_server_url`、`permission_server_timeout` 调整地址和超时（秒）。每次提交或控制请求都远程认证，服务不可用时拒绝请求。
+提交者将个人配置放在上传范围之外。管理员通过**独立权限服务**注册用户。已有用户须在权限表中补齐 `identity`。本地联调使用同级 `permission_server` 目录的 `server.py`。控制器默认向 `http://127.0.0.1:8765/compute/permission` 发起请求。提交使用 `query_execution_permission`，常规算力授权查询仍使用 `query_compute_permission`。可用 `permission_server_url`、`permission_server_timeout` 调整地址和超时（秒）。每次提交或控制请求都远程认证，服务不可用时拒绝请求。
 
-控制器按权限服务返回的用户身份校验提交。旧的 `default_waiting_limit` 和 `users.<提交者>.waiting_limit` 已停用。权限服务的 `task_limit` 限制同一提交者跨池的 Slurm PENDING 数。私有池由 CS Core 管理 GPU 总量和分型号并发额度，`users.<提交者>.account` 可省略。机构池通过 `compute_accounts` 指定用户专属 Slurm Account，仍由 SlurmDBD 和 `GrpTRES` 执行限额。`result_roots` 指定提交者可使用的结果父目录。部署保留现有配置文件。[排队与 GPU 配额设计](design.md)
+控制器按权限服务返回的用户身份校验提交。旧的 `default_waiting_limit` 和 `users.<提交者>.waiting_limit` 已停用。权限服务的 `task_limit` 限制同一提交者跨池的 Slurm PENDING 数。私有池由 CS Core 管理 GPU 总量和分型号并发额度，`compute.users.<提交者>.account` 可省略。机构池通过 `compute_accounts` 指定用户专属 Slurm Account，仍由 SlurmDBD 和 `GrpTRES` 执行限额。`result_roots` 指定提交者可使用的结果父目录。部署保留现有配置文件。[排队与 GPU 配额设计](design.md)
 
 完成用户侧固定地址及可信证书配置后，在含 `run.py` 的项目目录中执行下面的命令（无需启动本地服务）。将 CLI 路径换成用户侧安装位置，将解释器路径换成计算节点上已备好依赖的可执行文件。
 
@@ -203,7 +195,7 @@ JSON
 
 ### 算例的查询、取消与实时终端
 
-沿用提交时的 `COMPUTE_SUBMITTER_CONFIG` 和 `~/.netrc`。从准入回执取 `workflow_id` 和 `task_ids`，例如第二个 Task 的 ID 为 `task-1`。以下命令可从另一个终端独立调用。
+沿用提交时的 `compute_client.toml`。从准入回执取 `workflow_id` 和 `task_ids`，例如第二个 Task 的 ID 为 `task-1`。以下命令可从另一个终端独立调用。
 
 ```bash
 python3 "$COMPUTE_SUBMITTER_PATH" query  "$workflow_id" task-1
@@ -219,7 +211,7 @@ python3 "$COMPUTE_SUBMITTER_PATH" status                    # 管理员
 
 查询和取消返回一行 JSON。本人任务查询和接回终端以权限服务返回的 `user` 校验归属；仅 `cancel_task` 允许已认证管理员取消其他人的普通算例。`state` 区分排队、运行、取消、失败、超时和未知，`job_id` 在拿到 Slurm 回执前为空。`queued` 和 `queue_reason` 来自 Slurm PENDING 队列。`user_pending_count` 与 `task_remaining` 表示本人当前排队数和可继续提交的数量。`user_task_count` 继续显示未完成任务数。`queue_position` 为当前全局 PENDING 队列按优先级排列的一基序号，非排队或未知时为空；它不保证执行顺序。`user-status` 仅查询授权节点并汇总本人并行数量、额度及设备使用状况。`history` 可选 Workflow ID，复用保留的调度日志及结果索引。
 
-管理 `status` 通过独立 `query_status_permission` 校验管理员 Token。Compute 和 CI Socket 两个入口均使用管理员个人 `~/.netrc`。CI 客户端从 `COMPUTE_SUBMITTER_CONFIG` 指定的文件读取 `controller_host`，默认使用 `~/.config/compute/compute_submitter.toml`。普通算例查询不返回他人 Task 详情。有效 Token 但撤销新算例使用权的用户仍可查看本人既有任务。
+管理 `status` 通过独立 `query_status_permission` 校验管理员 Token。Compute 和 CI Socket 两个入口均使用管理员个人 `compute_client.toml` 中的 `token`。CI 客户端的 `--config` 仍指定 CI Socket 配置。普通算例查询不返回他人 Task 详情。有效 Token 但撤销新算例使用权的用户仍可查看本人既有任务。
 
 投递前可直接取消。等待 `sbatch` 回执时记录取消意图，回执丢失时按原提交标识核实。排队中的 Task 只撤销自己的 Job。已经发给节点的 Task 由对应 Worker 停止进程和子进程。节点完成原因及 Slurm 释放都确认后，查询才从 `CANCELLING` 转为终态。若程序先自然退出，保留原退出结果。重复取消返回当前状态。同批其他 Task 继续执行，其中一个取消会使整批结果为未通过。
 
@@ -229,11 +221,11 @@ python3 "$COMPUTE_SUBMITTER_PATH" status                    # 管理员
 
 完整日志位于 `<report_dir>/<节点>/<job_id>/console.log`。收尾时以节点原件覆盖流式副本，并按登记顺序汇总到 `<report_dir>/console.log`。投递前取消的 Task 也列入 `job_index.json`，其 `job_id` 和 `result_dir` 为 `null`。
 
-普通算例的结果回收失败由控制器自动重试（`submitter.toml` 的 `report_retry_attempts`、`report_retry_interval`，默认共三次、间隔五秒）。不会重新执行 Task；重试最终失败不改变已确认的执行成功状态。控制器重启后旧活动任务不自动重派，未确认终止和清理的任务仍保守占用额度；已结束 Workflow 可从保留记录查询。
+普通算例的结果回收失败由控制器自动重试（`controller.toml` 的 `report_retry_attempts`、`report_retry_interval`，默认共三次、间隔五秒）。不会重新执行 Task；重试最终失败不改变已确认的执行成功状态。控制器重启后旧活动任务不自动重派，未确认终止和清理的任务仍保守占用额度；已结束 Workflow 可从保留记录查询。
 
 ## 3. SSH 通信与任务触发
 
-提交器读取运行时 `submitter.toml` 的 `[executors.<设备名>]`（`ssh_target`、`executor_root`），主动为各已配置设备建立 SSH 长连接，并启动其执行器。例如：
+提交器读取运行时 `controller.toml` 的 `[executors.<设备名>]`（`ssh_target`、`executor_root`），主动为各已配置设备建立 SSH 长连接，并启动其执行器。例如：
 
 ```bash
 ssh -T -i ci_runner_core/ssh/node-a/id_ed25519 user@node-a.example.invalid \
@@ -393,7 +385,7 @@ with open(pip_lock, "a") as lock:
 - 内存：按 Slurm 返回的内存额度启动子进程，可用用户级 `systemd-run --user --scope -p MemoryMax=...` 约束该任务。
 - GPU：根据实际 GRES 编号及本地 GPU 映射设置 `CUDA_VISIBLE_DEVICES`。
 
-设备的 NUMA、NVLink 分组和 CPU/GPU 编号对应关系由本地 `config/nodes/<node>.toml` 描述。Slurm 的 CPU/GPU 资源声明、分区及限制由 `config/inventory.toml` 定义。通用模板见 `templates/`，不在源码中存放真实节点资源表。
+设备的 CPU/GPU 编号对应关系由本地 `config/nodes/<node>.toml` 描述。Slurm 的 CPU/GPU 资源声明、分区及限制由 `config/inventory.toml` 定义。节点与清单模板分别见 `templates/executor/` 和 `templates/controller/`，不在源码中存放真实节点资源表。
 
 固定 CPU 范围和 GPU 同组信息须与提交器的 Slurm 资源声明一致，避免执行器另选未分配的资源。硬件表与业务测试列表分离，执行器不负责决定哪个测试应该申请哪些资源。
 
@@ -686,8 +678,7 @@ executor_config
 ├── executor_root_dir                    # ci_runner/
 ├── base_python_path                     # 用于 python -m venv 的本机 Python
 ├── slurm_cpu_to_os_cpu                  # Slurm CPU 到 OS 逻辑 CPU 的映射
-├── slurm_gpu_to_cuda_device             # Slurm GPU 到真实 CUDA 设备的映射
-└── local_resource_groups                # 本设备 NUMA / NVLink 分组
+└── slurm_gpu_to_cuda_device             # Slurm GPU 到真实 CUDA 设备的映射
 
 executor_paths                           # 从 executor_root_dir 推导，不重复填写配置
 ├── job_worker_program_path              # ci_runner/executor/job_worker.py

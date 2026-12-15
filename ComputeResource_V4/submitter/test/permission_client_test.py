@@ -6,7 +6,7 @@ import threading
 import time
 import unittest
 
-from permission_client import PermissionClient, read_local_compute_config
+from permission_client import Controller_ReadSettings, PermissionClient
 
 
 def response(**changes):
@@ -206,12 +206,13 @@ class PermissionClientTests(unittest.IsolatedAsyncioTestCase):
         for timeout in (0, -1, True, float("inf")):
             with self.assertRaises(ValueError):
                 PermissionClient(timeout=timeout)
-        self.assertEqual(read_local_compute_config(b'permission_report_token_file="/path/to/token"'),
-                         {"permission_report_token_file": "/path/to/token"})
+        valid = Controller_ReadSettings(b'[compute]\npermission_report_token_file="/path/to/token"')
+        self.assertEqual(valid["compute"], {"permission_report_token_file": "/path/to/token"})
         for contents in (b'permission_report_token_file=123', b'permission_report_token_file=""',
-                         b'permission_report_token="secret"'):
+                         b'permission_report_token="secret"', b'default_waiting_limit=3',
+                         b'[compute.users.example]\nwaiting_limit=1'):
             with self.assertRaises(ValueError):
-                read_local_compute_config(contents)
+                Controller_ReadSettings(b"[compute]\n" + contents)
 
 
 if __name__ == "__main__":

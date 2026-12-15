@@ -44,7 +44,6 @@ class ExecutorConfig:
     base_python_path: Path
     slurm_cpu_to_os_cpu: dict
     slurm_gpu_to_cuda_device: dict
-    local_resource_groups: dict | list
     gpu_occupancy_monitor: bool = True
     service_log_retention_days: int = 30
     service_log_max_records: int = 100000
@@ -283,7 +282,6 @@ def Executor_ParseConfig(settings):
         base_python_path=Path(settings["base_python_path"]).expanduser().absolute(),
         slurm_cpu_to_os_cpu=_executor_mapping("slurm_cpu_to_os_cpu"),
         slurm_gpu_to_cuda_device=_executor_mapping("slurm_gpu_to_cuda_device"),
-        local_resource_groups=settings.get("local_resource_groups", {}),
         gpu_occupancy_monitor=gpu_occupancy_monitor,
         gpu_isolation=settings.get("gpu_isolation", False),
         service_log_retention_days=retention, service_log_max_records=max_records,

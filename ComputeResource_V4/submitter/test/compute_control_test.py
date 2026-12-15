@@ -82,11 +82,11 @@ class Compute_ControlTest(LocalComputeCase):
             self.assertIn("node-a", device_output)
             self.assertNotIn("node-b", device_output)
 
-            self.netrc_write("bob")
+            self._client_select("bob")
             with self.assertRaises(ValueError):
                 await self._control_sdk(compute_control.cancel_workflow, owned.workflow_id)
             self.assertEqual(self.slurm.states[single_job], "PENDING")
-            self.netrc_write("alice")
+            self._client_select("alice")
             cancellation = await self._control_cli("cancel-task", owned.workflow_id, "task-2")
             self.assertIn("CANCELLED", cancellation)
             single = await self._control_sdk(compute_control.cancel_task, owned.workflow_id, "task-2")

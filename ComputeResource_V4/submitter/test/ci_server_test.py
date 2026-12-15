@@ -116,12 +116,10 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
                                              "user-fixture": compute_policy("alice", [])})
         self.addCleanup(self.permission.close)
         self.permission_client = PermissionClient(self.permission.url)
-        self.compute_config = self.root / ".config/compute/compute_submitter.toml"
+        self.compute_config = self.root / ".config/compute/compute_client.toml"
         self.compute_config.parent.mkdir(parents=True)
-        self.compute_config.write_text('controller_host = "compute.example.invalid"\n')
-        netrc_file = self.root / ".netrc"
-        netrc_file.write_text("machine compute.example.invalid login admin password admin-fixture\n")
-        netrc_file.chmod(0o600)
+        self.compute_config.touch(mode=0o600)
+        self.compute_config.write_text('controller_host = "compute.example.invalid"\ntoken = "admin-fixture"\n')
 
     async def test_only_known_node_transaction_can_project_missing_capacity(self):
         command = ("scontrol", "show", "nodes", "-d", "-o")
@@ -163,19 +161,19 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
     async def test_status_cli_uses_service_without_slurm_authentication(self):
         settings = self.settings
         settings.ci_socket_path.parent.mkdir(parents=True)
-        config_path = self.root / "submitter.toml"
+        config_path = self.root / "controller.toml"
         config_path.write_text("\n".join([
             f"core_root = {json.dumps(str(settings.core_root))}",
             f"slurm_bin_dir = {json.dumps(str(settings.slurm_bin_dir))}",
             f"slurm_conf_path = {json.dumps(str(settings.slurm_conf_path))}",
-            f"executor_names = {json.dumps(sorted(settings.executor_names))}",
+            *(f"[executors.{name}]" for name in sorted(settings.executor_names)),
         ]))
         service = CIServer(Scheduler(settings, self.slurm), self.permission_client)
         server = await asyncio.start_unix_server(service.handle_connection,
                                                 path=settings.ci_socket_path)
         async with server:
             env = {**os.environ, "HOME": str(self.root)}
-            for key in ("SLURM_CONF", "SLURM_SACK_SOCKET", "COMPUTE_SUBMITTER_CONFIG"):
+            for key in ("SLURM_CONF", "SLURM_SACK_SOCKET", "COMPUTE_CLIENT_CONFIG"):
                 env.pop(key, None)
             process = await asyncio.create_subprocess_exec(sys.executable, str(CI_CLIENT_DIR / "ci_client.py"),
                 "--config", str(config_path), "status", env=env,
@@ -251,7 +249,7 @@ class ResourceStatusTest(unittest.IsolatedAsyncioTestCase):
                 gpu_resources(dict(data, GresUsed=used), set())
 
     def test_older_service_is_not_silently_accepted(self):
-        personal_env = {"HOME": str(self.root), "COMPUTE_SUBMITTER_CONFIG": str(self.compute_config)}
+        personal_env = {"HOME": str(self.root), "COMPUTE_CLIENT_CONFIG": str(self.compute_config)}
         with patch("ci_client.connect_ci_server") as connect, patch.dict(os.environ, personal_env):
             connection = connect.return_value.__enter__.return_value
             connection.makefile.return_value = io.BytesIO(b'{"type":"result","success":false}\n')

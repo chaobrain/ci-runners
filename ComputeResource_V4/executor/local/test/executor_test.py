@@ -178,7 +178,7 @@ class ExecutorTests(unittest.TestCase):
         return executor.ExecutorConfig(
             executor_name="node", executor_root_dir=root,
             base_python_path=Path(sys.executable), slurm_cpu_to_os_cpu={0: [0, 8], 1: 2},
-            slurm_gpu_to_cuda_device={0: 1, 1: 0}, local_resource_groups={},
+            slurm_gpu_to_cuda_device={0: 1, 1: 0},
         )
 
     def test_resource_mapping(self):

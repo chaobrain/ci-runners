@@ -16,7 +16,7 @@ from client_paths import COMPUTE_CLIENT_DIR, add_client_paths
 
 add_client_paths()
 from ci_slurm_output import SlurmOutput
-from compute.server import ComputeServer
+from permission_test_support import Fixture_ComputeServer
 from compute_server_test import LocalComputeCase, wait_for
 from scheduler import Scheduler, SubmissionUnknown
 from controller import serve_submission_sockets
@@ -103,7 +103,7 @@ class TaskControlTest(LocalComputeCase):
         self.server.cancel()
         await asyncio.gather(self.server, return_exceptions=True)
         self.core = Scheduler(self.settings, self.slurm)
-        self.compute = ComputeServer(self.core, self.config)
+        self.compute = Fixture_ComputeServer(self.core, self.config)
         self.server = asyncio.create_task(serve_submission_sockets(CIServer(self.core), self.compute))
         await wait_for(lambda: self.server.done() or len(self.core.executor_channels_by_name) == 2)
         if self.server.done():

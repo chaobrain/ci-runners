@@ -1,0 +1,11 @@
+runner_url = "https://github.com/OWNER/REPOSITORY"
+runner_count = 20
+
+# [proxy]
+# upstream_host = "proxy.example.invalid"
+# upstream_port = 1443
+# upstream_user = "user"
+# local_port = 18183
+# local_user = "runner"
+# gost_binary = "/path/to/gost"
+# no_proxy = ["node-a.example.invalid"]

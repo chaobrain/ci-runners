@@ -75,6 +75,8 @@ python3 deployment/deploy.py executor --node node-a --root /path/to/ci_runner --
 
 `--root` 和 `--python` 可按本机配置省略。执行器只需本节点配置及执行器源码，不需要 Slurm 或 Runner 分发物。目标目录兼容之前的生产布置，可保留既有任务目录、pip 配置和报告。
 
+需要私有 PyPI 的节点将 [配置模板](../templates/executor/ci-pypi.toml.example) 保存为运行目录 `executor/ci-pypi.toml`，与 `job_worker.py` 同目录。填写 HTTPS Simple 索引地址、系统根证书与私有 CA 合并后的证书包路径，以及专用只读账号的 netrc 路径。由部署账号持有这三个文件，仅向隔离 CI 身份授予访问证书包和读取 netrc 所需的权限，并阻止作业修改这些文件。索引地址与文件留在部署节点。部署执行器会保留已有的 `ci-pypi.toml`，新隔离 CI 作业启动时读取该文件。作业显式设置的 pip 或 uv 环境变量优先。
+
 从仓库级环境升级到 workflow 级隔离时，先等待现有 workflow 和报告回传结束，再同步更新提交器和所有执行器的源码与运行副本，最后启动提交器。新 `receive-source <repository> <workflow_id>` 接口与旧执行器不混用。保留节点配置、Slurm 配置、控制端安装锁、已保存报告以及持久化 test map；旧任务目录按确认的结束状态单独归档或清理，不会自动迁移，也不需要重新注册 GitHub Runner。
 
 ### 机构 Slurm 执行器

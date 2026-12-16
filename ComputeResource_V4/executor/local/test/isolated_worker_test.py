@@ -117,6 +117,38 @@ sys.exit(7)
         self.assertEqual([m["type"] for m in messages], ["worker_ready", "started", "done"])
         self.assertEqual(messages[-1]["exit_code"], 0)
 
+    def test_ci_pypi_defaults_reach_only_isolated_ci_and_keep_task_overrides(self):
+        spec = self._worker_spec()
+        config = Path(spec["repository_source_dir"]) / "ci-pypi.toml"
+        config.write_text('index_url = "https://pypi.example.invalid/root/dev/+simple/"\n'
+                          'ca_bundle = "/pypi/ca.pem"\nnetrc = "/pypi/reader.netrc"\n')
+        with patch.object(job_worker, "CI_PYPI_CONFIG", config), patch.dict(os.environ, clear=True):
+            request, messages = self._worker_invoke(spec)
+            defaults = {
+                "PIP_INDEX_URL": "https://pypi.example.invalid/root/dev/+simple/",
+                "UV_DEFAULT_INDEX": "https://pypi.example.invalid/root/dev/+simple/",
+                "PIP_CERT": "/pypi/ca.pem", "SSL_CERT_FILE": "/pypi/ca.pem", "NETRC": "/pypi/reader.netrc",
+            }
+            self.assertEqual({key: request["env"][key] for key in defaults}, defaults)
+            self.assertEqual(messages[-1]["exit_code"], 0)
+            explicit = {"PIP_INDEX_URL": "https://another.example.invalid/simple/", "UV_INDEX_URL": "custom",
+                        "NETRC": "/custom/reader.netrc"}
+            environment = job_worker.build_job_environment(spec | {"task_environment": explicit})
+            self.assertEqual({key: environment[key] for key in explicit}, explicit)
+            self.assertNotIn("UV_DEFAULT_INDEX", environment)
+            for options in ({"source": "compute"}, {"gpu_isolation": False}):
+                self.assertTrue(defaults.keys().isdisjoint(job_worker.build_job_environment(spec | options)))
+            config.unlink()
+            self.assertTrue(defaults.keys().isdisjoint(job_worker.build_job_environment(spec)))
+
+    def test_ci_pypi_rejects_credentials_in_index_url(self):
+        spec = self._worker_spec()
+        config = Path(spec["repository_source_dir"]) / "ci-pypi.toml"
+        config.write_text('index_url = "https://user:pass@pypi.example.invalid/simple/"\n'
+                          'ca_bundle = "/pypi/ca.pem"\nnetrc = "/pypi/reader.netrc"\n')
+        with patch.object(job_worker, "CI_PYPI_CONFIG", config), self.assertRaisesRegex(ValueError, "HTTPS index URL"):
+            job_worker.build_job_environment(spec)
+
     def test_compute_keeps_verified_task_identity_and_environment(self):
         spec = self._worker_spec() | {"source": "compute", "python_path": sys.executable,
                                       "deadline_epoch": time.time() + 60}

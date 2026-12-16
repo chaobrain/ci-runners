@@ -12,8 +12,10 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 from contextlib import ExitStack
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from compute_launcher import Compute_Command, Launcher_Command, Launcher_Request
 from ci_pytest_progress import PytestProgress, read_job_pytest_events
@@ -21,6 +23,7 @@ from shared_direct import SharedDirect_MemoryLimited
 
 
 PROGRESS_INTERVAL = 5
+CI_PYPI_CONFIG = Path(__file__).with_name("ci-pypi.toml")
 
 
 class ScopeCleanupError(RuntimeError):
@@ -49,6 +52,29 @@ def write_job_test_inputs(job_result_dir, task_inputs):
         destination.write_text(json.dumps(content, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def apply_ci_pypi_defaults(environment):
+    try:
+        with CI_PYPI_CONFIG.open("rb") as stream:
+            config = tomllib.load(stream)
+    except FileNotFoundError:
+        return
+
+    index = config["index_url"]
+    url = urlsplit(index)
+    if url.scheme != "https" or not url.hostname or url.username is not None or url.query or url.fragment:
+        raise ValueError("ci-pypi.toml requires an HTTPS index URL without credentials, query or fragment")
+    ca_bundle = Path(config["ca_bundle"])
+    reader_netrc = Path(config["netrc"])
+    if not ca_bundle.is_absolute() or not reader_netrc.is_absolute():
+        raise ValueError("ci-pypi.toml requires absolute CA bundle and netrc paths")
+    environment.setdefault("PIP_INDEX_URL", index)
+    if "UV_INDEX_URL" not in environment:
+        environment.setdefault("UV_DEFAULT_INDEX", environment["PIP_INDEX_URL"])
+    environment.setdefault("PIP_CERT", str(ca_bundle))
+    environment.setdefault("SSL_CERT_FILE", str(ca_bundle))
+    environment.setdefault("NETRC", str(reader_netrc))
+
+
 def build_job_environment(job_spec):
     job_result_dir = Path(job_spec["job_result_dir"])
     isolated = job_spec.get("gpu_isolation", False)
@@ -71,6 +97,8 @@ def build_job_environment(job_spec):
             directory.mkdir(parents=True, exist_ok=True)
         environment = os.environ.copy()
     environment.update({key: str(value) for key, value in job_spec["task_environment"].items()})
+    if isolated and job_spec.get("source") != "compute":
+        apply_ci_pypi_defaults(environment)
     environment.update(
         CI_LOCAL="true",
         CI_PIP_LOCK=job_spec["pip_lock_path"],

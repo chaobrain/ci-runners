@@ -133,6 +133,7 @@ def prepare_core(bundle: Path, config: Path, vendor: Path, map_only: bool, *, ru
 def copy_executor_programs(bundle: Path) -> None:
     copy_files(EXECUTOR, bundle, ("executor.py", "job_worker.py", "compute_launcher.py", "shared_direct.py",
                                   "ci_pytest_progress.py", "gpu_occupancy.py", "service_logs.py"))
+    copy_files(_TEMPLATES / "executor", bundle, ("ci-pypi.toml.example",))
     shutil.copy2(REPO / "deployment/executor.py", bundle / "deploy.py")
     shutil.copy2(REPO / "deployment/executor.md", bundle / "README.md")
 

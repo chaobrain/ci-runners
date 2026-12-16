@@ -1,0 +1,4 @@
+# Install as ci-pypi.toml beside the deployed job_worker.py.
+index_url = "https://pypi.example.invalid/root/dev/+simple/"
+ca_bundle = "/path/to/ca-bundle.pem"
+netrc = "/path/to/reader.netrc"
